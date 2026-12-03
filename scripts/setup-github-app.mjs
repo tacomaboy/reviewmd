@@ -7,6 +7,9 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { USER_AGENT } from './user-agent.mjs';
+
+export { USER_AGENT };
 
 const USAGE = 'Usage: node scripts/setup-github-app.mjs --dev|--prod --url <origin> [--name <app name>]';
 
@@ -59,6 +62,11 @@ export function buildManifest({ mode, origin, name = 'ReviewMD', redirectUrl }) 
     default_permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' },
     default_events: [],
   };
+}
+
+/** Writes `.dev.vars` readable by the owner only (the file holds the app secret and session key). */
+export function writeDevVars(path, text, write = writeFileSync) {
+  write(path, text, { mode: 0o600 });
 }
 
 /** Merges values into existing `.dev.vars` text, keeping unrelated lines and replacing known keys. */
@@ -153,7 +161,7 @@ async function waitForManifestCode(buildManifestFor, state) {
 async function convert(code) {
   const res = await fetch(`https://api.github.com/app-manifests/${encodeURIComponent(code)}/conversions`, {
     method: 'POST',
-    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10', 'User-Agent': 'ReviewMD-setup' },
+    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10', 'User-Agent': USER_AGENT },
   });
   if (!res.ok) throw new Error(`GitHub would not finish creating the app (HTTP ${res.status}).`);
   const b = await res.json();
@@ -185,7 +193,7 @@ async function main() {
   };
   if (mode === 'dev') {
     const path = fileURLToPath(new URL('../.dev.vars', import.meta.url));
-    writeFileSync(path, renderDevVars(existsSync(path) ? readFileSync(path, 'utf8') : '', values));
+    writeDevVars(path, renderDevVars(existsSync(path) ? readFileSync(path, 'utf8') : '', values));
     console.log('Saved the app\'s sign-in details to .dev.vars (not shown here, never committed).');
   } else {
     for (const [k, v] of Object.entries(values)) await putSecret(k, v);

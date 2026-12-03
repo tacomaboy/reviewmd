@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest';
-import { buildManifest, checklist, parseArgs, renderDevVars } from './setup-github-app.mjs';
+import { readFileSync } from 'node:fs';
+import { buildManifest, checklist, parseArgs, renderDevVars, writeDevVars, USER_AGENT as setupUserAgent } from './setup-github-app.mjs';
+import { USER_AGENT } from './user-agent.mjs';
 
 describe('parseArgs', () => {
   test('dev with a url', () => {
@@ -60,5 +62,21 @@ describe('checklist', () => {
     expect(checklist('dev')).toMatch(/Device Flow/);
     expect(checklist('prod')).not.toMatch(/Device Flow/);
     expect(checklist('prod')).toMatch(/Expiring user authorization tokens/);
+  });
+});
+
+describe('writeDevVars', () => {
+  test('writes with owner-only file mode 0o600', () => {
+    const calls = [];
+    writeDevVars('/x/.dev.vars', 'A=1\n', (...a) => calls.push(a));
+    expect(calls).toEqual([['/x/.dev.vars', 'A=1\n', { mode: 0o600 }]]);
+  });
+});
+
+describe('USER_AGENT', () => {
+  test('is ReviewMD/<package.json version> in both scripts', async () => {
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    expect(USER_AGENT).toBe(`ReviewMD/${version}`);
+    expect(setupUserAgent).toBe(USER_AGENT);
   });
 });

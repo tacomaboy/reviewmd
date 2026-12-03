@@ -3,6 +3,7 @@
 // Progress goes to stderr; only the token goes to stdout, so `TOKEN=$(node scripts/get-app-user-token.mjs)` works.
 // The App needs "Enable Device Flow" switched on in its settings.
 import { fileURLToPath } from 'node:url';
+import { USER_AGENT } from './user-agent.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -10,7 +11,7 @@ export async function deviceFlow({ clientId, fetch = globalThis.fetch, log = () 
   const post = async (path, params) => {
     const res = await fetch(`https://github.com${path}`, {
       method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'ReviewMD-setup' },
+      headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
       body: new URLSearchParams(params),
     });
     return res.json();

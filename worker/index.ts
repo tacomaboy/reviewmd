@@ -16,7 +16,7 @@ export default {
         res = handleConfig(env);
       } else if (pathname.startsWith('/api/auth/') || pathname === '/api/session') {
         kind = 'auth';
-        res = await handleAuth(req, env);
+        res = await handleAuth(req, env, undefined, requestId);
       } else {
         res = apiError(404, 'not_found', 'Not found.', requestId);
       }

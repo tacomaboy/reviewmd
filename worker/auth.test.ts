@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'vitest';
+import { version } from '../package.json';
+import { USER_AGENT } from './version';
 import { handleAuth, isSafeReturnTo, type AuthDeps } from './auth';
 import type { Env } from './config';
 import { COOKIE_OAUTH, COOKIE_REFRESH, COOKIE_SESSION, type RefreshPayload, type SessionPayload } from './cookies';
@@ -9,7 +11,7 @@ const APP = 'https://app.example';
 const KEY = Buffer.alloc(32, 7).toString('base64url');
 const NOW = 1_800_000_000_000;
 
-type Call = { url: string; method: string; headers: Record<string, string>; body: string };
+type Call = { url: string; method: string; headers: Record<string, string>; body: string; signal: boolean };
 
 function makeEnv(over: Partial<Env> = {}, limitOk = true): Env {
   return {
@@ -40,6 +42,7 @@ function stub(responses: Array<Response | (() => Response)>): { deps: AuthDeps; 
         method: req.method,
         headers: Object.fromEntries(req.headers),
         body: await req.text(),
+        signal: init?.signal instanceof AbortSignal,
       });
       const next = queue.shift();
       if (!next) throw new Error('unexpected fetch ' + req.url);
@@ -47,6 +50,20 @@ function stub(responses: Array<Response | (() => Response)>): { deps: AuthDeps; 
     },
   };
   return { deps, calls };
+}
+
+/** A fetch that never answers until its signal aborts; the timeout is shortened so the test is quick. */
+function hanging(): AuthDeps {
+  return {
+    now: () => NOW,
+    timeoutMs: 20,
+    fetch: (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (!sig) return; // no timeout signal: hangs, and the test times out
+        sig.addEventListener('abort', () => reject(sig.reason));
+      }),
+  };
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -133,6 +150,7 @@ describe('isSafeReturnTo', () => {
       '/#/a\\b',
       '/\n',
       '#/x',
+      '/#/é',
     ]) {
       expect(isSafeReturnTo(bad), bad).toBe(false);
     }
@@ -178,7 +196,7 @@ describe('rate limit and availability', () => {
     const env = makeEnv({ AUTH_LIMITER: { limit: async ({ key }) => (keys.push(key), { success: false }) } });
     const { deps, calls } = stub([]);
     const res = await handleAuth(
-      new Request(`${APP}/api/auth/callback?code=c&state=s`, { headers: { 'CF-Connecting-IP': '9.9.9.9' } }),
+      new Request(`${APP}/api/auth/refresh`, { method: 'POST', headers: { 'CF-Connecting-IP': '9.9.9.9' } }),
       env,
       deps,
     );
@@ -188,7 +206,19 @@ describe('rate limit and availability', () => {
     expect(calls).toEqual([]);
   });
 
-  test('without app secrets every auth route returns 503 app_unavailable', async () => {
+  test('the GET navigation routes over the limit redirect to /?signin=busy', async () => {
+    const env = makeEnv({}, false);
+    const { deps, calls } = stub([]);
+    for (const p of ['/api/auth/login?returnTo=%2F', '/api/auth/callback?code=c&state=s']) {
+      const res = await handleAuth(new Request(APP + p, { headers: { 'CF-Connecting-IP': '9.9.9.9' } }), env, deps);
+      expect(res.status, p).toBe(303);
+      expect(res.headers.get('location'), p).toBe(`${APP}/?signin=busy`);
+      expect(withApiHeaders(res).headers.get('location'), p).toBe(`${APP}/?signin=busy`);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test('without app secrets POST routes return 503 app_unavailable and GET navigations redirect to /?signin=unavailable', async () => {
     const { deps } = stub([]);
     for (const env of [
       makeEnv({ SESSION_KEY: undefined }),
@@ -203,10 +233,21 @@ describe('rate limit and availability', () => {
         ['POST', '/api/auth/logout-everywhere'],
       ] as const) {
         const res = await handleAuth(guarded(p, { method: m }), env, deps);
-        expect(res.status, p).toBe(503);
-        expect((await res.json()) as { code: string }).toMatchObject({ code: 'app_unavailable' });
+        if (m === 'GET') {
+          expect(res.status, p).toBe(303);
+          expect(res.headers.get('location'), p).toBe(`${APP}/?signin=unavailable`);
+        } else {
+          expect(res.status, p).toBe(503);
+          expect((await res.json()) as { code: string }).toMatchObject({ code: 'app_unavailable' });
+        }
       }
     }
+  });
+
+  test('GET /api/session without app secrets is 401 signed_out', async () => {
+    const res = await handleAuth(guarded('/api/session'), makeEnv({ SESSION_KEY: undefined }), stub([]).deps);
+    expect(res.status).toBe(401);
+    expect((await res.json()) as { code: string }).toMatchObject({ code: 'signed_out' });
   });
 });
 
@@ -217,7 +258,14 @@ describe('callback', () => {
     });
   const sealedOauth = async (env: Env, p: object) => seal((await loadKeyRing(env))!, 'oauth', COOKIE_OAUTH, p);
 
-  test('rejects missing/mismatched state (constant-time compare) with 400', async () => {
+  const expectSignin = (res: Response, code: string) => {
+    expect(res.status).toBe(303);
+    expect(res.headers.get('location')).toBe(`${APP}/?signin=${code}`);
+    expect(findCookie(res, COOKIE_OAUTH)).toContain('Max-Age=0');
+    expect(findCookie(res, COOKIE_SESSION)).toBeUndefined();
+  };
+
+  test('missing/mismatched/expired/malformed state or cookie redirects to /?signin=expired', async () => {
     const env = makeEnv();
     const sealed = await sealedOauth(env, { state: 'right', verifier: 'v', returnTo: '/', exp: NOW + 1000 });
     const { deps, calls } = stub([]);
@@ -227,17 +275,28 @@ describe('callback', () => {
       cb(null, 'code=c&state=right'),
       cb('garbage', 'code=c&state=right'),
     ]) {
-      const res = await handleAuth(req, env, deps);
-      expect(res.status).toBe(400);
+      expectSignin(await handleAuth(req, env, deps), 'expired');
     }
     const expired = await sealedOauth(env, { state: 'right', verifier: 'v', returnTo: '/', exp: NOW - 1 });
-    expect((await handleAuth(cb(expired, 'code=c&state=right'), env, deps)).status).toBe(400);
+    expectSignin(await handleAuth(cb(expired, 'code=c&state=right'), env, deps), 'expired');
     const malformed = await sealedOauth(env, { state: 'right', verifier: 1, returnTo: '/', exp: NOW + 1000 });
-    expect((await handleAuth(cb(malformed, 'code=c&state=right'), env, deps)).status).toBe(400);
+    expectSignin(await handleAuth(cb(malformed, 'code=c&state=right'), env, deps), 'expired');
     expect(calls).toEqual([]);
   });
 
-  test('rejects token response lacking expires_in or refresh_token → 400 app_misconfigured', async () => {
+  test('a GitHub error param (cancelled) redirects to /?signin=cancelled and reflects nothing', async () => {
+    const env = makeEnv();
+    const sealed = await sealedOauth(env, { state: 'right', verifier: 'v', returnTo: '/', exp: NOW + 1000 });
+    const res = await handleAuth(
+      cb(sealed, 'error=access_denied&error_description=%3Cb%3Ex%3C%2Fb%3E&state=right'),
+      env,
+      stub([]).deps,
+    );
+    expectSignin(res, 'cancelled');
+    expect(res.headers.get('location')).not.toContain('access_denied');
+  });
+
+  test('token response lacking expires_in or refresh_token redirects to /?signin=unavailable', async () => {
     const env = makeEnv();
     for (const drop of ['expires_in', 'refresh_token', 'refresh_token_expires_in']) {
       const { oauth } = await startLogin(env);
@@ -251,11 +310,19 @@ describe('callback', () => {
       delete body[drop];
       const { deps, calls } = stub([json(body)]);
       const res = await handleAuth(cb(sealed, `code=c&state=${oauth.state}`), env, deps);
-      expect(res.status, drop).toBe(400);
-      expect((await res.json()) as { code: string }).toMatchObject({ code: 'app_misconfigured' });
+      expectSignin(res, 'unavailable');
       expect(calls).toHaveLength(1);
-      expect(findCookie(res, COOKIE_SESSION)).toBeUndefined();
     }
+  });
+
+  test('the token request and /user call carry the shared User-Agent and a timeout signal', async () => {
+    const env = makeEnv();
+    const { oauth } = await startLogin(env);
+    const sealed = await sealedOauth(env, oauth);
+    const { deps, calls } = stub([tokenOk(), json({ id: 42, login: 'ada' })]);
+    await handleAuth(cb(sealed, `code=c&state=${oauth.state}`), env, deps);
+    expect(calls.map((c) => c.headers['user-agent'])).toEqual([USER_AGENT, USER_AGENT]);
+    expect(calls.map((c) => c.signal)).toEqual([true, true]);
   });
 
   test('sets __Host-rmd_s and __Host-rmd_r with matching uid/sid and clears oauth cookie', async () => {
@@ -314,14 +381,26 @@ describe('callback', () => {
     expect(calls[0]!.body).not.toContain('setup_action');
   });
 
-  test('a GitHub error in the token response is a 400 and sets no session', async () => {
+  test('a GitHub error, an upstream failure, or a failing /user redirects to /?signin=failed', async () => {
+    const env = makeEnv();
+    for (const responses of [
+      [json({ error: 'bad_verification_code' })],
+      [new Response('nope', { status: 503 })],
+      [tokenOk(), new Response('nope', { status: 500 })],
+    ]) {
+      const { oauth } = await startLogin(env);
+      const sealed = await sealedOauth(env, oauth);
+      const res = await handleAuth(cb(sealed, `code=c&state=${oauth.state}`), env, stub(responses).deps);
+      expectSignin(res, 'failed');
+    }
+  });
+
+  test('a stalled GitHub call is aborted by the timeout and redirects to /?signin=failed', async () => {
     const env = makeEnv();
     const { oauth } = await startLogin(env);
     const sealed = await sealedOauth(env, oauth);
-    const { deps } = stub([json({ error: 'bad_verification_code' })]);
-    const res = await handleAuth(cb(sealed, `code=c&state=${oauth.state}`), env, deps);
-    expect(res.status).toBe(400);
-    expect(findCookie(res, COOKIE_SESSION)).toBeUndefined();
+    const res = await handleAuth(cb(sealed, `code=c&state=${oauth.state}`), env, hanging());
+    expectSignin(res, 'failed');
   });
 });
 
@@ -402,7 +481,78 @@ describe('refresh', () => {
   });
 });
 
+describe('refresh: uid check, placeholder, misconfigured, timeout', () => {
+  test('a /user answer with a different uid is 401 reauth, cookies cleared, and the fresh token is revoked', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env, null);
+    const { deps, calls } = stub([tokenOk(), json({ id: 99, login: 'mallory' }), new Response(null, { status: 204 })]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(401);
+    expect((await res.json()) as { code: string }).toMatchObject({ code: 'reauth' });
+    expect(findCookie(res, COOKIE_SESSION)).toContain('Max-Age=0');
+    expect(findCookie(res, COOKIE_REFRESH)).toContain('Max-Age=0');
+    expect(calls.map((c) => [c.method, c.url])).toEqual([
+      ['POST', 'https://gh.test/login/oauth/access_token'],
+      ['GET', 'https://api.gh.test/user'],
+      ['DELETE', 'https://api.gh.test/applications/Iv1.abc/token'],
+    ]);
+    expect(JSON.parse(calls[2]!.body)).toEqual({ access_token: 'ghu_new' });
+  });
+
+  test('a failing /user still issues the session with the refresh cookie uid and login "unknown"', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env, null);
+    const { deps } = stub([tokenOk(), new Response('x', { status: 500 })]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(200);
+    expect(await openCookie<SessionPayload>(env, res, COOKIE_SESSION, 'session')).toMatchObject({
+      uid: 5,
+      login: 'unknown',
+    });
+  });
+
+  test('a misconfigured token response clears both session cookies', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env);
+    const { deps } = stub([json({ access_token: 'ghu_new' })]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(400);
+    expect(findCookie(res, COOKIE_SESSION)).toContain('Max-Age=0');
+    expect(findCookie(res, COOKIE_REFRESH)).toContain('Max-Age=0');
+  });
+
+  test('a stalled GitHub call is an upstream error and keeps the cookies', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, hanging());
+    expect(res.status).toBe(502);
+    expect(setCookies(res)).toEqual([]);
+  });
+});
+
 describe('logout', () => {
+  test('revokes the still-valid access token when redeeming the refresh token fails', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env);
+    const { deps, calls } = stub([json({ error: 'bad_refresh_token' }), new Response(null, { status: 204 })]);
+    const res = await handleAuth(guarded('/api/auth/logout', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(204);
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'DELETE']);
+    expect(JSON.parse(calls[1]!.body)).toEqual({ access_token: 'ghu_old' });
+  });
+
+  test('stalled GitHub calls do not stop logout or logout-everywhere clearing the cookies', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env);
+    for (const p of ['/api/auth/logout', '/api/auth/logout-everywhere']) {
+      const res = await handleAuth(guarded(p, { method: 'POST', cookie }), env, hanging());
+      expect(res.status, p).toBe(204);
+      expect(findCookie(res, COOKIE_SESSION), p).toContain('Max-Age=0');
+      expect(findCookie(res, COOKIE_REFRESH), p).toContain('Max-Age=0');
+    }
+  });
+
+
   test('redeems refresh token once, revokes the new access token, clears cookies', async () => {
     const env = makeEnv();
     const cookie = await cookieHeader(env);
@@ -517,5 +667,34 @@ describe('request guard on auth routes', () => {
     expect(out.headers.get('cache-control')).toBe('no-store');
     expect(out.headers.get('location')).toContain('/login/oauth/authorize');
     expect(out.headers.getSetCookie()).toHaveLength(1);
+  });
+});
+
+describe('request ids and the User-Agent', () => {
+  test('error bodies from guards and auth carry the id passed in', async () => {
+    const env = makeEnv();
+    const { deps } = stub([]);
+    const bad = await handleAuth(new Request(APP + '/api/auth/refresh', { method: 'POST' }), env, deps, 'rid-1');
+    expect(((await bad.json()) as { requestId: string }).requestId).toBe('rid-1');
+    const nope = await handleAuth(guarded('/api/auth/refresh', { method: 'POST' }), env, deps, 'rid-2');
+    expect(((await nope.json()) as { requestId: string }).requestId).toBe('rid-2');
+    const unavailable = await handleAuth(
+      guarded('/api/auth/logout', { method: 'POST' }),
+      makeEnv({ SESSION_KEY: undefined }),
+      deps,
+      'rid-3',
+    );
+    expect(((await unavailable.json()) as { requestId: string }).requestId).toBe('rid-3');
+  });
+
+  test('USER_AGENT is ReviewMD/<package.json version>', () => {
+    expect(USER_AGENT).toBe(`ReviewMD/${version}`);
+  });
+
+  test('logout calls carry the shared User-Agent', async () => {
+    const env = makeEnv();
+    const { deps, calls } = stub([tokenOk(), new Response(null, { status: 204 })]);
+    await handleAuth(guarded('/api/auth/logout', { method: 'POST', cookie: await cookieHeader(env) }), env, deps);
+    expect(calls.map((c) => c.headers['user-agent'])).toEqual([USER_AGENT, USER_AGENT]);
   });
 });

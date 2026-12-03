@@ -9,7 +9,7 @@ const mk = (method: string, h: Record<string, string> = {}) =>
     headers: {
       Origin: 'https://app.example',
       'X-ReviewMD': '1',
-      ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }),
+      ...(method === 'GET' || method === 'HEAD' ? {} : { 'Content-Type': 'application/json' }),
       ...h,
     },
   });
@@ -41,6 +41,13 @@ describe('checkApiRequest', () => {
         env,
       ),
     ).toBeNull();
+  });
+
+  test('a same-origin HEAD without Origin is accepted only with Sec-Fetch-Site: same-origin', () => {
+    const head = (h: Record<string, string>) =>
+      new Request('https://app.example/api/x', { method: 'HEAD', headers: { 'X-ReviewMD': '1', ...h } });
+    expect(checkApiRequest(head({}), env)?.status).toBe(403);
+    expect(checkApiRequest(head({ 'Sec-Fetch-Site': 'same-origin' }), env)).toBeNull();
   });
 
   test('non-GET needs application/json', () => {

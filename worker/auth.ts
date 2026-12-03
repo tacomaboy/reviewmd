@@ -12,19 +12,24 @@ import { checkApiRequest } from './guards';
 import { apiError } from './headers';
 import { parseOauthPayload, parseRefreshPayload, parseSessionPayload } from './payloads';
 import { loadKeyRing, seal, unseal, type KeyRing, type Purpose } from './seal';
+import { USER_AGENT } from './version';
 
 export interface AuthDeps {
   fetch: typeof fetch;
   now: () => number;
+  /** Per-call limit for outbound GitHub requests; tests shorten it. */
+  timeoutMs?: number;
 }
 const defaultDeps: AuthDeps = { fetch: (...a) => fetch(...a), now: () => Date.now() };
 
 const SESSION_MAX_AGE = 28800;
 const OAUTH_MAX_AGE = 600;
 const REFRESH_CAP_MS = 30 * 86_400_000;
-// Keep in step with package.json "version".
-const USER_AGENT = 'ReviewMD/0.1.0';
+const GITHUB_TIMEOUT_MS = 5000;
 const API_VERSION = '2026-03-10';
+
+/** Every outbound GitHub call carries this signal, so a stalled GitHub never hangs a request. */
+const timeout = (deps: AuthDeps) => AbortSignal.timeout(deps.timeoutMs ?? GITHUB_TIMEOUT_MS);
 
 const enc = new TextEncoder();
 const b64u = (bytes: Uint8Array) => {
@@ -34,12 +39,11 @@ const b64u = (bytes: Uint8Array) => {
 };
 const randomB64u = (n: number) => b64u(crypto.getRandomValues(new Uint8Array(n)));
 
-/** Only `/` or `/#/...` on this site: no `//`, no backslashes, no control characters. */
+/** Only `/` or `/#/...` on this site: printable ASCII only, no `//`, no backslashes. */
 export function isSafeReturnTo(s: string): boolean {
   if (s !== '/' && !s.startsWith('/#/')) return false;
   if (s.includes('//') || s.includes('\\')) return false;
-  // eslint-disable-next-line no-control-regex
-  return !/[\u0000-\u001f\u007f\s]/.test(s);
+  return /^[\x21-\x7e]+$/.test(s);
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -60,6 +64,11 @@ function clearCookies(res: Response, which: Array<'s' | 'r' | 'oauth'>): Respons
   }
   return res;
 }
+/** Navigation failures go back to the app with a fixed code; nothing from the request is ever put in the URL. */
+type SigninCode = 'cancelled' | 'expired' | 'failed' | 'unavailable' | 'busy';
+const signinRedirect = (env: Env, code: SigninCode) =>
+  new Response(null, { status: 303, headers: { Location: `${env.APP_ORIGIN}/?signin=${code}` } });
+type ErrFn = (status: number, code: string, message: string) => Response;
 const withClearedSession = (res: Response) => clearCookies(res, ['s', 'r']);
 
 async function openCookie<T>(
@@ -97,6 +106,7 @@ async function redeem(env: Env, deps: AuthDeps, c: Creds, params: Record<string,
       },
       body: new URLSearchParams({ client_id: c.id, client_secret: c.secret, ...params }),
       redirect: 'manual',
+      signal: timeout(deps),
     });
   } catch {
     return { ok: false, kind: 'upstream' };
@@ -137,6 +147,7 @@ async function fetchUser(env: Env, deps: AuthDeps, token: string): Promise<{ uid
         'User-Agent': USER_AGENT,
       },
       redirect: 'manual',
+      signal: timeout(deps),
     });
     if (!res.ok) return null;
     const u = (await res.json()) as { id?: unknown; login?: unknown };
@@ -161,6 +172,7 @@ async function appDelete(env: Env, deps: AuthDeps, c: Creds, what: 'token' | 'gr
       },
       body: JSON.stringify({ access_token: accessToken }),
       redirect: 'manual',
+      signal: timeout(deps),
     });
   } catch {
     /* ignored */
@@ -223,32 +235,23 @@ function login(req: Request, env: Env, deps: AuthDeps, c: Creds): Promise<Respon
 }
 
 async function callback(req: Request, env: Env, deps: AuthDeps, c: Creds): Promise<Response> {
-  const fail = (status: number, code: string, message: string) =>
-    clearCookies(apiError(status, code, message), ['oauth']);
+  const fail = (code: SigninCode) => clearCookies(signinRedirect(env, code), ['oauth']);
   const q = new URL(req.url).searchParams;
   const oauth = await openCookie(c.ring, req, 'oauth', COOKIE_OAUTH, parseOauthPayload);
   const state = q.get('state');
-  if (!oauth || !state || !constantTimeEqual(state, oauth.state) || oauth.exp <= deps.now()) {
-    return fail(400, 'bad_request', 'Sign-in could not be completed. Please try again.');
-  }
-  if (q.get('error')) return fail(400, 'signin_cancelled', 'Sign-in was cancelled.');
+  if (!oauth || !state || !constantTimeEqual(state, oauth.state) || oauth.exp <= deps.now()) return fail('expired');
+  if (q.get('error')) return fail('cancelled');
   const code = q.get('code');
-  if (!code) return fail(400, 'bad_request', 'Sign-in could not be completed. Please try again.');
+  if (!code) return fail('failed');
 
   const r = await redeem(env, deps, c, {
     code,
     code_verifier: oauth.verifier,
     redirect_uri: `${env.APP_ORIGIN}/api/auth/callback`,
   });
-  if (!r.ok) {
-    if (r.kind === 'misconfigured') {
-      return fail(400, 'app_misconfigured', 'Sign-in is not set up correctly on this site.');
-    }
-    if (r.kind === 'github_error') return fail(400, 'signin_failed', 'Sign-in could not be completed. Please try again.');
-    return fail(502, 'upstream_error', 'GitHub could not be reached. Please try again.');
-  }
+  if (!r.ok) return fail(r.kind === 'misconfigured' ? 'unavailable' : 'failed');
   const user = await fetchUser(env, deps, r.t.accessToken);
-  if (!user) return fail(502, 'upstream_error', 'GitHub could not be reached. Please try again.');
+  if (!user) return fail('failed');
 
   const now = deps.now();
   const res = new Response(null, { status: 303, headers: { Location: isSafeReturnTo(oauth.returnTo) ? oauth.returnTo : '/' } });
@@ -262,8 +265,8 @@ async function callback(req: Request, env: Env, deps: AuthDeps, c: Creds): Promi
   return clearCookies(res, ['oauth']);
 }
 
-async function refresh(req: Request, env: Env, deps: AuthDeps, c: Creds): Promise<Response> {
-  const reauth = () => withClearedSession(apiError(401, 'reauth', 'Please sign in again.'));
+async function refresh(req: Request, env: Env, deps: AuthDeps, c: Creds, err: ErrFn): Promise<Response> {
+  const reauth = () => withClearedSession(err(401, 'reauth', 'Please sign in again.'));
   const rt = await openCookie(c.ring, req, 'refresh', COOKIE_REFRESH, parseRefreshPayload);
   if (!rt) return reauth();
   const now = deps.now();
@@ -278,18 +281,23 @@ async function refresh(req: Request, env: Env, deps: AuthDeps, c: Creds): Promis
   if (!r.ok) {
     // A six-month refresh token failing well inside its lifetime means it was already used.
     if (r.kind === 'github_error' && r.error === 'bad_refresh_token') {
-      return withClearedSession(apiError(409, 'refresh_reused', 'Your sign-in was used somewhere else. Please sign in again.'));
+      return withClearedSession(err(409, 'refresh_reused', 'Your sign-in was used somewhere else. Please sign in again.'));
     }
-    if (r.kind === 'misconfigured') return apiError(400, 'app_misconfigured', 'Sign-in is not set up correctly on this site.');
+    if (r.kind === 'misconfigured') {
+      return withClearedSession(err(400, 'app_misconfigured', 'Sign-in is not set up correctly on this site.'));
+    }
     if (r.kind === 'github_error') return reauth();
-    return apiError(502, 'upstream_error', 'GitHub could not be reached. Please try again.');
+    return err(502, 'upstream_error', 'GitHub could not be reached. Please try again.');
   }
 
   // The old refresh token is spent now, so never fail past this point: fall back rather than lock the user out.
   let login = access?.login;
   if (!login) {
     const user = await fetchUser(env, deps, r.t.accessToken);
-    if (user && user.uid !== rt.uid) return reauth();
+    if (user && user.uid !== rt.uid) {
+      await appDelete(env, deps, c, 'token', r.t.accessToken);
+      return reauth();
+    }
     login = user?.login ?? 'unknown';
   }
   const gen = rt.gen + 1;
@@ -309,9 +317,8 @@ async function logout(req: Request, env: Env, deps: AuthDeps, c: Creds): Promise
     // Redeeming the refresh token once yields a fresh access token; revoking it ends the grant's session.
     const r = await redeem(env, deps, c, { grant_type: 'refresh_token', refresh_token: rt.rt });
     if (r.ok) token = r.t.accessToken;
-  } else if (access && now < access.exp) {
-    token = access.at;
   }
+  if (!token && access && now < access.exp) token = access.at;
   if (token) await appDelete(env, deps, c, 'token', token);
   return withClearedSession(new Response(null, { status: 204 }));
 }
@@ -329,42 +336,53 @@ async function logoutEverywhere(req: Request, env: Env, deps: AuthDeps, c: Creds
   return withClearedSession(new Response(null, { status: 204 }));
 }
 
-async function session(req: Request, c: Creds, deps: AuthDeps): Promise<Response> {
+async function session(req: Request, c: Creds, deps: AuthDeps, err: ErrFn): Promise<Response> {
   const s = await openCookie(c.ring, req, 'session', COOKIE_SESSION, parseSessionPayload);
-  if (!s || deps.now() >= s.exp) return apiError(401, 'signed_out', 'You are not signed in.');
+  if (!s || deps.now() >= s.exp) return err(401, 'signed_out', 'You are not signed in.');
   return Response.json({ login: s.login, uid: s.uid, exp: s.exp, gen: s.gen });
 }
 
 /** Handles /api/auth/* and /api/session. The caller wraps the result in withApiHeaders. */
-export async function handleAuth(req: Request, env: Env, deps: AuthDeps = defaultDeps): Promise<Response> {
+export async function handleAuth(
+  req: Request,
+  env: Env,
+  deps: AuthDeps = defaultDeps,
+  requestId: string = crypto.randomUUID(),
+): Promise<Response> {
+  const err: ErrFn = (status, code, message) => apiError(status, code, message, requestId);
   const { pathname } = new URL(req.url);
   const isNav = pathname === '/api/auth/login' || pathname === '/api/auth/callback';
 
   if (pathname.startsWith('/api/auth/')) {
     const key = req.headers.get('cf-connecting-ip') ?? 'unknown';
     const { success } = await env.AUTH_LIMITER.limit({ key });
-    if (!success) return apiError(429, 'rate_limited', 'Too many requests. Please wait a moment.');
+    if (!success) {
+      return isNav ? signinRedirect(env, 'busy') : err(429, 'rate_limited', 'Too many requests. Please wait a moment.');
+    }
   }
 
   const ring = await loadKeyRing(env);
   if (!ring || !env.GITHUB_APP_CLIENT_ID || !env.GITHUB_APP_CLIENT_SECRET) {
-    return apiError(503, 'app_unavailable', 'Sign in with GitHub is not available on this site.');
+    if (isNav) return signinRedirect(env, 'unavailable');
+    // Without the App nobody can be signed in, so the session probe answers like any signed-out visitor.
+    if (pathname === '/api/session') return err(401, 'signed_out', 'You are not signed in.');
+    return err(503, 'app_unavailable', 'Sign in with GitHub is not available on this site.');
   }
   const c: Creds = { id: env.GITHUB_APP_CLIENT_ID, secret: env.GITHUB_APP_CLIENT_SECRET, ring };
 
   const routes: Record<string, [string, () => Promise<Response>]> = {
     '/api/auth/login': ['GET', () => login(req, env, deps, c)],
     '/api/auth/callback': ['GET', () => callback(req, env, deps, c)],
-    '/api/auth/refresh': ['POST', () => refresh(req, env, deps, c)],
+    '/api/auth/refresh': ['POST', () => refresh(req, env, deps, c, err)],
     '/api/auth/logout': ['POST', () => logout(req, env, deps, c)],
     '/api/auth/logout-everywhere': ['POST', () => logoutEverywhere(req, env, deps, c)],
-    '/api/session': ['GET', () => session(req, c, deps)],
+    '/api/session': ['GET', () => session(req, c, deps, err)],
   };
   const route = routes[pathname];
-  if (!route) return apiError(404, 'not_found', 'Not found.');
-  if (req.method !== route[0]) return apiError(405, 'method_not_allowed', 'That method is not allowed.');
+  if (!route) return err(404, 'not_found', 'Not found.');
+  if (req.method !== route[0]) return err(405, 'method_not_allowed', 'That method is not allowed.');
   if (!isNav) {
-    const bad = checkApiRequest(req, env);
+    const bad = checkApiRequest(req, env, requestId);
     if (bad) return bad;
   }
   return route[1]();
