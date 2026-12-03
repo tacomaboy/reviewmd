@@ -13,4 +13,40 @@ One row per spike from the design spec §10. The contract suite (`npm run test:c
 | S7 | What is `createCommitOnBranch`'s practical size limit? | No limit below 8 MiB: every size from 64 KiB to 8 MiB is accepted. The run binary-searches and records the largest accepted size. | not yet run | `contract/commit-size.contract.test.ts`: "S7 createCommitOnBranch accepts image of N bytes" | Image size cap, no Git Data API fallback (Plan 2) |
 | S8 | Do sandboxed Mermaid frames work as a static asset with the specified CSP, and do they run in a separate process? | n/a (not a GitHub behaviour) | owned by Task 18 | n/a | Sandbox hosting, DoS behaviour |
 | S9 | Milkdown splice saving on a corpus of real LLM-written docs, against the 8.6 acceptance criterion | n/a (not a GitHub behaviour) | owned by M2 plan | n/a | Use upstream preservation, wrap it, or own it |
-| S10 | Which browsers and platforms support WebAuthn PRF for passkey unlock? | n/a (not a GitHub behaviour) | owned by Task 12 | n/a | How often users fall back to a passphrase |
+| S10 | Which browsers and platforms support WebAuthn PRF for passkey unlock? | n/a (not a GitHub behaviour) | **Partly checked; hardware rows are owner to run.** A Chromium virtual authenticator with PRF drives the full passkey flow (set up, lock, unlock, key decrypts again); one without PRF falls back to a passphrase. Platform support, from the sources below: PRF is in the W3C WebAuthn Level 3 Recommendation, Safari 18+, Chrome and Firefox; security keys work on Windows, macOS Chrome and Android Chrome; Windows Hello is reported (secondary sources only) to work from Chrome/Edge 147 and Windows 11 with the February 2026 update. See [S10 details](#s10-details). | `test/e2e/vault-keys.spec.ts`: "passkey: set up, add a key, lock, unlock with the passkey, and the app hears unlocked", "a device without PRF falls back to passphrase setup…"; sources and manual steps below | Passkey is the default when the browser reports it can try; a failed passkey setup falls back to a passphrase with a plain explanation (Task 12). How often users land on the passphrase stays unmeasured until the owner runs the rows below. |
+
+## S10 details
+
+### What the end-to-end tests prove (and do not)
+
+Chromium's DevTools virtual authenticator (`WebAuthn.addVirtualAuthenticator`, CTAP2, internal transport, user verification on) stands in for a real device. With `hasPrf: true` the e2e suite proves ReviewMD's own logic: passkey registration returns `prf.enabled`, the PRF output wraps the data key, the saved key is unreadable while locked and decrypts again after a passkey unlock, and the app page hears `unlocked` over the vault channel. With `hasPrf: false` it proves the fallback: setup reports that the device cannot unlock with a passkey and moves to the passphrase screen. A separate test reloads the keys page after a passphrase unlock in a real browser, which proves the non-extractable working key survives the IndexedDB round trip.
+
+It does **not** prove that any real Windows Hello, security key or phone returns a PRF output. A virtual authenticator always behaves as specified.
+
+### Platform support, from what could be read (checked 2026-12-03)
+
+| Source | What it says | Type |
+|---|---|---|
+| [W3C Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) | W3C Recommendation dated 25 August 2026; section 10.1.4 defines the Pseudo-random function extension (`prf`). The page was fetched in part: the body of 10.1.4 was not read. | Primary |
+| [WebKit: Features in Safari 18.0](https://webkit.org/blog/15865/webkit-features-in-safari-18-0/) | "WebKit for Safari 18.0 adds support for the WebAuthn `prf` extension." | Primary |
+| [Chrome Intent to Ship: WebAuthn PRF](https://groups.google.com/a/chromium.org/g/blink-dev/c/iTNOgLwD2bI) (April 2023) | Planned for all six Blink platforms. "Support on Windows depends on having a recent version of Windows." "Not every security key supports the underlying hmac_secret functionality." "Some passkey providers on Android 14 may not support it." The milestone was not stated in the part that could be read; the thread points to [chromestatus.com/feature/5138422207348736](https://chromestatus.com/feature/5138422207348736) (not yet checked). | Primary |
+| [MDN: WebAuthn extensions](https://developer.mozilla.org/en-US/docs/Web/API/Web_Authentication_API/WebAuthn_extensions) | `create()` returns `prf.enabled` (false when the authenticator cannot evaluate at creation); `get()` returns `results`, or an empty `prf` when the authenticator has no PRF. Version table did not load. | Reference |
+| [Yubico: Developer's Guide to PRF](https://developers.yubico.com/WebAuthn/Concepts/PRF_Extension/Developers_Guide_to_PRF.html) ("as of mid-2025", no date shown) | Security keys (YubiKey 5 and Bio): Windows 11 Chrome/Edge/Firefox yes, macOS Chrome yes (Safari no), Android Chrome USB yes (NFC no), iOS/iPadOS Safari no (extension data is not passed to external keys). Platform passkeys: iCloud Keychain (macOS 15+, iOS/iPadOS 18+, Safari 18+) yes, Google Password Manager (Android Chrome) yes. Said at the time that Windows Hello lacked hmac-secret. | Vendor documentation |
+| [Corbado: Passkeys and WebAuthn PRF](https://www.corbado.com/blog/passkeys-prf-webauthn) and the web-search summaries of it | Chrome default-enabled PRF in M116; Safari 18+; Firefox 135+; Windows Hello exposes hmac-secret from the February 2026 cumulative update (build 26200.7840, KB5077181, Windows 11 24H2 and 25H2); Chrome/Edge 147 add PRF on create on Windows; Firefox 148+ (147 backport) supports Windows Hello. | Secondary: **not confirmed against Microsoft or Chrome release notes** |
+
+Not yet checked: Microsoft's own release notes for the Windows update, the Chrome 147 release notes, Edge's release notes, and the Firefox release notes. Until they are, treat the Windows Hello rows as **unconfirmed**.
+
+What this means for the design: PRF cannot be assumed. A passkey can register and still return no PRF output (older Windows, some Android providers, many security keys, any security key in iOS Safari). That is why the app tries the passkey, and on `prf.enabled !== true` offers the passphrase instead, and why unlock treats a missing PRF result as `prf_unsupported`.
+
+### Hardware rows: owner to run
+
+Each row needs: a build served over HTTPS or `http://localhost` (use `npm run dev` and `npm run dev:vault`, then open `http://localhost:5174/keys.html`). Use a fresh browser profile, or click "Sign out and erase my keys" between rows. Record the result in the last column.
+
+| Row | Device and browser | Steps | Expect | Result |
+|---|---|---|---|---|
+| H1 | Windows 11, Windows Hello, **Chrome** (note version and `winver` build) | 1. Open the keys page. 2. Leave "Remember with a passkey" selected and press Continue. 3. Complete the Windows Hello prompt (twice: create, then confirm). 4. Add a key for any owner you control. 5. Press Lock. 6. Press "Unlock with passkey" and complete Windows Hello. 7. Reload the page. | Either the keys form appears after step 3 (PRF works), or a message says the device cannot unlock with a passkey and the passphrase option is shown (PRF unavailable). After step 6 the key list is back. | owner to run |
+| H2 | Windows 11, Windows Hello, **Edge** (note version and build) | Same as H1. | Same as H1. | owner to run |
+| H3 | Any computer, a **security key** that supports FIDO2 (YubiKey 5 or similar) in Chrome or Edge | Same as H1, but choose the security key in the browser prompt and enter its PIN and touch it when asked. Then unplug and replug it before step 6. | As H1. | owner to run |
+| H4 | Optional: phone or Mac passkey (iCloud Keychain / Google Password Manager) | Same as H1. | As H1. | owner to run |
+
+Record for each row: browser and version, OS build, whether setup ended on the keys form or the passphrase fallback, and whether unlock worked. If setup ends on the passphrase fallback on a device with a recent browser and Windows, that is the finding: ReviewMD's passkey default will fall back there.

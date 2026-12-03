@@ -1,0 +1,22 @@
+/* The vault allows style-src 'self' only: no inline styles, so everything lives here. */
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0; padding: 1.5rem; }
+main { max-width: 36rem; margin: 0 auto; }
+h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 0.5rem; }
+[hidden] { display: none !important; }
+label { display: block; margin: 0.75rem 0; }
+label > span { display: block; font-weight: 600; margin-bottom: 0.25rem; }
+input[type="text"], input[type="password"] { width: 100%; box-sizing: border-box; padding: 0.5rem; font: inherit; }
+.choice { display: flex; gap: 0.6rem; align-items: flex-start; }
+.choice > span, .check > span { font-weight: 400; margin: 0; }
+.choice small { display: block; opacity: 0.75; }
+.check { display: flex; gap: 0.5rem; align-items: center; }
+button { font: inherit; padding: 0.45rem 0.9rem; margin: 0.25rem 0.5rem 0.25rem 0; cursor: pointer; }
+ul { padding-left: 1.2rem; }
+li { margin: 0.4rem 0; }
+.actions { margin-top: 1.5rem; }
+.error { color: #b00020; font-weight: 600; }
+.info { color: #1b5e20; }
+@media (prefers-color-scheme: dark) { .error { color: #ff8a80; } .info { color: #a5d6a7; } }
+[role="dialog"] { position: fixed; inset: 20% 1rem auto; max-width: 30rem; margin: 0 auto; padding: 1.25rem; border: 2px solid currentColor; background: Canvas; color: CanvasText; }

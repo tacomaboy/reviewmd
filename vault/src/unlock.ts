@@ -151,10 +151,10 @@ export async function unlockWithPassphrase(passphrase: string, store: VaultStore
 }
 
 /**
- * Lock: forget the working key and, when the wallet is passed, every memory-only token too.
+ * Lock: forget the working key and every memory-only token. The wallet is required: a lock that leaves memory tokens usable is not a lock.
  * Config and persisted (encrypted) tokens stay.
  */
-export async function lock(store: VaultStore, wallet?: Pick<Wallet, 'forgetMemoryTokens'>): Promise<void> {
-  wallet?.forgetMemoryTokens();
+export async function lock(store: VaultStore, wallet: Pick<Wallet, 'forgetMemoryTokens'>): Promise<void> {
+  wallet.forgetMemoryTokens();
   await store.clearUnlocked();
 }

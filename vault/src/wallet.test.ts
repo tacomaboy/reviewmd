@@ -60,7 +60,7 @@ describe('wallet', () => {
     await setUpPassphrase('pw pw pw', store);
     const w = createWallet(store);
     await w.put('acme', fg('t'));
-    await lock(store);
+    await lock(store, createWallet(store));
     expect(await w.tokenFor('acme')).toBeNull();
     expect((await w.listOwners())).toHaveLength(1);
     await unlockWithPassphrase('pw pw pw', store);
@@ -69,7 +69,7 @@ describe('wallet', () => {
 
   test('put of a persisted token while locked throws a generic error without the token', async () => {
     await setUpPassphrase('pw pw pw', store);
-    await lock(store);
+    await lock(store, createWallet(store));
     const w = createWallet(store);
     const err = await w.put('acme', fg('SECRET-TOKEN')).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);

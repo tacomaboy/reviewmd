@@ -4,6 +4,7 @@ import { lock, setUpPasskey, setUpPassphrase, setUpSession, unlockWithPasskey, u
 import type { PrfProvider } from './prf';
 import { decryptToken, encryptToken } from './crypto';
 import { PrfUnsupportedError } from './prf';
+import { createWallet } from './wallet';
 
 let store: VaultStore;
 beforeEach(() => { store = createVaultStore(); });
@@ -27,7 +28,7 @@ describe('passphrase', () => {
     expect(u?.key.extractable).toBe(false);
     expect(u!.until).toBeGreaterThan(Date.now() + UNLOCK_WINDOW_MS - 5000);
     const sealed = await encryptToken(u!.key, 'tok');
-    await lock(store);
+    await lock(store, createWallet(store));
     expect(await store.getUnlocked()).toBeNull();
     await unlockWithPassphrase('hunter2 hunter2', store);
     expect(await store.getUnlocked()).not.toBeNull();
@@ -38,7 +39,7 @@ describe('passphrase', () => {
 
   test('wrong passphrase throws UnlockError and changes no stored state', async () => {
     await setUpPassphrase('right one', store);
-    await lock(store);
+    await lock(store, createWallet(store));
     const before = await store.getConfig();
     await expect(unlockWithPassphrase('wrong one', store)).rejects.toBeInstanceOf(UnlockError);
     expect(await store.getUnlocked()).toBeNull();
@@ -70,14 +71,14 @@ describe('passkey', () => {
     await setUpPasskey(fakePrf(), store);
     const cfg = await store.getConfig();
     expect(cfg).toMatchObject({ mode: 'passkey', credentialId: 'Y3JlZA' });
-    await lock(store);
+    await lock(store, createWallet(store));
     await unlockWithPasskey(fakePrf(), store);
     expect(await store.getUnlocked()).not.toBeNull();
   });
 
   test('a different PRF output fails with UnlockError and no state change', async () => {
     await setUpPasskey(fakePrf(1), store);
-    await lock(store);
+    await lock(store, createWallet(store));
     await expect(unlockWithPasskey(fakePrf(2), store)).rejects.toBeInstanceOf(UnlockError);
     expect(await store.getUnlocked()).toBeNull();
   });
@@ -119,7 +120,7 @@ describe('unlock failures are UnlockErrors with generic messages', () => {
 
   test('a cancelled passkey prompt is cancelled', async () => {
     await setUpPasskey(fakePrf(), store);
-    await lock(store);
+    await lock(store, createWallet(store));
     const e = await codeOf(unlockWithPasskey(prfThrowing(new DOMException('secret detail', 'NotAllowedError')), store));
     expect(e).toBeInstanceOf(UnlockError);
     expect(e!.code).toBe('cancelled');
@@ -128,7 +129,7 @@ describe('unlock failures are UnlockErrors with generic messages', () => {
 
   test('an empty PRF result is prf_unsupported', async () => {
     await setUpPasskey(fakePrf(), store);
-    await lock(store);
+    await lock(store, createWallet(store));
     const e = await codeOf(unlockWithPasskey(prfThrowing(new PrfUnsupportedError()), store));
     expect(e).toBeInstanceOf(UnlockError);
     expect(e!.code).toBe('prf_unsupported');
@@ -136,7 +137,7 @@ describe('unlock failures are UnlockErrors with generic messages', () => {
 
   test('a corrupted passSalt or prfSalt is corrupt_config', async () => {
     await setUpPassphrase('pw pw pw', store);
-    await lock(store);
+    await lock(store, createWallet(store));
     const good = (await store.getConfig())!;
     for (const passSalt of ['!!!not base64!!!', 'AAAA']) {
       await store.setConfig({ ...good, passSalt });
@@ -145,7 +146,7 @@ describe('unlock failures are UnlockErrors with generic messages', () => {
       expect(e!.code).toBe('corrupt_config');
     }
     await setUpPasskey(fakePrf(), store);
-    await lock(store);
+    await lock(store, createWallet(store));
     await store.setConfig({ ...(await store.getConfig())!, prfSalt: '!!!not base64!!!' });
     const e = await codeOf(unlockWithPasskey(fakePrf(), store));
     expect(e).toBeInstanceOf(UnlockError);
@@ -154,7 +155,7 @@ describe('unlock failures are UnlockErrors with generic messages', () => {
 
   test('a wrong secret is still wrong_secret', async () => {
     await setUpPassphrase('right one', store);
-    await lock(store);
+    await lock(store, createWallet(store));
     expect((await codeOf(unlockWithPassphrase('wrong one', store)))!.code).toBe('wrong_secret');
   });
 });
