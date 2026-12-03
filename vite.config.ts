@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { cloudflare } from '@cloudflare/vite-plugin';
+import { fileURLToPath } from 'node:url';
 import { resolveOrigins } from './scripts/default-origins.mjs';
 
 const origins = resolveOrigins();
@@ -10,6 +11,11 @@ export default defineConfig({
   define: {
     'import.meta.env.REVIEWMD_VAULT_ORIGIN': JSON.stringify(origins.VAULT_ORIGIN),
     'import.meta.env.REVIEWMD_APP_ORIGIN': JSON.stringify(origins.APP_ORIGIN),
+  },
+  resolve: {
+    // The browser build of this package reads entity names through `document`, which a Web Worker does not have; the parse
+    // guard's Worker needs the plain table-based build. Same results, so the page uses it too.
+    alias: { 'decode-named-character-reference': fileURLToPath(new URL('./node_modules/decode-named-character-reference/index.js', import.meta.url)) },
   },
   plugins: [react(), cloudflare()],
 });

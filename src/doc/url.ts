@@ -1,0 +1,37 @@
+// The one URL allow-list for document content (spec 8.6, 9.1). Kept free of DOM and node_modules so the headless parser,
+// the parse Worker and the renderer can all use it.
+
+// Control characters (C0, DEL, C1), and the invisible characters browsers drop or treat as spaces when they read a URL.
+// eslint-disable-next-line no-control-regex
+const CONTROL_OR_INVISIBLE = new RegExp('[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]');
+const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
+const LINK_SCHEMES = new Set(['http', 'https', 'mailto']);
+const IMAGE_SCHEMES = new Set(['http', 'https']);
+
+/**
+ * True when an address from document text may be put in a link (`kind: 'link'`) or an image (`kind: 'image'`).
+ *
+ * - Links: http, https, mailto, relative paths and `#fragment`.
+ * - Images: http, https, relative paths, and `blob:` made by this page. No mailto, no fragment, never `data:`.
+ *
+ * Anything else is refused: other schemes, protocol-relative (`//host`, and the backslash spellings browsers treat the same),
+ * addresses with control characters or leading or trailing space, and the empty address.
+ */
+export function isAllowedUrl(href: string, kind: 'link' | 'image'): boolean {
+  if (typeof href !== 'string' || href === '' || href.length > 8192) return false;
+  if (CONTROL_OR_INVISIBLE.test(href) || href !== href.trim() || /^\s|\s$/u.test(href)) return false;
+  // Browsers read a backslash as a slash in http(s) addresses, so `\\evil.example` is `//evil.example`. No legitimate address needs one.
+  if (href.includes('\\')) return false;
+  if (href.startsWith('//')) return false;
+  const scheme = SCHEME.exec(href)?.[1]?.toLowerCase();
+  if (scheme === 'blob') return kind === 'image' && isOwnBlob(href);
+  if (scheme !== undefined) return (kind === 'link' ? LINK_SCHEMES : IMAGE_SCHEMES).has(scheme);
+  if (href.startsWith('#')) return kind === 'link';
+  return true; // a relative path
+}
+
+/** A blob address is only trusted when it names this page's own origin, which is how ReviewMD's own blobs look. */
+function isOwnBlob(href: string): boolean {
+  const origin = (globalThis as { location?: { origin?: string } }).location?.origin;
+  return typeof origin === 'string' && origin !== 'null' && origin !== '' && href.startsWith(`blob:${origin}/`) && !href.slice(origin.length + 6).includes('/');
+}

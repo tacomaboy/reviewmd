@@ -25,6 +25,10 @@ Other commands: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`
 
 Without `REVIEWMD_APP_ORIGIN` and `REVIEWMD_VAULT_ORIGIN` set, builds and dev servers use the local addresses above. Both addresses are baked into the app at build time (the app needs the vault's, the vault needs the app's), so set them the same way for `npm run dev`, `npm run build` and `npm run deploy`. `npm run test:e2e` starts both on their own ports (5273 and 5274) and sets them for you. It also starts a fake GitHub (`test/mock-github`, port 5199) that the test Worker talks to, and writes `.dev.vars.e2e` with fake App values and a fresh random `SESSION_KEY` each run, so no real GitHub account, key or secret is involved (the file is git-ignored; the fake GitHub is test-only and is never part of a build; after `npm run build`, `npm test` fails if `dist/` mentions it). The Worker only sends tokens to `https://` GitHub addresses; plain `http://localhost` is accepted only when the app itself runs on localhost. `npm run deploy` refuses to run unless both are set to real `https://` addresses (not `localhost`).
 
+Opening a Markdown file from a pull request shows it as a read-only document (Rendered) or as plain text (Source). The file is first parsed in a background Worker with a 2-second limit and a 1 MiB size cap; a file over either limit is not shown here and links to GitHub instead. Raw HTML, math and front matter are shown as labelled boxes and kept as written. `src/doc/` must never build HTML from strings: ESLint refuses `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `DOMParser` and `dangerouslySetInnerHTML` there.
+
+`test/e2e/render.spec.ts` checks the document view under the app's real security policy. It builds the app first (with the test origins) and serves `dist/client/` from the test address, so running `npm run test:e2e` overwrites `dist/`; run `npm run build` again before `npm run deploy` (the deploy script does that for you).
+
 Installs run with `ignore-scripts=true` (see `.npmrc`). No package needs an install script right now; if one ever does, it will be listed here.
 
 ## Host your own copy

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
+import { DocumentView } from '../doc/DocumentView';
 import { FileList } from './FileList';
 import { InstallBanner, InstallLinks } from './InstallBanner';
 import { StateBanner } from './StateBanner';
@@ -85,14 +86,14 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
   );
 }
 
-function OpenFile({ pr, file, data }: { pr: PrRef; file: string; data: PrData }) {
+function OpenFile({ gateway, pr, file, data }: { gateway: Gateway; pr: PrRef; file: string; data: PrData }) {
   const ok = markdownFiles(data.files).openable.some((f) => f.path === file);
   return (
     <section data-role="open-file">
       {ok ? (
         <>
           <h2>{file}</h2>
-          <p className="muted">The document view isn't available yet.</p>
+          <DocumentView gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} />
         </>
       ) : (
         <p>{file} isn't one of this pull request's Markdown files.</p>
@@ -151,7 +152,7 @@ export function PrPage(p: PrPageProps) {
       {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
       <StateBanner reasons={states.reasons} />
       {p.file !== undefined ? (
-        <OpenFile pr={pr} file={p.file} data={data} />
+        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} />
       ) : (
         <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />
       )}

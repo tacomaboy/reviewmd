@@ -1,0 +1,30 @@
+import type { MarkViewConstructor } from '@milkdown/kit/prose/view';
+import { classifyHref, EXTERNAL_REL, githubBlobUrl, type LinkContext } from '../../links';
+
+/**
+ * A link in the document. External links open in a new tab without a referrer or opener. A relative link opens that file
+ * on GitHub at the PR's head commit, in a new tab. A `#fragment` link stays on the page (the editor scrolls to the heading).
+ * Anything else was already refused when the document was parsed; if it reaches here it renders as plain text.
+ */
+export function linkView(ctx: LinkContext | undefined): MarkViewConstructor {
+  return (mark) => {
+    const href = String(mark.attrs.href);
+    const kind = classifyHref(href);
+    const target = kind === 'relative' ? (ctx ? githubBlobUrl(ctx, href) : null) : kind === 'refused' ? null : href;
+    if (target === null) {
+      const span = document.createElement('span');
+      span.setAttribute('data-role', 'inert-link');
+      return { dom: span, contentDOM: span };
+    }
+    const a = document.createElement('a');
+    a.setAttribute('href', target);
+    if (typeof mark.attrs.title === 'string') a.setAttribute('title', mark.attrs.title);
+    if (kind === 'fragment') {
+      a.setAttribute('data-fragment', target.slice(1));
+    } else {
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', EXTERNAL_REL);
+    }
+    return { dom: a, contentDOM: a };
+  };
+}

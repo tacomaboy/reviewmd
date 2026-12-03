@@ -85,6 +85,19 @@ export const SPEC_MD = [
   '',
   LONG_2,
   '',
+  '| Name | Role |',
+  '| ---- | ---- |',
+  '| Ada | Author |',
+  '| Lin | Reviewer |',
+  '',
+  '```js',
+  'const answer = 42; // highlighted',
+  '```',
+  '',
+  'See [the guide](guide.md), [an outside page](https://example.com/page), [jump](#review-spec) and [a bad link](javascript:alert(1)).',
+  '',
+  '![A picture](https://images.example.invalid/pic.png)',
+  '',
 ].join('\n');
 
 const OLD_PATCH = '@@ -1,2 +0,0 @@\n-# Old doc\n-This file was removed.';

@@ -27,5 +27,23 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    // Renderers build DOM nodes or editor decorations, never HTML strings (spec 8.6). Reading innerHTML is fine; writing, or
+    // any call that parses a string into markup, is not. Test files may use them to inspect or to attack the renderer.
+    files: ['src/doc/**/*.{ts,tsx}'],
+    ignores: ['src/doc/**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.name=/^(innerHTML|outerHTML)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.value=/^(innerHTML|outerHTML)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "Property[key.name=/^(innerHTML|outerHTML)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "CallExpression[callee.property.name=/^(insertAdjacentHTML|createContextualFragment)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "CallExpression[callee.object.name='document'][callee.property.name=/^(write|writeln)$/]", message: 'No document.write in src/doc (spec 8.6).' },
+        { selector: "NewExpression[callee.name='DOMParser']", message: 'No DOMParser on document text in src/doc: the sanitizer is the only parser of untrusted HTML (spec 9.1).' },
+        { selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']", message: 'No dangerouslySetInnerHTML in src/doc (spec 8.6).' },
+      ],
+    },
+  },
   { languageOptions: { globals: { console: 'readonly', process: 'readonly', URL: 'readonly', URLSearchParams: 'readonly', fetch: 'readonly', setTimeout: 'readonly', TextDecoder: 'readonly', clearTimeout: 'readonly' } } },
 );

@@ -1,0 +1,59 @@
+/* The document view. All colours come from the app's theme variables (styles.css); nothing here is inline. */
+.doc { margin-top: 1rem; }
+.doc-toolbar { display: flex; gap: 0.25rem; margin-bottom: 0.75rem; }
+.doc-toolbar button[aria-pressed='true'] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+
+.doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: anywhere; }
+.doc .ProseMirror h1, .doc .ProseMirror h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+.doc .ProseMirror blockquote { margin-left: 0; padding: 0 1em; color: var(--muted); border-left: 0.25em solid var(--border); }
+.doc .ProseMirror table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
+.doc .ProseMirror th, .doc .ProseMirror td { border: 1px solid var(--border); padding: 0.35rem 0.75rem; }
+.doc .ProseMirror tr:nth-child(2n) td { background: var(--surface); }
+.doc .ProseMirror code { background: var(--surface); border-radius: 4px; padding: 0.1em 0.3em; font: 0.875em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.doc .ProseMirror li.task-list-item, .doc .ProseMirror li[data-item-type='task'] { list-style: none; }
+
+.rmd-code { margin: 1em 0; padding: 0.75rem 1rem; overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.rmd-code code { background: none; padding: 0; white-space: pre; }
+.rmd-code[data-lang]::before { content: attr(data-lang); display: block; margin-bottom: 0.4rem; color: var(--muted); font-size: 0.75rem; }
+
+.rmd-chip { margin: 1em 0; border: 1px dashed var(--border); border-radius: 6px; background: var(--surface); }
+.rmd-chip-label { padding: 0.25rem 0.75rem; font-size: 0.75rem; color: var(--muted); border-bottom: 1px dashed var(--border); }
+.rmd-chip-body { padding: 0.5rem 0.75rem; }
+.rmd-chip-body pre { margin: 0; overflow-x: auto; }
+.rmd-chip-body pre code { background: none; padding: 0; white-space: pre; }
+.rmd-chip [data-role='html-preview'] { margin-bottom: 0.5rem; }
+.rmd-chip summary { cursor: pointer; color: var(--muted); font-size: 0.8rem; }
+
+.rmd-alert { margin: 1em 0; padding: 0.5rem 1rem; border-left: 0.25em solid var(--alert-color, var(--accent)); background: var(--surface); border-radius: 0 6px 6px 0; }
+.rmd-alert-title { font-weight: 600; color: var(--alert-color, var(--accent)); margin-bottom: 0.25rem; }
+.rmd-alert[data-kind='note'] { --alert-color: #0969da; }
+.rmd-alert[data-kind='tip'] { --alert-color: #1a7f37; }
+.rmd-alert[data-kind='important'] { --alert-color: #8250df; }
+.rmd-alert[data-kind='warning'] { --alert-color: #9a6700; }
+.rmd-alert[data-kind='caution'] { --alert-color: #cf222e; }
+:root[data-theme='dark'] .rmd-alert[data-kind='note'] { --alert-color: #4493f8; }
+:root[data-theme='dark'] .rmd-alert[data-kind='tip'] { --alert-color: #3fb950; }
+:root[data-theme='dark'] .rmd-alert[data-kind='important'] { --alert-color: #ab7df8; }
+:root[data-theme='dark'] .rmd-alert[data-kind='warning'] { --alert-color: #d29922; }
+:root[data-theme='dark'] .rmd-alert[data-kind='caution'] { --alert-color: #f85149; }
+
+.rmd-mermaid { margin: 1em 0; }
+.rmd-image { display: inline-block; padding: 0 0.4em; border: 1px dashed var(--border); border-radius: 4px; color: var(--muted); font-size: 0.85em; }
+
+/* Highlight.js token colours (lowlight classes), light and dark. */
+.hljs-comment, .hljs-quote { color: #59636e; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-doctag { color: #cf222e; }
+.hljs-string, .hljs-regexp, .hljs-addition { color: #0a3069; }
+.hljs-number, .hljs-built_in, .hljs-attr, .hljs-attribute { color: #0550ae; }
+.hljs-title, .hljs-title\.class_, .hljs-title\.function_, .hljs-section { color: #8250df; }
+.hljs-type, .hljs-variable, .hljs-template-variable, .hljs-name, .hljs-selector-id, .hljs-selector-class { color: #953800; }
+.hljs-deletion { color: #82071e; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+:root[data-theme='dark'] .hljs-comment, :root[data-theme='dark'] .hljs-quote { color: #9198a1; }
+:root[data-theme='dark'] .hljs-keyword, :root[data-theme='dark'] .hljs-selector-tag, :root[data-theme='dark'] .hljs-literal, :root[data-theme='dark'] .hljs-doctag { color: #ff7b72; }
+:root[data-theme='dark'] .hljs-string, :root[data-theme='dark'] .hljs-regexp, :root[data-theme='dark'] .hljs-addition { color: #a5d6ff; }
+:root[data-theme='dark'] .hljs-number, :root[data-theme='dark'] .hljs-built_in, :root[data-theme='dark'] .hljs-attr, :root[data-theme='dark'] .hljs-attribute { color: #79c0ff; }
+:root[data-theme='dark'] .hljs-title, :root[data-theme='dark'] .hljs-section { color: #d2a8ff; }
+:root[data-theme='dark'] .hljs-type, :root[data-theme='dark'] .hljs-variable, :root[data-theme='dark'] .hljs-template-variable, :root[data-theme='dark'] .hljs-name, :root[data-theme='dark'] .hljs-selector-id, :root[data-theme='dark'] .hljs-selector-class { color: #ffa657; }
+:root[data-theme='dark'] .hljs-deletion { color: #ffa198; }

@@ -2,14 +2,16 @@
 // Headless on purpose: no editor view, no node views, no DOM. The renderer (Task 16) adds those.
 import { Clock, Container, Ctx, type MilkdownPlugin } from '@milkdown/kit/ctx';
 import { commands, config, init, keymap, parser, parserCtx, pasteRule, remarkPluginsCtx, schema, type Editor } from '@milkdown/kit/core';
-import { commonmark } from '@milkdown/kit/preset/commonmark';
+import { commonmark, imageSchema, linkSchema } from '@milkdown/kit/preset/commonmark';
 import { gfm } from '@milkdown/kit/preset/gfm';
 import { $nodeSchema } from '@milkdown/kit/utils';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkMath from 'remark-math';
 import type { Root } from 'mdast';
+import { EXTERNAL_REL } from '../links';
 import { REMARK_MATH_OPTIONS } from '../source';
+import { isAllowedUrl } from '../url';
 
 // Types of mdast nodes we rewrite into our own node types before Milkdown's parser sees them.
 type AnyNode = { type: string; value?: string; lang?: string | null; children?: AnyNode[]; position?: { start: { offset?: number }; end: { offset?: number } } };
@@ -131,7 +133,79 @@ export const alertSchema = $nodeSchema('alert', () => ({
   },
 }));
 
-const customNodes: MilkdownPlugin[] = [frontMatterSchema, htmlBlockSchema, mermaidSchema, mathBlockSchema, alertSchema].flat();
+// Validators for every link and image attribute (spec 8.6/9.1). ProseMirror runs them when a node is checked or created from
+// untrusted JSON or pasted content; they throw on anything the allow-list refuses.
+const urlValidator = (kind: 'link' | 'image') => (value: unknown) => {
+  if (typeof value !== 'string' || !isAllowedUrl(value, kind)) throw new RangeError(`Refused ${kind} address`);
+};
+
+type MdLinkLike = { url?: string; alt?: string | null; children?: unknown[] };
+
+// Milkdown's own link and image, with validators and with refused addresses opening as plain text (a link keeps its words,
+// an image keeps its alt text) instead of failing the whole file.
+export const safeLinkSchema = linkSchema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  const runner = base.parseMarkdown.runner;
+  return {
+    ...base,
+    attrs: { href: { validate: urlValidator('link') }, title: { default: null, validate: 'string|null' } },
+    toDOM: (mark) => {
+      const href = String(mark.attrs.href);
+      const attrs: Record<string, string> = { href };
+      if (typeof mark.attrs.title === 'string') attrs.title = mark.attrs.title;
+      if (/^[a-z][a-z0-9+.-]*:/i.test(href)) Object.assign(attrs, { target: '_blank', rel: EXTERNAL_REL });
+      return ['a', attrs];
+    },
+    parseMarkdown: {
+      ...base.parseMarkdown,
+      runner: (state, node, markType) => {
+        const n = node as unknown as MdLinkLike;
+        if (typeof n.url !== 'string' || !isAllowedUrl(n.url, 'link')) {
+          state.next(node.children);
+          return;
+        }
+        runner(state, node, markType);
+      },
+    },
+  };
+});
+
+export const safeImageSchema = imageSchema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  const runner = base.parseMarkdown.runner;
+  return {
+    ...base,
+    attrs: { src: { default: '', validate: urlValidator('image') }, alt: { default: '', validate: 'string' }, title: { default: '', validate: 'string' } },
+    toDOM: (node) => ['img', { src: String(node.attrs.src), alt: String(node.attrs.alt), title: String(node.attrs.title) }],
+    parseMarkdown: {
+      ...base.parseMarkdown,
+      runner: (state, node, type) => {
+        const n = node as unknown as MdLinkLike;
+        if (typeof n.url !== 'string' || !isAllowedUrl(n.url, 'image')) {
+          if (n.alt) state.addText(n.alt);
+          return;
+        }
+        runner(state, node, type);
+      },
+    },
+  };
+});
+
+const replaced = new Set<unknown>([...linkSchema, ...imageSchema]);
+/** Milkdown's commonmark preset with its link and image swapped for the validated ones above. */
+export const reviewCommonmark: MilkdownPlugin[] = [...commonmark.filter((p) => !replaced.has(p)), ...safeLinkSchema, ...safeImageSchema];
+
+export const customNodes: MilkdownPlugin[] = [frontMatterSchema, htmlBlockSchema, mermaidSchema, mathBlockSchema, alertSchema].flat();
+
+/** The remark plugins that turn front matter, HTML blocks, math, Mermaid fences and alerts into this schema's nodes. */
+export const reviewRemark: MilkdownPlugin = config((c) => {
+  c.update(remarkPluginsCtx, (list) => [
+    ...list,
+    { plugin: remarkFrontmatter as never, options: ['yaml'] as never },
+    { plugin: remarkMath as never, options: REMARK_MATH_OPTIONS as never },
+    { plugin: remarkReviewMd as never, options: undefined as never },
+  ]);
+});
 
 /**
  * Builds the Markdown to ProseMirror parser without an editor: the same plugins an Editor would load, run on a bare
@@ -139,15 +213,7 @@ const customNodes: MilkdownPlugin[] = [frontMatterSchema, htmlBlockSchema, merma
  */
 export async function createDocParser(): Promise<(markdown: string) => PmNode> {
   const ctx = new Ctx(new Container(), new Clock());
-  const remarkSetup = config((c) => {
-    c.update(remarkPluginsCtx, (list) => [
-      ...list,
-      { plugin: remarkFrontmatter as never, options: ['yaml'] as never },
-      { plugin: remarkMath as never, options: REMARK_MATH_OPTIONS as never },
-      { plugin: remarkReviewMd as never, options: undefined as never },
-    ]);
-  });
-  const plugins: MilkdownPlugin[] = [schema, parser, commands, keymap, pasteRule, init({} as Editor), remarkSetup, ...commonmark, ...gfm, ...customNodes];
+  const plugins: MilkdownPlugin[] = [schema, parser, commands, keymap, pasteRule, init({} as Editor), reviewRemark, ...reviewCommonmark, ...gfm, ...customNodes];
   const handlers = plugins.map((plugin) => plugin(ctx.produce()));
   await Promise.all(handlers.map((run) => run()));
   return ctx.get(parserCtx);

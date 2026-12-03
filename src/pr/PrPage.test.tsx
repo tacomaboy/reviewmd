@@ -22,6 +22,7 @@ function gw(over: Over = {}): Gateway {
     getPullRequest: { ok: true, data: info }, getWriteAccess: { ok: true, data: access },
     listPrFiles: { ok: true, data: { files: [file('docs/guide.md'), file('src/app.ts')], nextPage: null } },
     listThreads: { ok: true, data: { threads: [], endCursor: null, hasNextPage: false } },
+    getFileText: { ok: true, data: { text: '# Guide\n', blobSha: 'd'.repeat(40), size: 8 } },
     ...over,
   };
   return { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { return answers[req.op] as OpResult<N>; } };
