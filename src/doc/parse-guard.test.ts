@@ -17,10 +17,12 @@ class FakeWorker implements GuardWorker {
 }
 
 const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [{ len: 5, ranges: [[0, 5, 0]] }, null] };
-/** A worker that does everything right, straight away. */
-const happy = (extras: unknown = { type: 'extras', highlight: PLAN, sourceSyntax: true }) => new FakeWorker((_m, w) => {
-  queueMicrotask(() => { w.say({ type: 'ready' }); w.say({ type: 'parsed', ok: true, nodes: 3 }); w.say(extras); });
+const ANSWERS = [{ type: 'highlight', plan: PLAN }, { type: 'html', cleared: [true, false] }, { type: 'source', syntax: true }];
+/** A worker that does everything right, straight away: ready, parsed, then one answer per category (R104). */
+const happy = (answers: unknown[] = ANSWERS) => new FakeWorker((_m, w) => {
+  queueMicrotask(() => { w.say({ type: 'ready' }); w.say({ type: 'parsed', ok: true, nodes: 3 }); for (const a of answers) w.say(a); });
 });
+const PLAIN = { highlight: null, html: null, sourceSyntax: false };
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -61,15 +63,58 @@ describe('guardParse: limits', () => {
   });
 });
 
-describe('guardParse: the protocol (ready → parsed → extras)', () => {
-  test('ok: the text is posted straight away (queued until the worker is ready); the answer carries the text, the plan and the Source verdict; the worker is terminated', async () => {
+describe('guardParse: the protocol (ready → parsed → highlight, html, source)', () => {
+  test('ok: the text is posted straight away (queued until the worker is ready); the answer carries the text and every category; the worker is terminated', async () => {
     const w = happy();
     const { p } = start('# hi\n', w);
     expect(w.posted).toEqual([{ text: '# hi\n' }]);
     await vi.runAllTimersAsync();
     const r = await p;
-    expect(r).toEqual({ status: 'ok', doc: '# hi\n', highlight: PLAN, sourceSyntax: true });
+    expect(r).toEqual({ status: 'ok', doc: '# hi\n', highlight: PLAN, html: [true, false], sourceSyntax: true });
     expect(w.terminated).toBe(true);
+  });
+
+  test('R104: it settles as soon as all three categories are in, without waiting for the timer', async () => {
+    const w = new FakeWorker();
+    const { now } = start('x', w);
+    w.say({ type: 'ready' });
+    w.say({ type: 'parsed', ok: true, nodes: 3 });
+    for (const a of ANSWERS) { expect(now()).toBe('pending'); w.say(a); }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(now()).toEqual({ status: 'ok', doc: 'x', highlight: PLAN, html: [true, false], sourceSyntax: true });
+    expect(w.terminated).toBe(true);
+  });
+
+  test('R104: one slow category costs only itself: what arrived in 2 s is kept, the rest is the conservative default', async () => {
+    for (const [said, want] of [
+      [[ANSWERS[0]], { highlight: PLAN, html: null, sourceSyntax: false }],
+      [[ANSWERS[0], ANSWERS[1]], { highlight: PLAN, html: [true, false], sourceSyntax: false }],
+      [[ANSWERS[1], ANSWERS[2]], { highlight: null, html: [true, false], sourceSyntax: true }],
+      [[], PLAIN],
+    ] as const) {
+      const w = new FakeWorker();
+      const { p, now } = start('x', w);
+      w.say({ type: 'ready' });
+      w.say({ type: 'parsed', ok: true, nodes: 3 });
+      for (const a of said) w.say(a);
+      await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS - 1);
+      expect(now()).toBe('pending');
+      await vi.advanceTimersByTimeAsync(2);
+      expect(await p, JSON.stringify(said)).toEqual({ status: 'ok', doc: 'x', ...want });
+      expect(w.terminated).toBe(true);
+    }
+  });
+
+  test('R104: a category whose answer is malformed takes its default; the others are kept; a repeat is ignored', async () => {
+    const w = new FakeWorker();
+    const { p } = start('x', w);
+    w.say({ type: 'ready' });
+    w.say({ type: 'parsed', ok: true, nodes: 3 });
+    w.say({ type: 'highlight', plan: { classes: ['x" onmouseover="alert(1)'], blocks: [] } });
+    w.say({ type: 'highlight', plan: PLAN }); // a second answer for the same category changes nothing
+    w.say({ type: 'html', cleared: [true, 'yes'] });
+    w.say({ type: 'source', syntax: true });
+    expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, html: null, sourceSyntax: true });
   });
 
   test('loading the worker does not count against the parse: ready after 14.9 s, parsed 1.9 s later → ok', async () => {
@@ -80,8 +125,8 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     await vi.advanceTimersByTimeAsync(1_900);
     expect(now()).toBe('pending');
     w.say({ type: 'parsed', ok: true, nodes: 3 });
-    w.say({ type: 'extras', highlight: null, sourceSyntax: false });
-    expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, sourceSyntax: false });
+    for (const a of [{ type: 'highlight', plan: null }, { type: 'html', cleared: null }, { type: 'source', syntax: false }]) w.say(a);
+    expect(await p).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
   });
 
   test('no ready within 15 s → load_failed, worker terminated', async () => {
@@ -139,7 +184,7 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     expect(w.terminated).toBe(true);
   });
 
-  test('no extras within 2 s of parsed → the document still renders, with no highlighting and plain Source; terminated', async () => {
+  test('nothing within 2 s of parsed → the document still renders, with no highlighting, no previews and plain Source; terminated', async () => {
     const w = new FakeWorker();
     const { p, now } = start('x', w);
     w.say({ type: 'ready' });
@@ -148,47 +193,47 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     expect(now()).toBe('pending');
     expect(w.terminated).toBe(false);
     await vi.advanceTimersByTimeAsync(2);
-    expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, sourceSyntax: false });
+    expect(await p).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
     expect(w.terminated).toBe(true);
   });
 
-  test('a crash while working out the extras → the document still renders, plain', async () => {
+  test('a crash after parsed → the document still renders, plain (defaults for whatever had not arrived)', async () => {
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.say({ type: 'ready' });
     w.say({ type: 'parsed', ok: true, nodes: 3 });
     w.crash();
-    expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, sourceSyntax: false });
+    expect(await p).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
     expect(w.terminated).toBe(true);
   });
 
   test('messages out of turn, of the wrong shape, or unknown are ignored (the timers decide)', async () => {
     const w = new FakeWorker();
     const { p, now } = start('x', w);
-    for (const junk of [null, 'ready', 42, [], {}, { type: 'parsed', ok: true, nodes: 3 }, { type: 'extras', highlight: null, sourceSyntax: true }, { type: 'READY' }, { type: 'ready ' }]) w.say(junk);
+    for (const junk of [null, 'ready', 42, [], {}, { type: 'parsed', ok: true, nodes: 3 }, { type: 'source', syntax: true }, { type: 'READY' }, { type: 'ready ' }]) w.say(junk);
     expect(now()).toBe('pending');
     w.say({ type: 'ready' });
-    for (const junk of [{ type: 'parsed', ok: 'yes' }, { type: 'parsed' }, { type: 'ready' }, { type: 'extras', highlight: null, sourceSyntax: true }]) w.say(junk);
+    for (const junk of [{ type: 'parsed', ok: 'yes' }, { type: 'parsed' }, { type: 'ready' }, { type: 'highlight', plan: null }, { type: 'extras', highlight: null, sourceSyntax: true }]) w.say(junk);
     // a second "ready" must not restart the parse timer
     await vi.advanceTimersByTimeAsync(2_001);
     expect(await p).toEqual({ status: 'timeout' });
   });
 
-  test('malformed extras are ignored: a bad plan or a non-boolean verdict never reaches the page', async () => {
-    const bad: unknown[] = [
-      { type: 'extras', highlight: 'x', sourceSyntax: true },
-      { type: 'extras', highlight: null, sourceSyntax: 'yes' },
-      { type: 'extras', highlight: { classes: ['x" onmouseover="alert(1)'], blocks: [] }, sourceSyntax: true },
-      { type: 'extras', highlight: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[2, 1, 0]] }] }, sourceSyntax: true },
-      { type: 'extras', highlight: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 4, 0]] }] }, sourceSyntax: true },
-      { type: 'extras', highlight: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 2, 1]] }] }, sourceSyntax: true },
-      { type: 'extras', highlight: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 2, 0], [1, 3, 0]] }] }, sourceSyntax: true },
+  test('malformed answers never reach the page: a bad plan, bad previews or a non-boolean verdict is the default', async () => {
+    const bad: unknown[][] = [
+      [{ type: 'highlight', plan: 'x' }, { type: 'html', cleared: 'x' }, { type: 'source', syntax: 'yes' }],
+      [{ type: 'highlight', plan: { classes: ['x" onmouseover="alert(1)'], blocks: [] } }, { type: 'html', cleared: [1] }, { type: 'source' }],
+      [{ type: 'highlight', plan: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[2, 1, 0]] }] } }, { type: 'html', cleared: {} }, { type: 'source', syntax: 1 }],
+      [{ type: 'highlight', plan: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 4, 0]] }] } }],
+      [{ type: 'highlight', plan: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 2, 1]] }] } }],
+      [{ type: 'highlight', plan: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 2, 0], [1, 3, 0]] }] } }],
+      [{ type: 'highlight', plan: { classes: ['hljs-a'], blocks: [{ len: 20_001, ranges: [[0, 1, 0]] }] } }],
     ];
-    for (const extras of bad) {
-      const w = happy(extras);
+    for (const answers of bad) {
+      const w = happy(answers);
       const { p } = start('x', w);
       await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
-      expect(await p, JSON.stringify(extras)).toEqual({ status: 'ok', doc: 'x', highlight: null, sourceSyntax: false });
+      expect(await p, JSON.stringify(answers)).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
     }
   });
 

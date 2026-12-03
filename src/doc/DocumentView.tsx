@@ -23,7 +23,8 @@ type Phase =
   | { s: 'loading' }
   | { s: 'error' }
   | { s: 'blocked'; why: 'too_large' | 'complicated' }
-  | { s: 'ready'; doc: GuardedText; highlight: HighlightPlan | null; sourceSyntax: boolean };
+  // N6: which file (and commit) the guarded text belongs to, so a switch never builds one file's text with another's links.
+  | { s: 'ready'; path: string; headOid: string; doc: GuardedText; highlight: HighlightPlan | null; html: boolean[] | null; sourceSyntax: boolean };
 
 const appTheme = (): 'light' | 'dark' => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
 
@@ -67,7 +68,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
       }
       const r = await guard(res.data.text);
       if (!live) return;
-      if (r.status === 'ok') setPhase({ s: 'ready', doc: r.doc, highlight: r.highlight, sourceSyntax: r.sourceSyntax });
+      if (r.status === 'ok') setPhase({ s: 'ready', path, headOid, doc: r.doc, highlight: r.highlight, html: r.html, sourceSyntax: r.sourceSyntax });
       // The Worker never loaded (slow network, or its script was refused): the same "couldn't load" state, with Try again.
       else if (r.status === 'load_failed') setPhase({ s: 'error' });
       else setPhase({ s: 'blocked', why: r.status === 'too_large' ? 'too_large' : 'complicated' });
@@ -76,25 +77,33 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     // pr is an object; its parts are what identify it
   }, [gateway, pr.owner, pr.repo, pr.number, headOid, path, attempt]);
 
-  const doc = phase.s === 'ready' ? phase.doc : null;
-  const highlight = phase.s === 'ready' ? phase.highlight : null;
+  // Until the file now asked for has been guarded, nothing of the previous one is built (N6).
+  const ready = phase.s === 'ready' && phase.path === path && phase.headOid === headOid ? phase : null;
+  const doc = ready?.doc ?? null;
+  const highlight = ready?.highlight ?? null;
+  const html = ready?.html ?? null;
   const renderer = mermaid ?? noMermaid;
+  // R105: the Source view is built the first time it is asked for, then kept (hidden) for this file's text.
+  const [sourceFor, setSourceFor] = useState<GuardedText | null>(null);
+  useEffect(() => {
+    if (mode === 'source' && doc !== null) setSourceFor(doc);
+  }, [mode, doc]);
   useEffect(() => {
     const el = body.current;
     if (doc === null || !el) return;
     let live = true;
     let editor: ReviewEditor | null = null;
     setDrawFailed(false);
-    createEditor(el, { markdown: doc, theme: themeNow.current, mermaid: renderer, highlight, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
+    createEditor(el, { markdown: doc, theme: themeNow.current, mermaid: renderer, highlight, html, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
       () => { if (live) setDrawFailed(true); },
     );
     return () => { live = false; editor?.destroy(); el.replaceChildren(); };
-  }, [doc, highlight, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
+  }, [doc, highlight, html, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
-  if (phase.s === 'loading') return <p className="muted" role="status">Opening the document…</p>;
+  if (phase.s === 'loading' || (phase.s === 'ready' && ready === null)) return <p className="muted" role="status">Opening the document…</p>;
   if (phase.s === 'error') {
     return (
       <div className="panel" role="alert">
@@ -119,7 +128,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
       </div>
       {drawFailed ? <p role="alert">ReviewMD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
       <div data-role="doc-body" ref={body} hidden={mode !== 'rendered'} />
-      {mode === 'source' ? <SourceView text={phase.doc} theme={theme} syntax={phase.sourceSyntax} /> : null}
+      {ready !== null && (mode === 'source' || sourceFor === ready.doc) ? <SourceView text={ready.doc} theme={theme} syntax={ready.sourceSyntax} hidden={mode !== 'source'} /> : null}
     </div>
   );
 }

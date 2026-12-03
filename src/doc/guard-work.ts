@@ -1,13 +1,16 @@
 // The parse Worker's work (R96), kept apart from the Worker's message plumbing so it can be tested directly. Everything
 // here may be slow on hostile text; it only ever runs inside the Worker, where the page's timers can stop it.
-import { sourceMarkdown } from './source-language';
+import { ensureSyntaxTree } from '@codemirror/language';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { common, createLowlight } from 'lowlight';
-import { codeBlocksOf, languageOf } from './code-blocks';
+import { defaultTreeAdapter, Parser, type DefaultTreeAdapterMap, type TreeAdapter } from 'parse5';
+import { codeBlocksOf, htmlBlocksOf, languageOf } from './code-blocks';
 import {
-  HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, HLJS_CLASS, NODE_BUDGET, SOURCE_SYNTAX_BUDGET_MS, splitsPair, type HighlightPlan,
+  HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, HLJS_CLASS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_ELEMENTS,
+  HTML_WORKER_BUDGET_MS, NODE_BUDGET, SOURCE_SYNTAX_BUDGET_MS, splitsPair, type HighlightPlan,
 } from './guard-protocol';
 import { analyzeSource, parseMdast } from './source';
+import { sourceState } from './source-state';
 import { buildSourceMap } from './sourcemap';
 
 const lowlight = createLowlight(common);
@@ -139,18 +142,84 @@ export function buildHighlightPlan(doc: PmNode, nodes: number = countNodes(doc))
   return { classes, blocks };
 }
 
-/** True when the Source view's own Markdown parser finishes on this text within 500 ms (R96, sweep S14). */
-export function sourceSyntaxCleared(text: string, now: () => number = () => performance.now()): boolean {
-  const t0 = now();
-  sourceMarkdown().language.parser.parse(text);
-  return now() - t0 <= SOURCE_SYNTAX_BUDGET_MS;
+type P5 = DefaultTreeAdapterMap;
+class TooComplex extends Error {}
+// parse5 is fed this many characters at a time, so a block that is slow to build is stopped on time (the tokenizer's
+// duplicate-attribute check alone is quadratic in one tag's attributes).
+const HTML_CHUNK = 1024;
+
+function deepestElement(node: P5['parentNode'], depth: number): number {
+  let max = depth;
+  for (const child of node.childNodes) {
+    if (!defaultTreeAdapter.isElementNode(child)) continue;
+    max = Math.max(max, deepestElement(child, depth + 1));
+    if (child.nodeName === 'template') max = Math.max(max, deepestElement((child as P5['template']).content, depth + 1));
+  }
+  return max;
 }
 
-/** The second answer: highlighting, then whether the Source view may use Markdown syntax. */
-export function extrasFor(doc: PmNode, text: string, now?: () => number): { highlight: HighlightPlan | null; sourceSyntax: boolean } {
-  let highlight: HighlightPlan | null;
-  try { highlight = buildHighlightPlan(doc); } catch { highlight = null; }
-  let sourceSyntax: boolean;
-  try { sourceSyntax = sourceSyntaxCleared(text, now); } catch { sourceSyntax = false; }
-  return { highlight, sourceSyntax };
+/**
+ * Builds one HTML block the way DOMPurify's DOMParser will on the page (a whole document from that string, scripting
+ * off), stopping as soon as it creates a 2,001st element, gives an element (`<body>`/`<html>` attribute merging included)
+ * a 65th attribute, or runs past `timeLeft`. Previewable only if it finished with no element deeper than 64.
+ */
+function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number } {
+  const start = now();
+  let elements = 0;
+  const treeAdapter: TreeAdapter<P5> = {
+    ...defaultTreeAdapter,
+    createElement(tagName, namespaceURI, attrs) {
+      if (++elements > HTML_MAX_ELEMENTS || attrs.length > HTML_MAX_ATTRS) throw new TooComplex();
+      return defaultTreeAdapter.createElement(tagName, namespaceURI, attrs);
+    },
+    adoptAttributes(recipient, attrs) {
+      defaultTreeAdapter.adoptAttributes(recipient, attrs);
+      if (recipient.attrs.length > HTML_MAX_ATTRS) throw new TooComplex();
+    },
+  };
+  let ok = false;
+  try {
+    const parser = new Parser<P5>({ treeAdapter, scriptingEnabled: false });
+    let finished = true;
+    for (let i = 0; i < html.length; i += HTML_CHUNK) {
+      // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
+      parser.tokenizer.write(html.slice(i, i + HTML_CHUNK), false);
+      if (now() - start > timeLeft) { finished = false; break; }
+    }
+    if (finished) {
+      // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
+      parser.tokenizer.write('', true);
+      ok = deepestElement(parser.document, 0) <= HTML_MAX_DEPTH;
+    }
+  } catch {
+    ok = false; // over a limit, or anything parse5 could not do: not previewed
+  }
+  const spent = now() - start;
+  return { ok: ok && spent <= timeLeft, spent };
+}
+
+/**
+ * R103: for each raw HTML block, in document order (htmlBlocksOf), whether the page may preview it: parse5 (the HTML
+ * standard's tree builder) built it with at most 2,000 elements, 64 levels and 64 attributes on every element, and the
+ * document's parse5 time so far is within 300 ms. Blocks after the time budget are not cleared.
+ */
+export function htmlClearance(doc: PmNode, now: () => number = () => performance.now()): boolean[] {
+  let used = 0;
+  return htmlBlocksOf(doc).map((node) => {
+    if (used >= HTML_WORKER_BUDGET_MS) return false;
+    const { ok, spent } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
+    used += spent;
+    return ok;
+  });
+}
+
+/**
+ * R105: true when the Source view's own EditorState for this text (sourceState, the same lines and parser the view will
+ * have) finishes its whole syntax tree within 150 ms.
+ */
+export function sourceSyntaxCleared(text: string, now: () => number = () => performance.now()): boolean {
+  const t0 = now();
+  const state = sourceState(analyzeSource(text), { syntax: true });
+  const tree = ensureSyntaxTree(state, state.doc.length, SOURCE_SYNTAX_BUDGET_MS);
+  return tree !== null && now() - t0 <= SOURCE_SYNTAX_BUDGET_MS;
 }

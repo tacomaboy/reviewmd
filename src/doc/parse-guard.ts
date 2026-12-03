@@ -17,7 +17,7 @@ declare const guarded: unique symbol;
 export type GuardedText = string & { readonly [guarded]: true };
 
 export type GuardResult =
-  | { status: 'ok'; doc: GuardedText; highlight: HighlightPlan | null; sourceSyntax: boolean }
+  | { status: 'ok'; doc: GuardedText; highlight: HighlightPlan | null; html: boolean[] | null; sourceSyntax: boolean }
   | { status: 'too_large' | 'timeout' | 'failed' | 'too_complex' | 'load_failed' };
 
 /** The part of a Worker this module uses (so tests can stand in for one). */
@@ -39,18 +39,19 @@ const byteLength = (s: string) => new TextEncoder().encode(s).length;
 /**
  * 'too_large' above 1,048,576 bytes (checked before any parsing). Otherwise the Worker loads (15 s, else 'load_failed'),
  * parses (2 s from 'ready', else 'timeout'; a parser that throws or would drop content is 'failed'; a document of more
- * than 60,000 drawn nodes is 'too_complex'), then works out the
- * extras (2 s, else the document still renders, with no highlighting and a plain Source view). The Worker is terminated
- * on every path, and anything it says out of turn, in the wrong shape, or late is ignored.
+ * than 60,000 drawn nodes is 'too_complex'), then answers each category (R104) within 2 s of 'parsed': whatever has not
+ * arrived by then takes its conservative default (no highlighting, no previews, a plain Source view), and the document
+ * still renders. The Worker is terminated on every path, and anything it says out of turn, in the wrong shape, twice, or
+ * late is ignored.
  */
 export function guardParse(text: string, opts: GuardOptions = {}): Promise<GuardResult> {
   // A string's length in UTF-16 units is at most its byte length, and at least a third of it: only measure bytes when it could matter.
   if (text.length * 3 > MAX_DOC_BYTES && byteLength(text) > MAX_DOC_BYTES) return Promise.resolve({ status: 'too_large' });
   return new Promise((resolve) => {
     let worker: GuardWorker | null = null;
-    let stage: 'loading' | 'parsing' | 'extras' | 'done' = 'loading';
+    let stage: 'loading' | 'parsing' | 'answers' | 'done' = 'loading';
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const ok = (highlight: HighlightPlan | null, sourceSyntax: boolean): GuardResult => ({ status: 'ok', doc: text as GuardedText, highlight, sourceSyntax });
+    const got: { highlight?: HighlightPlan | null; html?: boolean[] | null; source?: boolean } = {};
     const finish = (result: GuardResult) => {
       if (stage === 'done') return;
       stage = 'done';
@@ -62,9 +63,10 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
       }
       resolve(result);
     };
-    const arm = (ms: number, onTimeout: () => GuardResult) => {
+    const settle = () => finish({ status: 'ok', doc: text as GuardedText, highlight: got.highlight ?? null, html: got.html ?? null, sourceSyntax: got.source ?? false });
+    const arm = (ms: number, onTimeout: () => void) => {
       clearTimeout(timer);
-      timer = setTimeout(() => finish(onTimeout()), ms);
+      timer = setTimeout(onTimeout, ms);
     };
 
     try {
@@ -78,23 +80,27 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
       if (m === null) return;
       if (stage === 'loading' && m.type === 'ready') {
         stage = 'parsing';
-        arm(PARSE_TIMEOUT_MS, () => ({ status: 'timeout' }));
+        arm(PARSE_TIMEOUT_MS, () => finish({ status: 'timeout' }));
       } else if (stage === 'parsing' && m.type === 'parsed') {
         if (!m.ok) { finish({ status: 'failed' }); return; }
         // R102: drawing it would take more nodes than the page can draw in time.
         if (m.nodes > NODE_BUDGET) { finish({ status: 'too_complex' }); return; }
-        stage = 'extras';
-        arm(EXTRAS_TIMEOUT_MS, () => ok(null, false));
-      } else if (stage === 'extras' && m.type === 'extras') {
-        finish(ok(m.highlight, m.sourceSyntax));
+        stage = 'answers';
+        arm(EXTRAS_TIMEOUT_MS, settle);
+      } else if (stage === 'answers') {
+        // R104: each category once; the first answer for it stands.
+        if (m.type === 'highlight' && !('highlight' in got)) got.highlight = m.plan;
+        else if (m.type === 'html' && !('html' in got)) got.html = m.cleared;
+        else if (m.type === 'source' && !('source' in got)) got.source = m.syntax;
+        if ('highlight' in got && 'html' in got && 'source' in got) settle();
       }
     };
     worker.onerror = () => {
       if (stage === 'loading') finish({ status: 'load_failed' });
       else if (stage === 'parsing') finish({ status: 'failed' });
-      else if (stage === 'extras') finish(ok(null, false));
+      else if (stage === 'answers') settle();
     };
-    arm(LOAD_TIMEOUT_MS, () => ({ status: 'load_failed' }));
+    arm(LOAD_TIMEOUT_MS, () => finish({ status: 'load_failed' }));
     try {
       worker.postMessage({ text }); // queued by the browser until the Worker's script has run
     } catch {

@@ -14,6 +14,7 @@ import type { LinkContext } from '../links';
 import type { GuardedText } from '../parse-guard';
 import { analyzeSource, parseMdast } from '../source';
 import { buildSourceMap, type SourceMap } from '../sourcemap';
+import { htmlBlocksOf } from '../code-blocks';
 import { buildDocument, type BuiltDocument } from './build';
 import { alertView } from './nodes/alert';
 import { codeBlockView } from './nodes/code';
@@ -47,6 +48,8 @@ export type ReviewEditorOptions = {
   theme: 'light' | 'dark';
   /** The parse Worker's highlighting plan. It is checked against this document, caps included; if it does not fit, code stays plain. */
   highlight?: HighlightPlan | null;
+  /** R103: which raw HTML blocks the parse Worker cleared for preview, in document order. Anything that does not match the document's blocks previews nothing. */
+  html?: boolean[] | null;
   mermaid: MermaidRenderer;
   /** Where relative links go: the file on GitHub at the PR's head commit. Without it, relative links are plain text. */
   links?: LinkContext;
@@ -74,10 +77,20 @@ function followFragment(view: EditorView, headings: ReadonlyMap<string, number>,
 
 const Built = createTimer('ReviewMdDocumentBuilt');
 
+/** The raw HTML blocks the Worker cleared (R103), matched up by walking the document as the Worker did; none if the counts differ. */
+function previewableBlocks(doc: PmNode, cleared: boolean[] | null | undefined): WeakSet<PmNode> {
+  const out = new WeakSet<PmNode>();
+  const blocks = htmlBlocksOf(doc);
+  if (!Array.isArray(cleared) || cleared.length !== blocks.length) return out;
+  blocks.forEach((node, i) => { if (cleared[i] === true) out.add(node); });
+  return out;
+}
+
 export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions): Promise<ReviewEditor> {
   const info = analyzeSource(o.markdown);
   // R101: the parsed document is finished (highlight marks, heading ids) in one linear pass before the view exists.
   let built: BuiltDocument | null = null;
+  let previewable = new WeakSet<PmNode>();
   const headings = () => built?.headings ?? new Map<string, number>();
   const buildOnce: MilkdownPlugin = (ctx) => {
     ctx.record(Built);
@@ -87,6 +100,7 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
       const parse = ctx.get(parserCtx);
       ctx.set(parserCtx, ((markdown: string) => {
         built = buildDocument(parse(markdown), o.highlight);
+        previewable = previewableBlocks(built.doc, o.html);
         return built.doc;
       }) as typeof parse);
       ctx.done(Built);
@@ -121,7 +135,7 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
 
   const views = [
     $view(frontMatterSchema.node, () => frontMatterView),
-    $view(htmlBlockSchema.node, () => htmlBlockView(o.links)),
+    $view(htmlBlockSchema.node, () => htmlBlockView(o.links, (node) => previewable.has(node))),
     $view(mathBlockSchema.node, () => mathBlockView),
     $view(alertSchema.node, () => alertView),
     $view(mermaidSchema.node, () => mermaidView({ mermaid: o.mermaid, theme: o.theme })),

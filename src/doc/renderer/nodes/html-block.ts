@@ -1,31 +1,36 @@
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import type { NodeViewConstructor } from '@milkdown/kit/prose/view';
-import { previewBudget } from '../../html-prescan';
+import { HTML_SANITIZE_BUDGET_MS } from '../../guard-protocol';
 import type { LinkContext } from '../../links';
 import { sanitizeHtml } from '../../sanitize';
 import { chip, sourceBlock } from './chip';
 
 /**
  * A raw HTML block: a labelled chip with a sanitized preview and the original text behind a disclosure. One factory per
- * document: blocks are pre-scanned (R96) in document order, and one that is too long, has a tag with too many attributes,
- * or would take the document past its preview allowance shows its source with a plain note instead of a preview.
+ * document (R103): a block is previewed only if the parse Worker cleared it (`previewable`) and the page has spent less
+ * than 300 ms sanitizing this document's HTML so far; otherwise it shows its source with a plain note.
  */
-export function htmlBlockView(links?: LinkContext): NodeViewConstructor {
-  const allow = previewBudget();
-  // The document never changes (read-only), so a node drawn again keeps the answer it got the first time.
-  const decided = new WeakMap<PmNode, boolean>();
+export function htmlBlockView(links: LinkContext | undefined, previewable: (node: PmNode) => boolean, now: () => number = () => performance.now()): NodeViewConstructor {
+  let spent = 0;
+  // The document never changes (read-only), so a node drawn again keeps the answer, and the clean copy, it got the first time.
+  const decided = new WeakMap<PmNode, DocumentFragment | null>();
   return (node) => {
     const value = String(node.attrs.value);
-    let preview = decided.get(node);
-    if (preview === undefined) {
-      preview = allow(value);
-      decided.set(node, preview);
+    let clean = decided.get(node);
+    if (clean === undefined) {
+      clean = null;
+      if (previewable(node) && spent < HTML_SANITIZE_BUDGET_MS) {
+        const t0 = now();
+        clean = sanitizeHtml(value, links);
+        spent += now() - t0;
+      }
+      decided.set(node, clean);
     }
     const { dom, body } = chip('html_block', 'Raw HTML (a safe preview; your text is kept as written)');
-    if (preview) {
+    if (clean !== null) {
       const box = document.createElement('div');
       box.setAttribute('data-role', 'html-preview');
-      box.append(sanitizeHtml(value, links)); // a DocumentFragment: appended with DOM calls, never written as a string
+      box.append(clean.cloneNode(true)); // a sanitized DocumentFragment: copied and appended with DOM calls, never written as a string
       const details = document.createElement('details');
       const summary = document.createElement('summary');
       summary.textContent = 'Show the HTML';

@@ -25,7 +25,7 @@ function gateway(result: OpResult<'getFileText'>) {
   return { gw, calls };
 }
 const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [] };
-const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'ok', doc: t as GuardedText, highlight: PLAN, sourceSyntax: o.sourceSyntax ?? true }));
+const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'ok', doc: t as GuardedText, highlight: PLAN, html: [true], sourceSyntax: o.sourceSyntax ?? true }));
 const fileOk = (text: string): OpResult<'getFileText'> => ({ ok: true, data: { text, blobSha: 'c'.repeat(40), size: text.length } });
 
 function fakeEditor(): ReviewEditor & { destroyed: boolean } {
@@ -55,7 +55,7 @@ describe('DocumentView', () => {
   test('guard runs before the editor, and the editor is destroyed when the view goes away', async () => {
     const order: string[] = [];
     const ed = fakeEditor();
-    await show(gateway(fileOk('x')).gw, { guard: async (t) => { order.push('guard'); return { status: 'ok', doc: t as GuardedText, highlight: null, sourceSyntax: true }; }, createEditor: async () => { order.push('editor'); return ed; } });
+    await show(gateway(fileOk('x')).gw, { guard: async (t) => { order.push('guard'); return { status: 'ok', doc: t as GuardedText, highlight: null, html: null, sourceSyntax: true }; }, createEditor: async () => { order.push('editor'); return ed; } });
     expect(order).toEqual(['guard', 'editor']);
     await act(async () => root.unmount());
     expect(ed.destroyed).toBe(true);
@@ -159,5 +159,36 @@ describe('DocumentView', () => {
     const now = host.querySelector('[data-role="source-view"]')!.shadowRoot!.querySelector('.cm-editor');
     expect(now).toBe(cm);
     expect(cm!.isConnected).toBe(true);
+  });
+
+  test('R105: the Source view is built once per file and kept, hidden, while the document is shown', async () => {
+    await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: okGuard(), createEditor: async () => fakeEditor() });
+    const btn = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement;
+    const sv = () => host.querySelector('[data-role="source-view"]') as HTMLElement | null;
+    expect(sv()).toBeNull(); // not built until it is first asked for
+    await act(async () => { btn('Source').click(); });
+    const cm = sv()!.shadowRoot!.querySelector('.cm-editor');
+    expect(cm).not.toBeNull();
+    for (const [mode, hidden] of [['Rendered', true], ['Source', false], ['Rendered', true], ['Source', false]] as const) {
+      await act(async () => { btn(mode).click(); });
+      expect(sv()!.hasAttribute('hidden'), mode).toBe(hidden);
+      expect(sv()!.shadowRoot!.querySelector('.cm-editor')).toBe(cm);
+    }
+  });
+
+  test("N6: switching files never builds the editor from the previous document with the new file's links", async () => {
+    const texts: Record<string, string> = { 'a.md': '# A\n', 'b.md': '# B\n' };
+    const gw: Gateway = {
+      async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+        const path = (req.vars as { path: string }).path;
+        if (path === 'b.md') await new Promise((r) => setTimeout(r, 5));
+        return fileOk(texts[path]!) as unknown as OpResult<N>;
+      },
+    };
+    const createEditor = vi.fn(async (_el: HTMLElement, _o: Parameters<typeof createReviewEditor>[1]) => fakeEditor());
+    await show(gw, { guard: okGuard(), createEditor }, { path: 'a.md' });
+    await show(gw, { guard: okGuard(), createEditor }, { path: 'b.md' });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(createEditor.mock.calls.map(([, o]) => [o.markdown, o.links?.path])).toEqual([['# A\n', 'a.md'], ['# B\n', 'b.md']]);
   });
 });

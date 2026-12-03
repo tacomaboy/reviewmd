@@ -1,13 +1,17 @@
-// What the main thread and the parse Worker agree on (R96). No imports: the Worker bundle stays small, and both sides
-// validate every message against these shapes; anything else is ignored.
+// What the main thread and the parse Worker agree on (R96, R104). No imports: the Worker bundle stays small, and both
+// sides validate every message against these shapes; anything else is ignored.
 //
 //   worker → { type: 'ready' }                    once its parser is built (the page may have sent the text already)
 //   page   → { text }
-//   worker → { type: 'parsed', ok, nodes }        ok: false = the parser threw, or would have dropped content (R98);
+//   worker → { type: 'parsed', ok, nodes }        ok: false = the parser threw, or would have dropped content (R98, R106);
 //                                                 nodes = how many nodes the page will draw (R102)
-//   worker → { type: 'extras', highlight, sourceSyntax }
+//   worker → { type: 'highlight', plan }          then, one answer per category, in this order (R104):
+//   worker → { type: 'html', cleared }              the code highlighting plan; which raw HTML blocks may be previewed;
+//   worker → { type: 'source', syntax }             whether the Source view may use Markdown syntax
 //
-// Timers on the page: load 15,000 ms until 'ready'; parse 2,000 ms from 'ready' until 'parsed'; extras 2,000 ms from 'parsed'.
+// Timers on the page: load 15,000 ms until 'ready'; parse 2,000 ms from 'ready' until 'parsed'; answers 2,000 ms from
+// 'parsed'. A category that has not arrived by then takes its conservative default: no highlighting, no previews, plain
+// Source view. An answer whose payload is malformed takes that default too.
 
 export const MAX_DOC_BYTES = 1_048_576;
 export const LOAD_TIMEOUT_MS = 15_000;
@@ -22,8 +26,16 @@ export const HIGHLIGHT_BLOCK_CHARS = 20_000;
 export const HIGHLIGHT_LINE_CHARS = 1_000;
 export const HIGHLIGHT_DOC_CHARS = 200_000;
 export const HIGHLIGHT_MAX_RANGES = 30_000;
-/** The Source view gets Markdown syntax only if the Worker's run of the same parser took at most this long. */
-export const SOURCE_SYNTAX_BUDGET_MS = 500;
+/** R105: the Source view gets Markdown syntax only if the Worker finished the same EditorState's syntax tree within this. */
+export const SOURCE_SYNTAX_BUDGET_MS = 150;
+
+/** R103: a raw HTML block is previewable only if parse5 builds it within these, and the document within the time budget. */
+export const HTML_MAX_ELEMENTS = 2000;
+export const HTML_MAX_DEPTH = 64;
+export const HTML_MAX_ATTRS = 64;
+export const HTML_WORKER_BUDGET_MS = 300;
+/** R103: the page stops previewing once it has spent this long sanitizing one document's raw HTML. */
+export const HTML_SANITIZE_BUDGET_MS = 300;
 
 /**
  * Highlighting for the document's code blocks, in document order: per block either null (shown plain) or its text length
@@ -38,7 +50,9 @@ export type GuardRequest = { text: string };
 export type WorkerMessage =
   | { type: 'ready' }
   | { type: 'parsed'; ok: boolean; nodes: number }
-  | { type: 'extras'; highlight: HighlightPlan | null; sourceSyntax: boolean };
+  | { type: 'highlight'; plan: HighlightPlan | null }
+  | { type: 'html'; cleared: boolean[] | null }
+  | { type: 'source'; syntax: boolean };
 
 export const HLJS_CLASS = /^hljs-[a-z0-9_-]{1,40}$/;
 const MAX_CLASSES = 512;
@@ -101,12 +115,23 @@ export function readWorkerMessage(x: unknown): WorkerMessage | null {
     const nodes = own(x, 'nodes');
     return typeof ok === 'boolean' && isIndex(nodes) ? { type, ok, nodes } : null;
   }
-  if (type === 'extras') {
-    const highlight = own(x, 'highlight');
-    const sourceSyntax = own(x, 'sourceSyntax');
-    if (typeof sourceSyntax !== 'boolean') return null;
-    if (highlight !== null && !checkHighlightPlan(highlight)) return null;
-    return { type, highlight: highlight as HighlightPlan | null, sourceSyntax };
+  // A known category always counts as answered; a malformed payload is its conservative default (R104).
+  if (type === 'highlight') {
+    const plan = own(x, 'plan');
+    return { type, plan: checkHighlightPlan(plan) ? plan : null };
   }
+  if (type === 'html') return { type, cleared: readCleared(own(x, 'cleared')) };
+  if (type === 'source') return { type, syntax: own(x, 'syntax') === true };
   return null;
+}
+
+function readCleared(x: unknown): boolean[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: boolean[] = [];
+  for (let i = 0; i < x.length; i++) {
+    const b: unknown = x[i];
+    if (typeof b !== 'boolean') return null;
+    out.push(b);
+  }
+  return out;
 }

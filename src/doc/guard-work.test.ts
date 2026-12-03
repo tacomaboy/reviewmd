@@ -1,7 +1,10 @@
 import { NodeType } from '@milkdown/kit/prose/model';
 import { describe, expect, test, vi } from 'vitest';
-import { checkHighlightPlan, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, NODE_BUDGET, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan } from './guard-protocol';
-import { buildHighlightPlan, countNodes, extrasFor, parseChecked, sourceSyntaxCleared } from './guard-work';
+import {
+  checkHighlightPlan, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_ELEMENTS,
+  HTML_WORKER_BUDGET_MS, NODE_BUDGET, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan,
+} from './guard-protocol';
+import { buildHighlightPlan, countNodes, htmlClearance, parseChecked, sourceSyntaxCleared } from './guard-work';
 import { createDocParser } from './renderer/schema';
 
 const fence = (lang: string, body: string) => '```' + lang + '\n' + body + '\n```\n';
@@ -17,7 +20,6 @@ describe('the Worker side of the parse guard', () => {
     expect(HIGHLIGHT_BLOCK_CHARS).toBe(20_000);
     expect(HIGHLIGHT_LINE_CHARS).toBe(1_000);
     expect(HIGHLIGHT_DOC_CHARS).toBe(200_000);
-    expect(SOURCE_SYNTAX_BUDGET_MS).toBe(500);
   });
 
   test('a code block is highlighted into ranges over its text, with hljs-* class names only, in document order', async () => {
@@ -52,19 +54,6 @@ describe('the Worker side of the parse guard', () => {
     expect(plan.blocks.map((b) => b !== null)).toEqual([...Array(10).fill(true), false, false]);
   });
 
-  test('the extras for an ordinary file: a plan, and Source syntax cleared', async () => {
-    const md = '# a\n\n' + fence('js', 'let y');
-    const x = extrasFor(await parse(md), md);
-    expect(x.sourceSyntax).toBe(true);
-    expect(x.highlight?.blocks).toHaveLength(1);
-  });
-
-  test('Source syntax is only cleared when the Source view parser finishes within 500 ms', () => {
-    let t = 0;
-    expect(sourceSyntaxCleared('# a\n', () => (t += 100))).toBe(true);
-    t = 0;
-    expect(sourceSyntaxCleared('# a\n', () => (t += 501))).toBe(false);
-  });
 
   test('content the Milkdown parser would silently drop makes parsed.ok false (R98); so does a parser that throws', async () => {
     const parser = await createDocParser();
@@ -130,5 +119,91 @@ describe('node and range budgets (R101, R102)', () => {
     const near = await parse('a\n\n'.repeat(29_995) + fence('json', '1,1,1,1,1,1,1,1,1,1'));
     expect(countNodes(near)).toBe(1 + 29_995 * 2 + 2); // doc, paragraphs and their text, the code block and its text
     expect(buildHighlightPlan(near).blocks[0]).toBeNull();
+  });
+});
+
+// R103: raw HTML is previewed only if parse5 (the HTML standard's tree builder, as DOMParser runs it for DOMPurify) builds
+// it within the limits in the Worker: elements ≤ 2,000, depth ≤ 64, attributes ≤ 64 on every element, ≤ 300 ms per document.
+describe('HTML previews are cleared in the Worker by parse5 (R103)', () => {
+  const attrs = (n: number, prefix = 'a') => Array.from({ length: n }, (_, i) => `${prefix}${i}`).join(' ');
+  const html = async (block: string) => htmlClearance(await parse(block.trim() + '\n'));
+
+  test('the limits are the agreed ones', () => {
+    expect([HTML_MAX_ELEMENTS, HTML_MAX_DEPTH, HTML_MAX_ATTRS, HTML_WORKER_BUDGET_MS]).toEqual([2000, 64, 64, 300]);
+  });
+
+  test('one answer per HTML block, in document order, nested blocks included; inline HTML is not a block', async () => {
+    const doc = await parse('<div>a</div>\n\n> [!NOTE]\n> x\n>\n> <p>b</p>\n\n- item\n\n  <div>c</div>\n\ntext <b>inline</b>\n\n<div ' + attrs(65) + '>d</div>\n');
+    expect(htmlClearance(doc)).toEqual([true, true, true, false]);
+  });
+
+  test('64 attributes, 64 levels and 2,000 elements are fine; one more of any is not', async () => {
+    expect(await html('<div ' + attrs(64) + '>x</div>')).toEqual([true]);
+    expect(await html('<div ' + attrs(65) + '>x</div>')).toEqual([false]);
+    // html, body and the block's own elements: 62 divs is depth 64
+    expect(await html('<div>'.repeat(62) + 'x')).toEqual([true]);
+    expect(await html('<div>'.repeat(63) + 'x')).toEqual([false]);
+    expect(await html('<p>' + '<i>x</i>'.repeat(1996))).toEqual([true]);
+    expect(await html('<p>' + '<i>x</i>'.repeat(1997))).toEqual([false]);
+  });
+
+  test('the sweep inputs are refused, each quickly', async () => {
+    const cjk = (n: number) => Array.from({ length: n }, (_, i) => String.fromCharCode(0x4e00 + i)).join(' ');
+    const fmt = (n: number) => '<div><p>' + Array.from({ length: n }, (_, i) => `<b ${String.fromCharCode(0x4e00 + i)}>`).join('') + '<p>x'.repeat(n);
+    const hidden = (open: string, close: string) => `<div>${open}<a b="${close}<div ${cjk(9_000)}>"</div></div>`;
+    const inputs: Record<string, string> = {
+      'formatting reconstruction 300 x 300': fmt(300),
+      'formatting reconstruction 400 x 400': fmt(400),
+      'a quote in a comment hides a 9,000-attribute tag': hidden('<!--', '-->'),
+      'the same in <textarea>': hidden('<textarea>', '</textarea>'),
+      'the same in <title>': hidden('<title>', '</title>'),
+      'the same in <svg> CDATA': hidden('<svg><![CDATA[', ']]></svg>'),
+      '<body> attributes merging onto one element': Array.from({ length: 3 }, (_, k) => '<body ' + attrs(64, `b${k}x`) + '>').join(''),
+      '<html> attributes merging onto one element': Array.from({ length: 3 }, (_, k) => '<html ' + attrs(64, `h${k}x`) + '>').join(''),
+    };
+    for (const [name, block] of Object.entries(inputs)) {
+      const t0 = performance.now();
+      expect(await html(block), name).toEqual([false]);
+      expect(performance.now() - t0, name).toBeLessThan(1_000);
+    }
+  });
+
+  test('an unterminated quote is read as the HTML standard reads it: the tag never ends, so no element (and no attribute) is built', async () => {
+    const block = '<div a="' + '<div ' + Array.from({ length: 9_000 }, (_, i) => 'x' + i).join(' ') + '>';
+    const t0 = performance.now();
+    expect(await html(block)).toEqual([true]);
+    expect(performance.now() - t0).toBeLessThan(1_000);
+  });
+
+  test('once the document has spent 300 ms in parse5, the later blocks are not cleared', async () => {
+    let t = 0;
+    const doc = await parse('<p>a</p>\n\n<p>b</p>\n\n<p>c</p>\n\n<p>d</p>\n');
+    // every chunk parse5 is given costs 100 ms on this clock
+    expect(htmlClearance(doc, () => (t += 50))).toEqual([true, true, true, false]);
+  });
+});
+
+// R105: the Source view's syntax is cleared on the same EditorState the Source view builds (sourceState), finished to the end.
+describe('Source syntax is cleared on exactly what the Source view parses (R105)', () => {
+  test('the budget is 150 ms', () => {
+    expect(SOURCE_SYNTAX_BUDGET_MS).toBe(150);
+  });
+
+  test('a lone CR in a mixed-ending file splits the line in the Source view, so the heavy paragraph after it counts', () => {
+    expect(sourceSyntaxCleared('    x\r' + '[]('.repeat(8_000) + '\n')).toBe(false);
+    expect(sourceSyntaxCleared('~~~\n~~~\r' + '[]('.repeat(8_000) + '\n')).toBe(false);
+  });
+
+  test('CRLF and CR-only files are measured as the Source view splits them', () => {
+    expect(sourceSyntaxCleared('# a\r\n' + '[]('.repeat(8_000) + '\r\n')).toBe(false);
+    expect(sourceSyntaxCleared('x\r' + '[]('.repeat(8_000))).toBe(false);
+    for (const ok of ['# a\r\nb\r\n', 'a\rb\rc', 'a\r\nb\rc\n', '# a\n\n[x](y)\n']) expect(sourceSyntaxCleared(ok), JSON.stringify(ok)).toBe(true);
+  });
+
+  test('cleared only when the whole tree is finished within 150 ms', () => {
+    let t = 0;
+    expect(sourceSyntaxCleared('# a\n', () => (t += 75))).toBe(true);
+    t = 0;
+    expect(sourceSyntaxCleared('# a\n', () => (t += 151))).toBe(false);
   });
 });

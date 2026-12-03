@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import { language, syntaxTree } from '@codemirror/language';
+import { language, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import { describe, expect, test } from 'vitest';
 import { analyzeSource } from './source';
-import { sourceState } from './SourceView';
+import { sourceState } from './source-state';
+import { createSourceEditor } from './SourceView';
 
 const make = (text: string) => sourceState(analyzeSource(text));
 
@@ -54,5 +55,29 @@ describe('SourceView state', () => {
     expect(md.facet(language)?.name).toBe('markdown');
     expect(md.doc.lines).toBe(plain.doc.lines);
     expect(sourceState(info, { syntax: false }).facet(language)).toBeNull();
+  });
+});
+
+// R105: a cleared Source view finishes its syntax tree once, when it is created, so scrolling never starts a parse again.
+describe('createSourceEditor', () => {
+  test('with syntax, the tree covers the whole document as soon as the view exists', () => {
+    const text = '# a\n\n' + 'para [x](y) *z*\n\n'.repeat(2_000);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const { view } = createSourceEditor(host, text, { syntax: true, theme: 'light' });
+    try {
+      expect(view.state.doc.length).toBeGreaterThan(30_000);
+      expect(syntaxTreeAvailable(view.state, view.state.doc.length)).toBe(true); // the parse is finished: nothing left to do on scroll
+    } finally {
+      view.destroy();
+      host.remove();
+    }
+  });
+
+  test('without syntax there is no tree to build', () => {
+    const host = document.createElement('div');
+    const { view } = createSourceEditor(host, '# a\n', { syntax: false, theme: 'dark' });
+    expect(syntaxTree(view.state).length).toBe(0);
+    view.destroy();
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { NodeType } from '@milkdown/kit/prose/model';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { buildHighlightPlan, parseChecked } from '../guard-work';
+import { buildHighlightPlan, htmlClearance, parseChecked } from '../guard-work';
 import type { GuardedText } from '../parse-guard';
 import { createReviewEditor, type MermaidRenderer, type ReviewEditor } from './editor';
 import { createDocParser } from './schema';
@@ -10,13 +10,14 @@ const stub: MermaidRenderer = { render: async () => 'error' };
 const opened: ReviewEditor[] = [];
 afterEach(() => { opened.splice(0).forEach((e) => e.destroy()); document.body.replaceChildren(); });
 
-async function open(markdown: string, o: { mermaid?: MermaidRenderer; links?: { owner: string; repo: string; headOid: string; path: string } } = {}) {
+async function open(markdown: string, o: { mermaid?: MermaidRenderer; links?: { owner: string; repo: string; headOid: string; path: string }; html?: boolean[] | null } = {}) {
   const el = document.createElement('div');
   document.body.append(el);
-  // What DocumentView does: the guard's text and the Worker's highlighting plan (built here in-process).
+  // What DocumentView does: the guard's text and the Worker's answers (built here in-process).
   const parsed = parseChecked(await createDocParser(), markdown);
   const highlight = parsed.ok ? buildHighlightPlan(parsed.doc) : null;
-  const ed = await createReviewEditor(el, { markdown: markdown as GuardedText, theme: 'light', mermaid: o.mermaid ?? stub, links: o.links, highlight });
+  const html = o.html !== undefined ? o.html : parsed.ok ? htmlClearance(parsed.doc) : null;
+  const ed = await createReviewEditor(el, { markdown: markdown as GuardedText, theme: 'light', mermaid: o.mermaid ?? stub, links: o.links, highlight, html });
   opened.push(ed);
   return { el, ed };
 }
@@ -104,14 +105,14 @@ describe('createReviewEditor', () => {
     expect(a.map((x) => x.getAttribute('href'))).toEqual([`https://github.com/acme/docs/blob/${'b'.repeat(40)}/docs/other.md`, null]);
   });
 
-  test('raw HTML previews are pre-scanned: a tag with too many attributes, or a block that is too long, shows its source with a plain note', async () => {
+  test('R103: only blocks the Worker cleared are previewed; the others show their source with a plain note', async () => {
     const many = '<div ' + Array.from({ length: 65 }, (_, i) => `a${i}`).join(' ') + '>hello</div>';
-    const long = '<div>' + 'y'.repeat(20_000) + '</div>';
+    const deep = '<div>'.repeat(70) + 'deep';
     const { el } = await open(`${many}
 
 text
 
-${long}
+${deep}
 
 <p><b>fine</b></p>
 `);
@@ -125,13 +126,15 @@ ${long}
     expect(chips[2]!.querySelector('[data-role="html-preview"] b')?.textContent).toBe('fine');
   });
 
-  test('a document previews at most 200,000 characters of raw HTML; later blocks show their source', async () => {
-    const block = '<p>' + 'x'.repeat(19_990) + '</p>';
-    const { el } = await open(Array.from({ length: 11 }, () => block).join('\n\n') + '\n');
-    const chips = Array.from(el.querySelectorAll('[data-node="html_block"]'));
-    expect(chips).toHaveLength(11);
-    expect(chips.filter((c) => c.querySelector('[data-role="html-preview"]')).length).toBe(10);
-    expect(chips[10]!.textContent).toContain('Too complex to preview');
+  test("R103: no answer from the Worker, or one that does not match the document's blocks, previews nothing", async () => {
+    const md = '<p>a</p>\n\n<p>b</p>\n';
+    for (const html of [null, [true], [true, true, true]]) {
+      const { el } = await open(md, { html });
+      expect(el.querySelectorAll('[data-role="html-preview"]'), JSON.stringify(html)).toHaveLength(0);
+      expect(el.querySelectorAll('[data-role="html-too-complex"]')).toHaveLength(2);
+    }
+    const { el } = await open(md, { html: [false, true] });
+    expect(Array.from(el.querySelectorAll('[data-node="html_block"]')).map((c) => !!c.querySelector('[data-role="html-preview"]'))).toEqual([false, true]);
   });
 
   test('a fragment link scrolls to its heading instead of changing the address', async () => {
