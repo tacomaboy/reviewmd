@@ -1,9 +1,16 @@
 // The document schema: Milkdown's commonmark + gfm presets plus ReviewMD's source-preserving block nodes.
 // Headless on purpose: no editor view, no node views, no DOM. The renderer (Task 16) adds those.
 import { Clock, Container, Ctx, type MilkdownPlugin } from '@milkdown/kit/ctx';
-import { commands, config, init, keymap, parser, parserCtx, pasteRule, remarkPluginsCtx, schema, type Editor } from '@milkdown/kit/core';
-import { commonmark, imageSchema, linkSchema } from '@milkdown/kit/preset/commonmark';
-import { gfm } from '@milkdown/kit/preset/gfm';
+import { commands, config, init, keymap, parser, parserCtx, pasteRule, remarkPluginsCtx, schema, schemaCtx, type Editor } from '@milkdown/kit/core';
+import {
+  commonmark, hardbreakClearMarkPlugin, hardbreakFilterPlugin, headingSchema, imageSchema, inlineNodesCursorPlugin, inputRules as commonmarkInputRules,
+  keymap as commonmarkKeymap, linkSchema, markInputRules as commonmarkMarkInputRules, syncHeadingIdPlugin, syncListOrderPlugin,
+} from '@milkdown/kit/preset/commonmark';
+import {
+  autoInsertSpanPlugin, columnResizingPlugin, gfm, inputRules as gfmInputRules, keepTableAlignPlugin, keymap as gfmKeymap,
+  markInputRules as gfmMarkInputRules, pasteRules as gfmPasteRules, tableEditingPlugin,
+} from '@milkdown/kit/preset/gfm';
+import type { Schema } from '@milkdown/kit/prose/model';
 import { $nodeSchema } from '@milkdown/kit/utils';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import remarkFrontmatter from 'remark-frontmatter';
@@ -20,8 +27,10 @@ export const ALERT_KINDS = ['note', 'tip', 'important', 'warning', 'caution'] as
 export type AlertKind = (typeof ALERT_KINDS)[number];
 // The marker must end its line (or the paragraph): GitHub renders `> [!NOTE] text` as a plain block quote.
 const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n|$)/i;
-// Containers whose children are blocks: an HTML node directly inside one is a block, not inline HTML.
-const FLOW_PARENTS = new Set(['root', 'blockquote', 'listItem', 'footnoteDefinition']);
+// Containers whose children are blocks: an HTML node directly inside one is a block, not inline HTML. A blockquote is
+// renamed 'alertBlock' before its children are visited, so that name is here too (R98: otherwise the HTML stays inline,
+// the alert cannot be built, and Milkdown drops the whole alert).
+const FLOW_PARENTS = new Set(['root', 'blockquote', 'alertBlock', 'listItem', 'footnoteDefinition']);
 
 /** Rewrites front matter, block HTML, mermaid fences, block math and alerts into source-preserving node types. */
 function remarkReviewMd() {
@@ -192,9 +201,55 @@ export const safeImageSchema = imageSchema.extendSchema((prev) => (ctx) => {
   };
 });
 
-const replaced = new Set<unknown>([...linkSchema, ...imageSchema]);
-/** Milkdown's commonmark preset with its link and image swapped for the validated ones above. */
-export const reviewCommonmark: MilkdownPlugin[] = [...commonmark.filter((p) => !replaced.has(p)), ...safeLinkSchema, ...safeImageSchema];
+// Milkdown's heading writes an id made from the heading's text (and syncHeadingIdPlugin keeps it so). Document text must
+// not set ids in the app's page (sweep S4/S13): the read-only editor gives headings `user-content-<slug>` ids itself.
+export const reviewHeadingSchema = headingSchema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  return {
+    ...base,
+    toDOM: (node) => [`h${Math.min(6, Math.max(1, Math.trunc(Number(node.attrs.level)) || 1))}`, 0],
+  };
+});
+
+const replaced = new Set<unknown>([...linkSchema, ...imageSchema, ...headingSchema]);
+/** Milkdown's commonmark preset with its link, image and heading swapped for the ones above. */
+export const reviewCommonmark: MilkdownPlugin[] = [...commonmark.filter((p) => !replaced.has(p)), ...reviewHeadingSchema, ...safeLinkSchema, ...safeImageSchema];
+
+// Plugins that only matter while someone edits (input rules, key bindings, paste rules, and ProseMirror plugins that fix
+// up the document after each change). The read-only editor leaves them out (R96, sweep S15): syncHeadingIdPlugin, for one,
+// rewrote every heading in one transaction at startup, which took seconds on a file of many headings.
+const EDITING_ONLY = new Set<unknown>([
+  commonmarkInputRules, commonmarkMarkInputRules, commonmarkKeymap,
+  hardbreakClearMarkPlugin, hardbreakFilterPlugin, inlineNodesCursorPlugin, syncHeadingIdPlugin, syncListOrderPlugin,
+  gfmInputRules, gfmMarkInputRules, gfmPasteRules, gfmKeymap, keepTableAlignPlugin, autoInsertSpanPlugin, tableEditingPlugin, columnResizingPlugin,
+].flat(2));
+/** The commonmark plugins the read-only editor uses: schemas, commands and the remark plugins that shape parsing. */
+export const readOnlyCommonmark: MilkdownPlugin[] = reviewCommonmark.filter((p) => !EDITING_ONLY.has(p));
+/** The gfm plugins the read-only editor uses. */
+export const readOnlyGfm: MilkdownPlugin[] = gfm.filter((p) => !EDITING_ONLY.has(p));
+
+/**
+ * Counts the nodes this schema could not create. Milkdown's parser drops such a node (and everything in it) after a
+ * console.error; with this, a parse can fail closed instead (R98). It wraps each node type's own createAndFill, looked
+ * up on the prototype at call time.
+ */
+export function trackDrops(s: Schema): { count(): number; reset(): void } {
+  let n = 0;
+  for (const type of Object.values(s.nodes)) {
+    Object.defineProperty(type, 'createAndFill', {
+      configurable: true,
+      writable: true,
+      value: function createAndFill(this: typeof type, ...args: unknown[]) {
+        const made = (Object.getPrototypeOf(this).createAndFill as (...a: unknown[]) => unknown).apply(this, args);
+        if (made === null || made === undefined) n++;
+        return made;
+      },
+    });
+  }
+  return { count: () => n, reset: () => { n = 0; } };
+}
+
+export const DROPPED_CONTENT = 'Part of this document could not be built';
 
 export const customNodes: MilkdownPlugin[] = [frontMatterSchema, htmlBlockSchema, mermaidSchema, mathBlockSchema, alertSchema].flat();
 
@@ -217,5 +272,13 @@ export async function createDocParser(): Promise<(markdown: string) => PmNode> {
   const plugins: MilkdownPlugin[] = [schema, parser, commands, keymap, pasteRule, init({} as Editor), reviewRemark, ...reviewCommonmark, ...gfm, ...customNodes];
   const handlers = plugins.map((plugin) => plugin(ctx.produce()));
   await Promise.all(handlers.map((run) => run()));
-  return ctx.get(parserCtx);
+  const drops = trackDrops(ctx.get(schemaCtx));
+  const parse = ctx.get(parserCtx);
+  // R98: a node Milkdown could not create would be dropped silently; the parse fails instead.
+  return (markdown) => {
+    drops.reset();
+    const doc = parse(markdown);
+    if (drops.count() > 0) throw new Error(DROPPED_CONTENT);
+    return doc;
+  };
 }

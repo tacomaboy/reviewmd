@@ -1,20 +1,37 @@
-// Trusted Types: the page's policy (report-only now, enforced before launch) names `reviewmd-html` as one of the three
-// policies it allows. Creating a Worker from a URL string is a script sink, so the address goes through this policy,
-// which only hands out same-origin /assets/ files (and, in the dev server, /src/ files).
-type Policy = { createScriptURL(input: string): string };
+// Trusted Types (R91): the page's policy (report-only now, enforced before launch) allows a `reviewmd-worker` policy whose
+// only job is the parse Worker's script address. Creating a Worker from a URL string is a script sink, so the address goes
+// through this policy, which hands out exactly one kind of file: this origin's /assets/parse-worker*.js (and, only in a dev
+// build, the dev server's /src/doc/parse-worker.ts). Anything else throws.
+type Policy = { createScriptURL(input: string): unknown };
 type TrustedTypesApi = { createPolicy(name: string, rules: { createScriptURL(input: string): string }): Policy };
 
-let policy: Policy | null | undefined;
+export const WORKER_POLICY = 'reviewmd-worker';
 
-export function workerScriptUrl(path: string): string {
+const BUILT = /^\/assets\/parse-worker[A-Za-z0-9_-]*\.js$/;
+const DEV = /^\/src\/doc\/parse-worker\.ts(\?worker_file&type=module)?$/;
+
+/**
+ * True for this origin's `/assets/parse-worker….js` (letters, digits, `_` and `-` only between the prefix and `.js`: no
+ * `.map`, query, fragment, `..` or `//`), written as a path or as `origin + path`; plus the dev server's file when `dev`.
+ */
+export function isAllowedWorkerUrl(input: string, origin: string, dev: boolean): boolean {
+  if (typeof input !== 'string' || typeof origin !== 'string' || origin === '' || origin === 'null') return false;
+  const path = input.startsWith(`${origin}/`) ? input.slice(origin.length) : input;
+  return BUILT.test(path) || (dev && DEV.test(path));
+}
+
+let policy: Policy | null = null;
+
+function check(input: string): string {
+  const origin = (globalThis as { location?: { origin?: string } }).location?.origin ?? '';
+  if (!isAllowedWorkerUrl(input, origin, import.meta.env.DEV === true)) throw new TypeError('Refused script address');
+  return input;
+}
+
+/** The parse Worker's script address, checked (and, where the browser has Trusted Types, as a TrustedScriptURL). */
+export function workerScriptUrl(path: string): unknown {
   const api = (globalThis as { trustedTypes?: TrustedTypesApi }).trustedTypes;
-  if (api === undefined) return path;
-  policy ??= api.createPolicy('reviewmd-html', {
-    createScriptURL: (input) => {
-      const u = new URL(input, location.href);
-      if (u.origin !== location.origin || !/^\/(assets|src)\//.test(u.pathname)) throw new TypeError('Refused script address');
-      return input;
-    },
-  });
+  if (api === undefined) return check(path);
+  policy ??= api.createPolicy(WORKER_POLICY, { createScriptURL: check });
   return policy.createScriptURL(path);
 }

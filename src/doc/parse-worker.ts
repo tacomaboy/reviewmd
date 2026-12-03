@@ -1,24 +1,32 @@
 /// <reference lib="webworker" />
-// Runs the same parse the editor will run (syntax tree, document, source map) so a file that hangs or crashes it is stopped
-// here, in a Worker the page can terminate. The answer carries no document content, only whether the parse finished.
-import type { GuardRequest, GuardResponse } from './guard-protocol';
+// The parse guard's Worker (R96). It says 'ready' once its parser is built, then for the text it is sent: 'parsed' (did the
+// editor's own pipeline finish without throwing or dropping content) and 'extras' (the highlighting plan, and whether the
+// Source view may use Markdown syntax). Its answers carry no document content. Everything slow happens here, where the
+// page's timers can terminate it.
+import type { GuardRequest, WorkerMessage } from './guard-protocol';
+import { extrasFor, parseChecked } from './guard-work';
 import { createDocParser } from './renderer/schema';
-import { analyzeSource, parseMdast } from './source';
-import { buildSourceMap } from './sourcemap';
 
-const parser = createDocParser();
+const post = (m: WorkerMessage) => (self as unknown as { postMessage(m: WorkerMessage): void }).postMessage(m);
 
+const parser = createDocParser().then(
+  (parse) => { post({ type: 'ready' }); return parse; },
+  (e: unknown) => {
+    // Rethrown from a task of its own, so the page gets the Worker's error event (and answers 'load_failed').
+    setTimeout(() => { throw e; });
+    return new Promise<never>(() => {});
+  },
+);
+
+let busy = false;
 self.onmessage = async (e: MessageEvent<GuardRequest>) => {
-  let ok: boolean;
-  try {
-    const text = typeof e.data?.text === 'string' ? e.data.text : '';
-    const info = analyzeSource(text);
-    const root = parseMdast(info.text);
-    const doc = (await parser)(info.text);
-    buildSourceMap(info, root, doc);
-    ok = true;
-  } catch {
-    ok = false;
-  }
-  (self as unknown as { postMessage(m: GuardResponse): void }).postMessage({ ok });
+  if (busy) return; // one text per Worker
+  busy = true;
+  const parse = await parser;
+  const text = typeof e.data?.text === 'string' ? e.data.text : '';
+  const r = parseChecked(parse, text);
+  post({ type: 'parsed', ok: r.ok });
+  if (!r.ok) return;
+  const { highlight, sourceSyntax } = extrasFor(r.doc, r.text);
+  post({ type: 'extras', highlight, sourceSyntax });
 };

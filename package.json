@@ -28,7 +28,6 @@
     "@codemirror/view": "6.44.0",
     "@milkdown/kit": "7.23.1",
     "dompurify": "3.5.0",
-    "hast-util-to-dom": "4.0.1",
     "lowlight": "3.3.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",

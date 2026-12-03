@@ -4,6 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
+import type { HighlightPlan } from './guard-protocol';
+import type { GuardedText, GuardResult } from './parse-guard';
 import type { createReviewEditor, ReviewEditor } from './renderer/editor';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -22,6 +24,8 @@ function gateway(result: OpResult<'getFileText'>) {
   const gw: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { calls.push(req as OpRequest); return result as unknown as OpResult<N>; } };
   return { gw, calls };
 }
+const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [] };
+const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'ok', doc: t as GuardedText, highlight: PLAN, sourceSyntax: o.sourceSyntax ?? true }));
 const fileOk = (text: string): OpResult<'getFileText'> => ({ ok: true, data: { text, blobSha: 'c'.repeat(40), size: text.length } });
 
 function fakeEditor(): ReviewEditor & { destroyed: boolean } {
@@ -37,21 +41,21 @@ async function show(gw: Gateway, deps: DocumentViewProps['deps'], more: Partial<
 describe('DocumentView', () => {
   test('loads the file at the head commit, guards the parse, then builds the editor with the app theme', async () => {
     const { gw, calls } = gateway(fileOk('# hi\n'));
-    const guard = vi.fn(async () => 'ok' as const);
+    const guard = okGuard();
     const ed = fakeEditor();
     const createEditor = vi.fn(async (_el: HTMLElement, _o: Parameters<typeof createReviewEditor>[1]) => ed);
     await show(gw, { guard, createEditor });
     expect(calls).toEqual([{ op: 'getFileText', pr: PR, vars: { ref: OID, path: 'docs/spec.md' } }]);
     expect(guard).toHaveBeenCalledWith('# hi\n');
     const o = createEditor.mock.calls[0]![1];
-    expect(o).toMatchObject({ markdown: '# hi\n', theme: 'dark', links: { owner: 'acme', repo: 'docs', headOid: OID, path: 'docs/spec.md' } });
+    expect(o).toMatchObject({ markdown: '# hi\n', theme: 'dark', highlight: PLAN, links: { owner: 'acme', repo: 'docs', headOid: OID, path: 'docs/spec.md' } });
     expect(host.querySelector('[data-role="doc-body"]')).not.toBeNull();
   });
 
   test('guard runs before the editor, and the editor is destroyed when the view goes away', async () => {
     const order: string[] = [];
     const ed = fakeEditor();
-    await show(gateway(fileOk('x')).gw, { guard: async () => { order.push('guard'); return 'ok'; }, createEditor: async () => { order.push('editor'); return ed; } });
+    await show(gateway(fileOk('x')).gw, { guard: async (t) => { order.push('guard'); return { status: 'ok', doc: t as GuardedText, highlight: null, sourceSyntax: true }; }, createEditor: async () => { order.push('editor'); return ed; } });
     expect(order).toEqual(['guard', 'editor']);
     await act(async () => root.unmount());
     expect(ed.destroyed).toBe(true);
@@ -61,9 +65,10 @@ describe('DocumentView', () => {
   test.each([
     ['too_large', 'too large'],
     ['timeout', 'too complicated'],
+    ['failed', 'too complicated'],
   ] as const)('%s: a plain message with a link to the file on GitHub, and no editor', async (verdict, words) => {
     const createEditor = vi.fn();
-    await show(gateway(fileOk('x')).gw, { guard: async () => verdict, createEditor });
+    await show(gateway(fileOk('x')).gw, { guard: async () => ({ status: verdict }), createEditor });
     expect(createEditor).not.toHaveBeenCalled();
     const panel = host.querySelector('[role="alert"],[data-role="doc-notice"]')!;
     expect(panel.textContent).toContain(words);
@@ -77,7 +82,7 @@ describe('DocumentView', () => {
   test('a file that cannot be loaded says so and offers to try again', async () => {
     const { gw } = gateway({ ok: false, error: { code: 'upstream', message: 'x' } });
     const createEditor = vi.fn();
-    await show(gw, { guard: async () => 'ok', createEditor });
+    await show(gw, { guard: okGuard(), createEditor });
     expect(createEditor).not.toHaveBeenCalled();
     expect(host.textContent).toContain("couldn't load this file");
     expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Try again')).toBe(true);
@@ -85,20 +90,73 @@ describe('DocumentView', () => {
 
   test('a file that is too large for GitHub to hand over is shown the same way as too_large', async () => {
     const { gw } = gateway({ ok: false, error: { code: 'invalid', message: 'x' } });
-    await show(gw, { guard: async () => 'ok', createEditor: vi.fn() });
+    await show(gw, { guard: okGuard(), createEditor: vi.fn() });
     expect(host.querySelector('a')?.getAttribute('href')).toBe(GITHUB);
   });
 
   test('Rendered | Source toggle: Source shows the file text read-only, Rendered brings the document back', async () => {
     const ed = fakeEditor();
-    await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: async () => 'ok', createEditor: async () => ed });
+    await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: okGuard(), createEditor: async () => ed });
     const btn = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement;
     expect(btn('Rendered').getAttribute('aria-pressed')).toBe('true');
     await act(async () => { btn('Source').click(); });
     expect(btn('Source').getAttribute('aria-pressed')).toBe('true');
-    expect(host.querySelector('[data-role="source-view"]')?.textContent).toBeDefined();
+    // review Minor 6: the Source view really is there: its host has a shadow root holding CodeMirror
+    const sv = host.querySelector('[data-role="source-view"]');
+    expect(sv).not.toBeNull();
+    expect(sv!.shadowRoot?.querySelector('.cm-editor')).not.toBeNull();
+    expect(sv!.shadowRoot?.querySelector('.cm-content')?.textContent).toContain('line two');
     expect(host.querySelector('[data-role="doc-body"]')!.hasAttribute('hidden')).toBe(true);
     await act(async () => { btn('Rendered').click(); });
     expect(host.querySelector('[data-role="doc-body"]')!.hasAttribute('hidden')).toBe(false);
+  });
+
+  test('the Worker could not be loaded (load_failed): the "couldn\'t load" message with Try again, which runs the guard again', async () => {
+    const guard = vi.fn(async (): Promise<GuardResult> => ({ status: 'load_failed' }));
+    const createEditor = vi.fn();
+    await show(gateway(fileOk('x')).gw, { guard, createEditor });
+    expect(host.textContent).toContain("couldn't load this file");
+    expect(host.textContent).not.toContain('too complicated');
+    const again = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Try again')!;
+    await act(async () => { again.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(createEditor).not.toHaveBeenCalled();
+  });
+
+  test('a document the page cannot draw (e.g. content would be dropped) says so and offers the source', async () => {
+    await show(gateway(fileOk('# hi\n')).gw, { guard: okGuard(), createEditor: async () => { throw new Error('content could not be built'); } });
+    expect(host.textContent).toContain("couldn't draw this document");
+    const btn = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Show the source')!;
+    await act(async () => { btn.click(); });
+    expect(host.querySelector('[data-role="source-view"]')?.shadowRoot?.querySelector('.cm-editor')).not.toBeNull();
+  });
+
+  test('Source view gets Markdown syntax only when the Worker cleared it', async () => {
+    for (const sourceSyntax of [true, false]) {
+      await show(gateway(fileOk('# hi\n')).gw, { guard: okGuard({ sourceSyntax }), createEditor: async () => fakeEditor() });
+      const btn = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Source')!;
+      await act(async () => { btn.click(); });
+      expect(host.querySelector('[data-role="source-view"]')!.getAttribute('data-syntax')).toBe(sourceSyntax ? 'markdown' : 'plain');
+      await act(async () => root.unmount());
+      root = createRoot(host);
+    }
+  });
+
+  test('changing the theme never rebuilds the editor or the Source view (R96)', async () => {
+    const createEditor = vi.fn(async () => fakeEditor());
+    await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: okGuard(), createEditor });
+    const btn = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement;
+    await act(async () => { btn('Source').click(); });
+    const cm = host.querySelector('[data-role="source-view"]')!.shadowRoot!.querySelector('.cm-editor');
+    expect(cm).not.toBeNull();
+    for (const t of ['light', 'dark', 'light']) {
+      await act(async () => { document.documentElement.setAttribute('data-theme', t); await new Promise((r) => setTimeout(r, 0)); });
+    }
+    expect(host.querySelector('.doc')!.getAttribute('data-theme')).toBe('light');
+    expect(createEditor).toHaveBeenCalledTimes(1);
+    const now = host.querySelector('[data-role="source-view"]')!.shadowRoot!.querySelector('.cm-editor');
+    expect(now).toBe(cm);
+    expect(cm!.isConnected).toBe(true);
   });
 });

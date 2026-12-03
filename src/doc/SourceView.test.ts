@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { language, syntaxTree } from '@codemirror/language';
 import { describe, expect, test } from 'vitest';
 import { analyzeSource } from './source';
 import { sourceState } from './SourceView';
@@ -42,5 +43,16 @@ describe('SourceView state', () => {
     expect(s.readOnly).toBe(true);
     expect(s.doc.lines).toBe(4);
     expect(s.doc.line(2).text).toBe('two');
+  });
+
+  test('Markdown syntax only when the Worker cleared it (R96); plain text otherwise, with the same lines and gutters', () => {
+    const info = analyzeSource('# a\n\n[](x)\n');
+    const plain = sourceState(info);
+    expect(plain.facet(language)).toBeNull();
+    expect(syntaxTree(plain).length).toBe(0);
+    const md = sourceState(info, { syntax: true });
+    expect(md.facet(language)?.name).toBe('markdown');
+    expect(md.doc.lines).toBe(plain.doc.lines);
+    expect(sourceState(info, { syntax: false }).facet(language)).toBeNull();
   });
 });

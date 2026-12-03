@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
 import './doc.css';
 import { EXTERNAL_REL, githubFileUrl } from './links';
-import { guardParse } from './parse-guard';
+import type { HighlightPlan } from './guard-protocol';
+import { guardParse, type GuardedText } from './parse-guard';
 import { createReviewEditor, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
 import { SourceView } from './SourceView';
 
@@ -21,8 +22,8 @@ export type DocumentViewProps = {
 type Phase =
   | { s: 'loading' }
   | { s: 'error' }
-  | { s: 'blocked'; why: 'too_large' | 'timeout' }
-  | { s: 'ready'; text: string };
+  | { s: 'blocked'; why: 'too_large' | 'complicated' }
+  | { s: 'ready'; doc: GuardedText; highlight: HighlightPlan | null; sourceSyntax: boolean };
 
 const appTheme = (): 'light' | 'dark' => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
 
@@ -44,6 +45,9 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   const [mode, setMode] = useState<'rendered' | 'source'>('rendered');
   const [drawFailed, setDrawFailed] = useState(false);
   const theme = useAppTheme();
+  // The editor is built with the theme of the moment; later changes are CSS only, never a rebuild (R96).
+  const themeNow = useRef(theme);
+  themeNow.current = theme;
   const body = useRef<HTMLDivElement>(null);
   const guard = deps?.guard ?? guardParse;
   const createEditor = deps?.createEditor ?? createReviewEditor;
@@ -61,28 +65,32 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
         setPhase(res.error.code === 'invalid' ? { s: 'blocked', why: 'too_large' } : { s: 'error' });
         return;
       }
-      const verdict = await guard(res.data.text);
+      const r = await guard(res.data.text);
       if (!live) return;
-      setPhase(verdict === 'ok' ? { s: 'ready', text: res.data.text } : { s: 'blocked', why: verdict });
+      if (r.status === 'ok') setPhase({ s: 'ready', doc: r.doc, highlight: r.highlight, sourceSyntax: r.sourceSyntax });
+      // The Worker never loaded (slow network, or its script was refused): the same "couldn't load" state, with Try again.
+      else if (r.status === 'load_failed') setPhase({ s: 'error' });
+      else setPhase({ s: 'blocked', why: r.status === 'too_large' ? 'too_large' : 'complicated' });
     })();
     return () => { live = false; };
     // pr is an object; its parts are what identify it
   }, [gateway, pr.owner, pr.repo, pr.number, headOid, path, attempt]);
 
-  const text = phase.s === 'ready' ? phase.text : null;
+  const doc = phase.s === 'ready' ? phase.doc : null;
+  const highlight = phase.s === 'ready' ? phase.highlight : null;
   const renderer = mermaid ?? noMermaid;
   useEffect(() => {
     const el = body.current;
-    if (text === null || !el) return;
+    if (doc === null || !el) return;
     let live = true;
     let editor: ReviewEditor | null = null;
     setDrawFailed(false);
-    createEditor(el, { markdown: text, theme, mermaid: renderer, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
+    createEditor(el, { markdown: doc, theme: themeNow.current, mermaid: renderer, highlight, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
       () => { if (live) setDrawFailed(true); },
     );
     return () => { live = false; editor?.destroy(); el.replaceChildren(); };
-  }, [text, theme, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
+  }, [doc, highlight, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
@@ -111,7 +119,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
       </div>
       {drawFailed ? <p role="alert">ReviewMD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
       <div data-role="doc-body" ref={body} hidden={mode !== 'rendered'} />
-      {mode === 'source' ? <SourceView text={phase.text} theme={theme} /> : null}
+      {mode === 'source' ? <SourceView text={phase.doc} theme={theme} syntax={phase.sourceSyntax} /> : null}
     </div>
   );
 }

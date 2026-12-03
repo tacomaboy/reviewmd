@@ -1,5 +1,5 @@
-import { Node as PmNode } from '@milkdown/kit/prose/model';
-import { describe, expect, test } from 'vitest';
+import { Node as PmNode, NodeType } from '@milkdown/kit/prose/model';
+import { describe, expect, test, vi } from 'vitest';
 import { createDocParser } from './schema';
 
 describe('createDocParser (R86)', () => {
@@ -71,5 +71,43 @@ describe('inline raw HTML', () => {
     const html: string[] = [];
     d.descendants((n) => { if (n.type.name === 'html') html.push(String(n.attrs.value)); });
     expect(html.join('')).toContain('<img src=x onerror=alert(1)>');
+  });
+});
+
+// R98 (sweep S3, S10): content is never dropped silently.
+describe('alerts with HTML blocks, and content the parser cannot build', () => {
+  const shape = (n: PmNode): unknown => (n.isText ? 'text' : n.childCount === 0 ? n.type.name : { [n.type.name]: Array.from({ length: n.childCount }, (_, i) => shape(n.child(i))) });
+
+  test('an alert holding an HTML comment keeps its text and gets an HTML chip', async () => {
+    const parse = await createDocParser();
+    const d = parse('before\n\n> [!IMPORTANT]\n> Send the release key.\n>\n> <!-- x -->\n\nafter\n');
+    expect(shape(d)).toEqual({ doc: [{ paragraph: ['text'] }, { alert: [{ paragraph: ['text'] }, 'html_block'] }, { paragraph: ['text'] }] });
+    expect(d.child(1).attrs.kind).toBe('important');
+    expect(d.child(1).textContent).toContain('Send the release key.');
+    expect(d.child(1).child(1).attrs.value).toBe('<!-- x -->');
+  });
+
+  test('the <div> variant, and HTML first in the alert, both keep the alert', async () => {
+    const parse = await createDocParser();
+    expect(shape(parse('> [!WARNING]\n> <div>x</div>\n>\n> Before merging, run it.\n'))).toEqual({ doc: [{ alert: ['html_block', { paragraph: ['text'] }] }] });
+    expect(shape(parse('> [!NOTE]\n> > [!TIP]\n> > <details>x</details>\n'))).toEqual({ doc: [{ alert: [{ alert: ['html_block'] }] }] });
+  });
+
+  test('a node the parser cannot create fails the parse instead of disappearing', async () => {
+    const parse = await createDocParser();
+    const real = NodeType.prototype.createAndFill;
+    // Stands in for Milkdown's createNodeInParserFail: it console.errors and drops the node. Here the alert cannot be built.
+    const spy = vi.spyOn(NodeType.prototype, 'createAndFill').mockImplementation(function (this: NodeType, ...a: Parameters<NodeType['createAndFill']>) {
+      return this.name === 'alert' ? null : real.apply(this, a);
+    });
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => parse('before\n\n> [!NOTE]\n> hidden text\n\nafter\n')).toThrow(/could not be built/);
+      expect(() => parse('plain\n')).not.toThrow();
+    } finally {
+      spy.mockRestore();
+      quiet.mockRestore();
+    }
+    expect(parse('> [!NOTE]\n> back\n').child(0).type.name).toBe('alert');
   });
 });

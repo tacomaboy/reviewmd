@@ -15,6 +15,11 @@ describe('renderHeaders', () => {
     expect(out).toMatch(/\/sandbox\/\*[\s\S]*! Cross-Origin-Resource-Policy/);
   });
 
+  test('R91: the app policy lets the parse Worker policy (reviewmd-worker) through Trusted Types, and nothing else new', () => {
+    const out = renderHeaders(template('../public/_headers.template'), vars);
+    expect(out).toMatch(/trusted-types reviewmd-html reviewmd-worker dompurify ProseMirrorClipboard\r?\n/);
+  });
+
   test('renders vault CSP with frame-ancestors set to the app origin', () => {
     const out = renderHeaders(template('../vault/public/_headers.template'), vars);
     expect(out).toContain('frame-ancestors https://app.example');

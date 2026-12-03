@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
+import { NodeType } from '@milkdown/kit/prose/model';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { buildHighlightPlan, parseChecked } from '../guard-work';
+import type { GuardedText } from '../parse-guard';
 import { createReviewEditor, type MermaidRenderer, type ReviewEditor } from './editor';
+import { createDocParser } from './schema';
 
 const stub: MermaidRenderer = { render: async () => 'error' };
 const opened: ReviewEditor[] = [];
@@ -9,7 +13,10 @@ afterEach(() => { opened.splice(0).forEach((e) => e.destroy()); document.body.re
 async function open(markdown: string, o: { mermaid?: MermaidRenderer; links?: { owner: string; repo: string; headOid: string; path: string } } = {}) {
   const el = document.createElement('div');
   document.body.append(el);
-  const ed = await createReviewEditor(el, { markdown, theme: 'light', mermaid: o.mermaid ?? stub, links: o.links });
+  // What DocumentView does: the guard's text and the Worker's highlighting plan (built here in-process).
+  const parsed = parseChecked(await createDocParser(), markdown);
+  const highlight = parsed.ok ? buildHighlightPlan(parsed.doc) : null;
+  const ed = await createReviewEditor(el, { markdown: markdown as GuardedText, theme: 'light', mermaid: o.mermaid ?? stub, links: o.links, highlight });
   opened.push(ed);
   return { el, ed };
 }
@@ -192,5 +199,73 @@ ${long}
     await vi.waitFor(() => expect(ed.view.dom.querySelector('.earmark')?.textContent).toBe('he'));
     ed.setDecorations(DecorationSet.empty);
     await vi.waitFor(() => expect(ed.view.dom.querySelector('.earmark')).toBeNull());
+  });
+});
+
+// R95: the editor cannot be built from text that has not been through the parse guard.
+describe('createReviewEditor takes guarded text only (R95)', () => {
+  test('a plain string is a type error (checked by npm run typecheck)', () => {
+    const neverCalled = () => {
+      const el = document.createElement('div');
+      // @ts-expect-error a plain string is not GuardedText: only guardParse can make one
+      void createReviewEditor(el, { markdown: '# not guarded', theme: 'light', mermaid: stub });
+      // @ts-expect-error nor is a string widened from GuardedText's base type
+      void createReviewEditor(el, { markdown: String('# x'), theme: 'light', mermaid: stub, highlight: null });
+    };
+    expect(typeof neverCalled).toBe('function');
+  });
+});
+
+// R96 / sweep S4, S13, S15: heading ids are computed once, linearly, GitHub-style, and never equal an app id.
+describe('heading ids', () => {
+  test('every heading gets user-content-<slug>; repeats get -1, -2; nothing comes from the text unprefixed', async () => {
+    const { el } = await open('# process\n\n## config\n\n# /acme/docs/pull/1\n\n# Hello World!\n\n# Hello World!\n\n### Hello World!\n\n# files-title\n');
+    const ids = Array.from(el.querySelectorAll('h1,h2,h3')).map((h) => h.id);
+    expect(ids).toEqual(['user-content-process', 'user-content-config', 'user-content-acmedocspull1', 'user-content-hello-world', 'user-content-hello-world-1', 'user-content-hello-world-2', 'user-content-files-title']);
+    expect(el.querySelector('#files-title, #process, #config')).toBeNull();
+  });
+
+  test('a fragment link scrolls to the heading with that slug, repeats included', async () => {
+    const { el } = await open('[go](#hello-world-1)\n\n# Hello World!\n\n# Hello World!\n');
+    const target = el.querySelectorAll('h1')[1] as HTMLElement;
+    const scroll = vi.fn();
+    target.scrollIntoView = scroll;
+    (el.querySelector('[data-fragment]') as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(scroll).toHaveBeenCalledOnce();
+  });
+
+  test("Milkdown's editing-only plugins are not in the read-only editor, and heading attrs stay untouched", async () => {
+    const { ed } = await open('# a\n\n1. x\n2. y\n\n| a |\n| - |\n| b |\n');
+    const keys = ed.view.state.plugins.map((p) => String((p as unknown as { key: string }).key));
+    const editingOnly = /MILKDOWN_(HEADING_ID|KEEP_LIST_ORDER|KEEP_TABLE_ALIGN_PLUGIN|INLINE_NODES_CURSOR|HARDBREAK_MARKS|HARDBREAK_FILTER)|selectingCells|tableColumnResizing/;
+    expect(keys.filter((k) => editingOnly.test(k))).toEqual([]);
+    expect(ed.doc.child(0).attrs.id).toBe('');
+  });
+});
+
+// R98: the page refuses to draw a document the parser would silently drop content from.
+describe('dropped content (R98)', () => {
+  test('an alert holding an HTML block is drawn with its text and a chip', async () => {
+    const { el } = await open('> [!IMPORTANT]\n> Send the release key.\n>\n> <!-- x -->\n');
+    const alert = el.querySelector('[data-node="alert"][data-kind="important"]')!;
+    expect(alert.textContent).toContain('Send the release key.');
+    expect(alert.querySelector('[data-node="html_block"]')).not.toBeNull();
+  });
+
+  test('if a node cannot be created while the page builds the document, createReviewEditor rejects', async () => {
+    const real = NodeType.prototype.createAndFill;
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const el = document.createElement('div');
+    document.body.append(el);
+    const spy = vi.spyOn(NodeType.prototype, 'createAndFill').mockImplementation(function (this: NodeType, ...a: Parameters<NodeType['createAndFill']>) {
+      return this.name === 'alert' ? null : real.apply(this, a);
+    });
+    try {
+      await expect(createReviewEditor(el, { markdown: 'a\n\n> [!NOTE]\n> hidden\n' as GuardedText, theme: 'light', mermaid: stub, highlight: null })).rejects.toThrow(/could not be built/);
+    } finally {
+      spy.mockRestore();
+      quiet.mockRestore();
+    }
+    expect(el.childElementCount).toBe(0);
   });
 });
