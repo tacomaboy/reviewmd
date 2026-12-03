@@ -183,6 +183,18 @@ describe('responses', () => {
     expect(await res.text()).toBe('[{"x":1}]');
   });
 
+  test('a stream op forwards the upstream Link header (and nothing else), only when it is at most 2,048 characters', async () => {
+    const link = '<https://api.gh.test/repositories/1/pulls/1/files?page=2>; rel="next"';
+    const { deps } = stub(() => new Response('[]', { status: 200, headers: { link, 'set-cookie': 'evil=1', 'x-github-request-id': 'abc' } }));
+    const res = await handleProxy(await post(FILES), makeEnv(), RID, deps);
+    expect(res.headers.get('link')).toBe(link);
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(res.headers.get('x-github-request-id')).toBeNull();
+    expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    const long = stub(() => new Response('[]', { status: 200, headers: { link: `<https://x/${'a'.repeat(2100)}>; rel="next"` } }));
+    expect((await handleProxy(await post(FILES), makeEnv(), RID, long.deps)).headers.get('link')).toBeNull();
+  });
+
   test('a non-stream op returns a JSON OpResult', async () => {
     const { deps, calls } = stub(gqlViewer);
     const res = await handleProxy(await post(VIEWER), makeEnv(), RID, deps);

@@ -5,6 +5,7 @@ import { GatewayFailure } from '../../shared/gateway/errors';
 
 const MAX_TRIES = 3;
 const DEFAULT_RETRY_SEC = 60;
+const MIN_SPACING_MS = 1000;
 
 export type WriteQueueOptions = {
   /** Called with when the retry will happen, and with null once the wait is over. Drives the "slow down" banner. */
@@ -30,14 +31,18 @@ export function withWriteQueue(gw: Gateway, o: WriteQueueOptions): Gateway {
       try {
         return (await limiter.run(async () => {
           let result: OpResult<N> | undefined;
-          for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
-            result = await gw.call(req);
-            if (result.ok || result.error.code !== 'rate_limited' || attempt === MAX_TRIES) break;
-            const waitMs = (result.error.retryAfterSec ?? DEFAULT_RETRY_SEC) * 1000;
-            o.onSlowDown(now() + waitMs);
-            await sleep(waitMs);
+          try {
+            for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+              result = await gw.call(req);
+              if (result.ok || result.error.code !== 'rate_limited' || attempt === MAX_TRIES) break;
+              // Never sooner than the limiter's own spacing, whatever GitHub says.
+              const waitMs = Math.max(MIN_SPACING_MS, (result.error.retryAfterSec ?? DEFAULT_RETRY_SEC) * 1000);
+              o.onSlowDown(now() + waitMs);
+              await sleep(waitMs);
+            }
+          } finally {
+            o.onSlowDown(null);
           }
-          o.onSlowDown(null);
           return result!;
         }));
       } catch (e) {

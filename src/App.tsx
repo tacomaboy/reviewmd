@@ -54,7 +54,7 @@ export function App() {
 
   const pickTheme = (t: Theme) => { setTheme(t); saveTheme(t); applyTheme(t); };
   const keysFor = () => (openPr ? { owner: openPr.owner, pr: openPr } : {});
-  const returnTo = openPr ? `/${hashForPr(openPr)}` : '/';
+  const returnTo = route.kind === 'pr' ? `/${hashForPr(route.pr, route.file)}` : '/';
 
   function submitPr(e: FormEvent) {
     e.preventDefault();

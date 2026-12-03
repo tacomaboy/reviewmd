@@ -56,11 +56,12 @@ export function useGateway(): GatewayState {
         async (vg: VaultGateway) => {
           if (cancelled) { vg.dispose(); return; }
           cleanups.push(() => vg.dispose());
+          const queued = queue(vg); // once per vault gateway: its write queue (and 1 s spacing) must outlive every vault event
           const unavailable = () => { vg.dispose(); set({ phase: 'vault-unavailable', gateway: null, vault: null }); };
           const readStatus = async () => {
             try {
               const vault = await vg.status();
-              set({ phase: 'ready', mode: 'vault', userKey: 'vault', gateway: queue(vg), vault });
+              set({ phase: 'ready', mode: 'vault', userKey: 'vault', gateway: queued, vault });
             } catch {
               unavailable();
             }
@@ -73,6 +74,7 @@ export function useGateway(): GatewayState {
     } else {
       const wg = createWorkerGateway();
       cleanups.push(wg.onAuthLost((why) => {
+        if (!cancelled) setSlowDownUntil(null);
         set({ phase: 'signed-out', mode: null, gateway: null, userKey: null, login: null, notice: why === 'taken_over' ? 'taken-over' : 'expired' });
       }));
       void wg.restore({ tryRefresh: getMode() === 'worker' }).then((r) => {

@@ -104,3 +104,57 @@ describe('useGateway (GitHub sign-in)', () => {
     expect(state.phase).toBe('ready');
   });
 });
+
+describe('useGateway (restore failures keep the device\'s choice)', () => {
+  const out = () => json(401, {});
+  test.each([
+    ['a network error', () => { throw new TypeError('offline'); }],
+    ['a 500', () => json(500, {})],
+    ['a 502', () => json(502, {})],
+  ])('refresh failing with %s at load is "check-failed", keeps rmd:mode and the user data', async (_n, refreshAnswer) => {
+    seed(); setMode('worker');
+    await mount((u) => (u === '/api/session' ? out() : refreshAnswer()));
+    expect(state.phase).toBe('check-failed');
+    expect(getMode()).toBe('worker');
+    expect(RecentPrs.list('gh:7')).toEqual([pr(1)]);
+  });
+
+  test('refresh answering 503 is signed out and the stored mode is dropped', async () => {
+    setMode('worker');
+    await mount((u) => (u === '/api/session' ? out() : json(503, { code: 'app_unavailable' })));
+    expect(state.phase).toBe('signed-out');
+    expect(getMode()).toBeNull();
+  });
+});
+
+describe('useGateway (slow-down banner)', () => {
+  test('losing the sign-in clears the slow-down banner', async () => {
+    const answers: Record<string, () => Response> = {
+      '/api/session': () => json(200, { ...SESSION, exp: Date.now() + 6 * 3600_000 }),
+      '/api/auth/refresh': () => json(401, { code: 'reauth' }),
+    };
+    let writes = 0;
+    vi.stubGlobal('fetch', async (u: string, init?: RequestInit) => {
+      if (u === '/api/gh/op') {
+        const op = JSON.parse(String(init?.body)).op as string;
+        if (op === 'replyToThread') { writes++; return json(429, { ok: false, error: { code: 'rate_limited', message: 'slow', retryAfterSec: 1 } }); }
+        return json(401, { ok: false, error: { code: 'token_expired', message: 'x' } });
+      }
+      return (answers[u] ?? (() => json(404, {})))();
+    });
+    await act(async () => { root.render(<Probe />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(state.phase).toBe('ready');
+    let write: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      write = state.gateway!.call({ op: 'replyToThread', pr: pr(1), vars: { threadId: 'T', body: 'b' } });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(state.slowDownUntil).not.toBeNull();
+    await act(async () => { await state.gateway!.call({ op: 'getViewer', pr: pr(1), vars: {} }); });
+    expect(state.phase).toBe('signed-out');
+    expect(state.slowDownUntil).toBeNull();
+    expect(writes).toBeGreaterThanOrEqual(1);
+    void write;
+  });
+});

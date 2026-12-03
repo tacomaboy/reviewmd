@@ -130,6 +130,9 @@ export async function handleProxy(
       if (!r.ok) return failed(r.error);
       const res = withApiHeaders(new Response(r.response.body, { status: 200 }));
       res.headers.set('X-RMD-Raw', '1');
+      // The app decodes the page itself, and listPrFiles' next page comes from Link: nothing else crosses over.
+      const link = r.response.headers.get('link');
+      if (link !== null && link.length <= 2048) res.headers.set('Link', link);
       return res;
     }
     const r = await exec.call(opReq);

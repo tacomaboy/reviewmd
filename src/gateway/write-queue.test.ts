@@ -94,6 +94,23 @@ describe('withWriteQueue', () => {
     expect(calls).toBe(1);
   });
 
+  test('a retry waits at least 1000 ms even when GitHub says retryAfterSec is 0', async () => {
+    const c = clock();
+    const answers = [rl(0), good];
+    const gw = queue({ async call() { return answers.shift()!; } }, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    await gw.call(write(1));
+    expect(c.sleeps).toContain(1000);
+  });
+
+  test('the slow-down banner is cleared even when the inner call throws after a rate_limited answer', async () => {
+    const c = clock();
+    const slow: Array<number | null> = [];
+    const answers: Array<() => OpResult> = [() => rl(5), () => { throw new Error('boom'); }];
+    const gw = queue({ async call() { return answers.shift()!(); } }, { onSlowDown: (u) => slow.push(u), now: c.now, sleep: c.sleep });
+    await expect(gw.call(write(1))).rejects.toThrow('boom');
+    expect(slow.at(-1)).toBeNull();
+  });
+
   test('the client cap (20 per minute) answers write_cap instead of queueing without bound', async () => {
     const c = clock();
     const gw = queue({ async call() { return good; } }, { onSlowDown() {}, now: c.now, sleep: async (ms) => { c.advance(0); void ms; } });

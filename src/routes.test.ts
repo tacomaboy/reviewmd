@@ -39,6 +39,12 @@ describe('routes', () => {
     expect(routeFromHash(h)).toEqual({ kind: 'pr', pr: PR, file: 'docs/read me.md' });
   });
 
+  test('hashForPr leaves out a file that is not a safe path', () => {
+    expect(hashForPr(PR, '../x')).toBe('#/a/b/pull/12');
+    expect(hashForPr(PR, '/abs')).toBe('#/a/b/pull/12');
+    expect(hashForPr(PR, 'a\\b')).toBe('#/a/b/pull/12');
+  });
+
   test.each(['', '#', '#/', 'nonsense', '#/a/b/pull/0', '#/a/b/pull/1x', '#/a/b/issues/1', '#/-a/b/pull/1', '#/a/../pull/1', '#/a/b/pull/1/extra', '#/a/b/pull/12?file=../x', '#/a/b/pull/12?file=%2Fabs', '#/a/b/pull/12?file=a%5Cb'])(
     '%j goes home (or drops an unsafe file)',
     (h) => {

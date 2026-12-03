@@ -39,5 +39,5 @@ export function routeFromHash(hash: string): Route {
 
 export function hashForPr(pr: PrRef, file?: string): string {
   const base = `#/${pr.owner}/${pr.repo}/pull/${pr.number}`;
-  return file === undefined ? base : `${base}?file=${encodeURIComponent(file)}`;
+  return file === undefined || !isSafePath(file) ? base : `${base}?file=${encodeURIComponent(file)}`;
 }

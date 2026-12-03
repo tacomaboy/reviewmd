@@ -1,5 +1,6 @@
 // Mode 1 (GitHub sign-in): the page sends { op, pr, vars } to the Worker, which holds the token in a cookie the
 // page can never read. The Worker answers 401 when the access token has run out; this gateway then refreshes it.
+import { decodeResponse } from '../../shared/gateway/decode';
 import { gwError } from '../../shared/gateway/errors';
 import type { Gateway, GatewayError, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
 import { isOpResult } from '../../shared/vault-protocol';
@@ -67,7 +68,8 @@ export interface WorkerGateway extends Gateway {
 
 export type WorkerGatewayOptions = { fetch?: typeof fetch; locks?: LockLike; now?: () => number };
 
-type Refresh = 'ok' | 'signed_out' | 'taken_over' | 'error';
+/** `unavailable`: the Worker has no GitHub App (503) or cleared the cookies (400): signed out, nothing to retry. `error`: could not tell. */
+type Refresh = 'ok' | 'signed_out' | 'taken_over' | 'unavailable' | 'error';
 type Posted = { kind: 'result'; result: OpResult } | { kind: 'auth' };
 
 const upstream = (): OpResult => ({ ok: false, error: gwError('upstream') });
@@ -76,6 +78,8 @@ const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'obj
 export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway {
   const f: typeof fetch = o.fetch ?? ((u, i) => globalThis.fetch(u, i));
   const now = o.now ?? (() => Date.now());
+  // Without the Web Locks API the lock only covers this tab, so two tabs refreshing at once could see a false 409
+  // ("taken over"). Web Locks is available in every current browser on HTTPS, so this is a fallback, not the norm.
   const locks: LockLike = o.locks ?? (typeof navigator !== 'undefined' && navigator.locks ? (navigator.locks as unknown as LockLike) : createMemoryLocks());
   const listeners = new Set<(why: AuthLostReason) => void>();
   let known: Session | null = null;
@@ -100,7 +104,7 @@ export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway
       const s = await readSession(f);
       if (s.kind === 'error') return 'error';
       // Another tab may have refreshed while this one waited: then the new token is already in the cookie.
-      if (s.kind === 'in' && seenGen !== undefined && s.session.gen !== seenGen) { known = s.session; return 'ok'; }
+      if (s.kind === 'in' && (seenGen === undefined || s.session.gen !== seenGen)) { known = s.session; return 'ok'; }
       let res: Response;
       try {
         res = await postJson(f, '/api/auth/refresh');
@@ -109,6 +113,7 @@ export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway
       }
       if (res.status === 409) { lost('taken_over'); return 'taken_over'; }
       if (res.status === 401) { lost('expired'); return 'signed_out'; }
+      if (res.status === 503 || res.status === 400) { lost('expired'); return 'unavailable'; }
       if (res.status !== 200) return 'error';
       try {
         const b: unknown = await res.json();
@@ -132,14 +137,15 @@ export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway
     } catch {
       return { kind: 'result', result: upstream() };
     }
-    // Stream answers (X-RMD-Raw) are decoded by the document code, not here.
-    if (res.headers.has('X-RMD-Raw')) { void res.body?.cancel().catch(() => {}); return { kind: 'result', result: upstream() }; }
+    const raw = res.headers.get('X-RMD-Raw') === '1';
     let body: unknown;
     try {
       body = await res.json();
     } catch {
       return { kind: 'result', result: upstream() };
     }
+    // A stream op's answer is GitHub's own JSON, passed through unread by the Worker: decode it here.
+    if (raw) return { kind: 'result', result: decodeResponse(req.op, { status: 200, headers: res.headers, body }, { pr: req.pr, vars: req.vars, now: Date.now() }) };
     if (res.status === 401 && isRecord(body) && isRecord(body['error']) && (body['error']['code'] === 'token_expired' || body['error']['code'] === 'signed_out')) {
       return { kind: 'auth' };
     }
@@ -154,7 +160,7 @@ export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway
   const attempt = (req: OpRequest): Promise<Posted> => locks.request(LOCK_NAME, { mode: 'shared' }, () => post(req));
 
   const signedOut = (why: AuthLostReason): OpResult => ({ ok: false, error: why === 'taken_over' ? { code: 'signed_out', message: TAKEN_OVER_MESSAGE } : gwError('signed_out') });
-  const refreshFailure = (r: Exclude<Refresh, 'ok'>): OpResult => (r === 'taken_over' ? signedOut('taken_over') : r === 'signed_out' ? signedOut('expired') : upstream());
+  const refreshFailure = (r: Exclude<Refresh, 'ok'>): OpResult => (r === 'taken_over' ? signedOut('taken_over') : r === 'signed_out' || r === 'unavailable' ? signedOut('expired') : upstream());
 
   return {
     async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
@@ -166,6 +172,7 @@ export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway
       if (s.kind === 'out' && opts?.tryRefresh) {
         const r = await refresh(undefined);
         if (r === 'taken_over') return { kind: 'out', takenOver: true };
+        if (r === 'error') return { kind: 'error' };
         if (r === 'ok') s = await readSession(f);
       }
       if (s.kind === 'in') known = s.session;

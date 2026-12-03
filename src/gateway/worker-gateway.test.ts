@@ -194,9 +194,55 @@ describe('worker gateway', () => {
     expect(f.log.filter((x) => x === 'refresh')).toHaveLength(1);
   });
 
-  test('stream ops are not handled here: a raw answer is a clear error, not a crash', async () => {
-    const f = fakeWorker({ opBody: () => new Response('raw', { status: 200, headers: { 'X-RMD-Raw': '1' } }) });
-    expect(await start(f).call(REQ)).toMatchObject({ ok: false, error: { code: 'upstream' } });
+  test('a raw stream answer is decoded: listPrFiles gives { files, nextPage } with nextPage from the Link header', async () => {
+    const page = [{ filename: 'a.md', status: 'modified', sha: 's1', patch: '@@ -1 +1 @@', additions: 1, deletions: 1 }];
+    const f = fakeWorker({ opBody: () => new Response(JSON.stringify(page), { status: 200, headers: { 'X-RMD-Raw': '1', Link: '<https://api.github.com/repositories/1/pulls/1/files?page=2>; rel="next"' } }) });
+    const r = await start(f).call({ op: 'listPrFiles', pr: REQ.pr, vars: { page: 1 } });
+    expect(r).toMatchObject({ ok: true, data: { files: [{ path: 'a.md', blobSha: 's1' }], nextPage: 2 } });
+  });
+
+  test('a raw stream answer that is not JSON is an upstream error', async () => {
+    const f = fakeWorker({ opBody: () => new Response('not json{', { status: 200, headers: { 'X-RMD-Raw': '1' } }) });
+    expect(await start(f).call({ op: 'listPrFiles', pr: REQ.pr, vars: { page: 1 } })).toMatchObject({ ok: false, error: { code: 'upstream' } });
+  });
+
+  test('a raw answer without a Link header has no next page; a non-raw JSON answer is unchanged', async () => {
+    const raw = fakeWorker({ opBody: () => new Response('[]', { status: 200, headers: { 'X-RMD-Raw': '1' } }) });
+    expect(await start(raw).call({ op: 'listPrFiles', pr: REQ.pr, vars: { page: 1 } })).toEqual({ ok: true, data: { files: [], nextPage: null } });
+    const plain = fakeWorker({ opBody: () => json(200, OK) });
+    expect(await start(plain).call(REQ)).toMatchObject({ ok: true, data: { login: 'octo' } });
+  });
+});
+
+describe('restore: refresh failures at page load (R75)', () => {
+  const out401 = () => json(401, { code: 'signed_out', message: 'x', requestId: 'r' });
+  const withRefresh = (refresh: () => Response) => fakeWorker({ session: out401, refresh });
+
+  test('a network error during the refresh is "could not check", not signed out', async () => {
+    const f = withRefresh(() => { throw new TypeError('offline'); });
+    expect(await start(f).restore({ tryRefresh: true })).toEqual({ kind: 'error' });
+  });
+
+  test.each([500, 502, 504])('refresh answering %i is "could not check"', async (status) => {
+    const f = withRefresh(() => json(status, { code: 'upstream_error', message: 'x', requestId: 'r' }));
+    expect(await start(f).restore({ tryRefresh: true })).toEqual({ kind: 'error' });
+  });
+
+  test('refresh answering 503 (no GitHub App) or 400 app_misconfigured is signed out', async () => {
+    expect(await start(withRefresh(() => json(503, { code: 'app_unavailable', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out' });
+    expect(await start(withRefresh(() => json(400, { code: 'app_misconfigured', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out' });
+  });
+
+  test('refresh answering 401 is signed out; 409 is signed out and taken over', async () => {
+    expect(await start(withRefresh(() => json(401, { code: 'reauth', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out' });
+    expect(await start(withRefresh(() => json(409, { code: 'taken_over', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out', takenOver: true });
+  });
+
+  test('a session that turns out good inside the lock (another tab refreshed) is not refreshed again', async () => {
+    let reads = 0;
+    const f = fakeWorker({ session: () => (++reads === 1 ? out401() : json(200, { login: 'octo', uid: 7, exp: FAR, gen: 2 })) });
+    expect(await start(f).restore({ tryRefresh: true })).toMatchObject({ kind: 'in', session: { gen: 2 } });
+    expect(f.log).not.toContain('refresh');
   });
 });
 
