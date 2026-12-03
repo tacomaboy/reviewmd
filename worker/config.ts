@@ -8,7 +8,6 @@ export interface Env {
   GITHUB_APP_SLUG?: string;
   SESSION_KEY?: string;
   SESSION_KEY_PREVIOUS?: string;
-  SESSION_KID?: string;
   GITHUB_API_ORIGIN: string;
   GITHUB_WEB_ORIGIN: string;
   APP_ORIGIN: string;
