@@ -1,0 +1,29 @@
+name: Contract tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:contract
+        env:
+          RMD_TEST_OWNER_FG_TOKEN: ${{ secrets.RMD_TEST_OWNER_FG_TOKEN }}
+          RMD_TEST_OWNER_CLASSIC_TOKEN: ${{ secrets.RMD_TEST_OWNER_CLASSIC_TOKEN }}
+          RMD_TEST_MACHINE_FG_TOKEN: ${{ secrets.RMD_TEST_MACHINE_FG_TOKEN }}
+          RMD_TEST_MACHINE_CLASSIC_TOKEN: ${{ secrets.RMD_TEST_MACHINE_CLASSIC_TOKEN }}
+          RMD_TEST_APP_USER_TOKEN_OWNER: ${{ secrets.RMD_TEST_APP_USER_TOKEN_OWNER }}
+          RMD_TEST_APP_USER_TOKEN_MACHINE: ${{ secrets.RMD_TEST_APP_USER_TOKEN_MACHINE }}
+          RMD_TEST_ORG: ${{ vars.RMD_TEST_ORG }}

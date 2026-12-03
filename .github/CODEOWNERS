@@ -1,0 +1,7 @@
+# The renderer, CSP, auth, gateway and vault code needs the owner's review.
+shared/ @tacomaboy
+worker/ @tacomaboy
+vault/ @tacomaboy
+sandbox/ @tacomaboy
+src/doc/ @tacomaboy
+public/_headers.template @tacomaboy
