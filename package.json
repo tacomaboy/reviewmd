@@ -17,7 +17,7 @@
     "deploy": "npm run build && node scripts/deploy.mjs",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "test:contract": "node -e \"console.log('Live GitHub contract tests arrive in a later task')\"",
+    "test:contract": "vitest run --config contract/vitest.config.ts",
     "typecheck": "tsc -p tsconfig.app.json && tsc -p tsconfig.worker.json && tsc -p tsconfig.vault.json && tsc -p tsconfig.node.json",
     "lint": "eslint ."
   },

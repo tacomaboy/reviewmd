@@ -17,7 +17,7 @@ npm run dev                      # the app, at http://localhost:5173
 npm run dev:vault                # the vault, at http://localhost:5174 (second terminal)
 ```
 
-Other commands: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`.
+Other commands: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. `npm run test:contract` runs live checks against a GitHub test org and does nothing unless you set it up; see `contract/README.md`.
 
 Installs run with `ignore-scripts=true` (see `.npmrc`). No package needs an install script right now; if one ever does, it will be listed here.
 
