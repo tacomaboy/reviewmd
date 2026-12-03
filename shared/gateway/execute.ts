@@ -1,0 +1,297 @@
+import { CATALOG, validateRequest } from './catalog';
+import {
+  decodeResponse, errorFromResponse, gqlEnvelopeError, nextPageFromLink, parseInstallations, parseNodeCheck, parsePullRequest,
+  type DecodeCtx,
+} from './decode';
+import { GatewayFailure, fail, gwError } from './errors';
+import * as Q from './queries';
+import type { WriteLimiter } from './limiter';
+import type {
+  BoundPr, Gateway, OpData, OpName, OpRequest, OpResult, OpVars, PrRef, UpstreamRequest, UpstreamResponse,
+} from './types';
+
+export const API_VERSION = '2026-03-10';
+const BIND_TTL_MS = 30_000;
+const MAX_INSTALLATION_PAGES = 10;
+
+export type KnownIds = { threads: Set<string>; reviews: Set<string>; comments: Set<string> };
+
+export type ExecutorOptions = {
+  fetch: typeof fetch;
+  getToken(pr: PrRef): Promise<string | null>;
+  apiOrigin: string;
+  userAgent: string;
+  limiter: WriteLimiter;
+  /** GitHub App mode: `getWriteAccess.appInstalled` is computed (null in token mode). */
+  appMode: boolean;
+  now?: () => number;
+  /**
+   * Optional IDs already known to belong to the open PR, so the vault can skip the `node(id)` check.
+   * The executor refreshes it from the results it decodes and drops it when the PR changes.
+   * Only the viewer's own drafts are recorded as comments. The Worker is stateless and passes none.
+   */
+  knownIds?: KnownIds;
+};
+
+export type Executor = Gateway & {
+  /** Reads the PR fresh from GitHub (cached 30 s per PR and token; `fresh` skips the cache). */
+  bindPr(pr: PrRef, opts?: { fresh?: boolean }): Promise<BoundPr>;
+  /**
+   * Pure. Builds the upstream request and runs every synchronous rule (head match, review-event rules).
+   * Throws `GatewayFailure` when a rule refuses. `token` adds the Authorization header.
+   */
+  prepare(req: OpRequest, bound?: BoundPr | null, token?: string): UpstreamRequest;
+  /** Pure. Maps status, rate-limit headers, GraphQL errors and null results onto an OpResult. */
+  decode<N extends OpName>(op: N, res: UpstreamResponse, ctx?: DecodeCtx): OpResult<N>;
+};
+
+const enc = encodeURIComponent;
+const encPath = (p: string) => p.split('/').map(enc).join('/');
+
+export function createExecutor(o: ExecutorOptions): Executor {
+  const origin = o.apiOrigin.replace(/\/+$/, '');
+  const now = o.now ?? (() => Date.now());
+
+  function headers(accept: string, token?: string, json = false): Record<string, string> {
+    const h: Record<string, string> = { Accept: accept, 'X-GitHub-Api-Version': API_VERSION, 'User-Agent': o.userAgent };
+    if (json) h['Content-Type'] = 'application/json';
+    if (token) h['Authorization'] = `Bearer ${token}`;
+    return h;
+  }
+
+  /** The only way a GraphQL body is built: exactly { query, variables }. */
+  function graphql(query: string, variables: Record<string, unknown>, token?: string): UpstreamRequest {
+    return { url: `${origin}/graphql`, method: 'POST', headers: headers('application/vnd.github+json', token, true), body: JSON.stringify({ query, variables }) };
+  }
+
+  function rest(op: OpName, path: string, token?: string, post?: unknown): UpstreamRequest {
+    const accept = CATALOG[op].accept;
+    return post === undefined
+      ? { url: `${origin}${path}`, method: 'GET', headers: headers(accept, token) }
+      : { url: `${origin}${path}`, method: 'POST', headers: headers(accept, token, true), body: JSON.stringify(post) };
+  }
+
+  const prVars = (pr: PrRef) => ({ owner: pr.owner, repo: pr.repo, number: pr.number });
+
+  function prepare(req: OpRequest, bound?: BoundPr | null, token?: string): UpstreamRequest {
+    const { pr } = req;
+    const needBound = (): BoundPr => (bound ? bound : fail('invalid'));
+    const v = req.vars as unknown;
+    switch (req.op) {
+      case 'getViewer': return graphql(Q.RMD_getViewer, {}, token);
+      case 'getPullRequest': return graphql(Q.RMD_getPullRequest, prVars(pr), token);
+      case 'pollPr': return graphql(Q.RMD_pollPr, prVars(pr), token);
+      case 'getPendingReview': return graphql(Q.RMD_getPendingReview, prVars(pr), token);
+      case 'getWriteAccess': return graphql(Q.RMD_getWriteAccess, prVars(pr), token);
+      case 'listThreads': return graphql(Q.RMD_listThreads, { ...prVars(pr), after: (v as OpVars['listThreads']).after }, token);
+      case 'searchMentionable':
+        return graphql(Q.RMD_searchMentionable, { owner: pr.owner, repo: pr.repo, query: (v as OpVars['searchMentionable']).query }, token);
+      case 'listPrFiles':
+        return rest('listPrFiles', `/repos/${enc(pr.owner)}/${enc(pr.repo)}/pulls/${pr.number}/files?per_page=100&page=${(v as OpVars['listPrFiles']).page}`, token);
+      case 'getFileText': {
+        const { ref, path } = v as OpVars['getFileText'];
+        const b = needBound();
+        // M1 reads the PR's head only; the head repo is whatever GitHub says it is (a fork, for fork PRs).
+        if (ref.toLowerCase() !== b.headOid.toLowerCase()) fail('forbidden');
+        return rest('getFileText', `/repos/${enc(b.headRepo.owner)}/${enc(b.headRepo.repo)}/contents/${encPath(path)}?ref=${enc(ref)}`, token);
+      }
+      case 'getImageBlob':
+        return rest('getImageBlob', `/repos/${enc(pr.owner)}/${enc(pr.repo)}/git/blobs/${enc((v as OpVars['getImageBlob']).sha)}`, token);
+      case 'resolvePath': {
+        const { path } = v as OpVars['resolvePath'];
+        const b = needBound();
+        const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+        return graphql(Q.RMD_resolvePath, { owner: b.headRepo.owner, repo: b.headRepo.repo, expression: `${b.headOid}:${parent}` }, token);
+      }
+      case 'renderMarkdown':
+        return rest('renderMarkdown', '/markdown', token, { text: (v as OpVars['renderMarkdown']).text, mode: 'gfm', context: `${pr.owner}/${pr.repo}` });
+      case 'createPendingReview': {
+        const { commitOid } = v as OpVars['createPendingReview'];
+        const b = needBound();
+        if (commitOid.toLowerCase() !== b.headOid.toLowerCase()) fail('head_moved');
+        return graphql(Q.RMD_createPendingReview, { prId: b.nodeId, commitOid }, token);
+      }
+      case 'addDraftThread': {
+        needBound();
+        const a = v as OpVars['addDraftThread'];
+        const vars: Record<string, unknown> = { reviewId: a.reviewId, path: a.path, body: a.body, subjectType: a.subjectType };
+        if (a.line !== undefined) vars['line'] = a.line;
+        if (a.startLine !== undefined) vars['startLine'] = a.startLine;
+        return graphql(Q.RMD_addDraftThread, vars, token);
+      }
+      case 'replyToThread': return graphql(Q.RMD_replyToThread, { threadId: (v as OpVars['replyToThread']).threadId, body: (v as OpVars['replyToThread']).body }, token);
+      case 'updateDraft': return graphql(Q.RMD_updateDraft, { commentId: (v as OpVars['updateDraft']).commentId, body: (v as OpVars['updateDraft']).body }, token);
+      case 'deleteDraft': return graphql(Q.RMD_deleteDraft, { commentId: (v as OpVars['deleteDraft']).commentId }, token);
+      case 'submitReview': {
+        const s = v as OpVars['submitReview'];
+        const b = needBound();
+        if (s.expectedHeadOid.toLowerCase() !== b.headOid.toLowerCase()) fail('head_moved');
+        // GitHub refuses to let you approve or request changes on your own PR; say so before sending.
+        if (b.viewerDidAuthor && s.event !== 'COMMENT') fail('forbidden');
+        return graphql(Q.RMD_submitReview, { reviewId: s.reviewId, event: s.event, body: s.body }, token);
+      }
+      case 'discardReview': return graphql(Q.RMD_discardReview, { reviewId: (v as OpVars['discardReview']).reviewId }, token);
+      case 'resolveThread': return graphql(Q.RMD_resolveThread, { threadId: (v as OpVars['resolveThread']).threadId }, token);
+      case 'unresolveThread': return graphql(Q.RMD_unresolveThread, { threadId: (v as OpVars['unresolveThread']).threadId }, token);
+    }
+  }
+
+  /** Sends one prepared request. Never follows redirects; never leaks a network error's text. */
+  async function send(up: UpstreamRequest, asText: boolean): Promise<UpstreamResponse> {
+    let res: Response;
+    let text: string;
+    try {
+      res = await o.fetch(up.url, { method: up.method, headers: up.headers, body: up.body, redirect: 'manual' });
+      text = await res.text();
+    } catch {
+      return fail('upstream');
+    }
+    let body: unknown = text;
+    if (!(asText && res.status >= 200 && res.status < 300)) {
+      try { body = JSON.parse(text); } catch { body = text; }
+    }
+    return { status: res.status, headers: res.headers, body };
+  }
+
+  const decode = <N extends OpName>(op: N, res: UpstreamResponse, ctx: DecodeCtx = {}): OpResult<N> =>
+    decodeResponse(op, res, { now: now(), ...ctx });
+
+  // ---------- PR binding ----------
+
+  const bindCache = new Map<string, { token: string; at: number; bound: BoundPr }>();
+  const prKey = (pr: PrRef) => `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
+
+  async function bind(pr: PrRef, token: string, fresh: boolean): Promise<BoundPr> {
+    const key = prKey(pr);
+    const hit = bindCache.get(key);
+    // Keyed by token too: a different account sees a different `viewerDidAuthor`.
+    if (!fresh && hit && hit.token === token && now() - hit.at < BIND_TTL_MS) return hit.bound;
+    const req: OpRequest = { op: 'getPullRequest', pr, vars: {} };
+    const res = await send(prepare(req, null, token), false);
+    const r = decode('getPullRequest', res, { pr });
+    if (!r.ok) throw new GatewayFailure(r.error);
+    const data = (res.body as { data: unknown }).data;
+    const { bound } = parsePullRequest(data, pr);
+    bindCache.set(key, { token, at: now(), bound });
+    return bound;
+  }
+
+  async function requireToken(pr: PrRef): Promise<string> {
+    const t = await o.getToken(pr);
+    if (!t) fail('unauthorized', { owner: pr.owner });
+    return t;
+  }
+
+  // ---------- ownership ----------
+
+  let knownFor: string | null = null;
+  function scopeKnownIds(pr: PrRef): void {
+    if (!o.knownIds) return;
+    const key = prKey(pr);
+    if (knownFor !== null && knownFor !== key) {
+      o.knownIds.threads.clear(); o.knownIds.reviews.clear(); o.knownIds.comments.clear();
+    }
+    knownFor = key;
+  }
+
+  const KIND_TYPENAME = { review: 'PullRequestReview', thread: 'PullRequestReviewThread', comment: 'PullRequestReviewComment' } as const;
+
+  async function checkOwnership(req: OpRequest, token: string): Promise<void> {
+    const own = CATALOG[req.op].own;
+    if (!own) return;
+    const id = (req.vars as Record<string, string>)[own.field]!;
+    const known = o.knownIds?.[own.kind === 'review' ? 'reviews' : own.kind === 'thread' ? 'threads' : 'comments'];
+    if (known?.has(id)) return;
+    const res = await send(graphql(Q.RMD_node, { id, ...prVars(req.pr) }, token), false);
+    const ctx = { pr: req.pr, now: now() };
+    const e = gqlEnvelopeError(res, false, ctx);
+    if (e) throw new GatewayFailure(e.code === 'not_found' ? gwError('forbidden') : e);
+    const n = parseNodeCheck((res.body as { data: unknown }).data);
+    const sameNode = n.typename === KIND_TYPENAME[own.kind];
+    const samePr = n.prId !== null && n.prId === n.requestedPrId;
+    const mine = !own.mine || n.viewerDidAuthor === true;
+    const pending = own.kind !== 'review' || n.state === 'PENDING';
+    if (!sameNode || !samePr || !mine || !pending) fail('forbidden');
+  }
+
+  function remember(req: OpRequest, data: unknown): void {
+    const k = o.knownIds;
+    if (!k) return;
+    switch (req.op) {
+      case 'listThreads':
+        for (const t of (data as OpData['listThreads']).threads) {
+          k.threads.add(t.id);
+          for (const c of t.comments) if (c.state === 'PENDING') k.comments.add(c.id);
+        }
+        break;
+      case 'getPendingReview': { const d = data as OpData['getPendingReview']; if (d) k.reviews.add(d.reviewId); break; }
+      case 'createPendingReview': k.reviews.add((data as OpData['createPendingReview']).reviewId); break;
+      case 'addDraftThread': { const d = data as OpData['addDraftThread']; k.threads.add(d.threadId); k.comments.add(d.commentId); break; }
+      case 'replyToThread': { const d = data as OpData['replyToThread']; if (d.state === 'PENDING') k.comments.add(d.commentId); break; }
+      case 'deleteDraft': k.comments.delete((req.vars as OpVars['deleteDraft']).commentId); break;
+      case 'submitReview': case 'discardReview': k.reviews.delete((req.vars as OpVars['discardReview']).reviewId); break;
+      default: break;
+    }
+  }
+
+  // ---------- getWriteAccess in App mode ----------
+
+  async function appInstalled(pr: PrRef, token: string): Promise<boolean | OpResult<'getWriteAccess'>> {
+    for (let page = 1, i = 0; i < MAX_INSTALLATION_PAGES; i++) {
+      const res = await send(rest('getWriteAccess', `/user/installations?per_page=100&page=${page}`, token), false);
+      const e = errorFromResponse(res, false, { pr, now: now() });
+      if (e) return { ok: false, error: e };
+      try {
+        if (parseInstallations(res.body, pr.owner)) return true;
+      } catch {
+        return { ok: false, error: gwError('upstream') };
+      }
+      const next = nextPageFromLink(res.headers);
+      if (next === null) return false;
+      page = next;
+    }
+    return false;
+  }
+
+  // ---------- the full executor ----------
+
+  async function run(raw: unknown): Promise<OpResult> {
+    const v = validateRequest(raw);
+    if (!v.ok) return { ok: false, error: { code: 'invalid', message: v.message } };
+    const req = v.req;
+    const spec = CATALOG[req.op];
+    const token = await requireToken(req.pr);
+    scopeKnownIds(req.pr);
+    const bound = spec.bind ? await bind(req.pr, token, req.op === 'submitReview') : null;
+    await checkOwnership(req, token);
+    // Rules run before the limiter so a refused request never uses up write quota.
+    const up = prepare(req, bound, token);
+    const exchange = async (): Promise<OpResult> => {
+      const res = await send(up, req.op === 'renderMarkdown');
+      const r = decode(req.op, res, { pr: req.pr, vars: req.vars });
+      if (!r.ok || !(req.op === 'getWriteAccess' && o.appMode)) return r;
+      const inst = await appInstalled(req.pr, token);
+      if (typeof inst !== 'boolean') return inst;
+      return { ok: true, data: { ...(r.data as OpData['getWriteAccess']), appInstalled: inst } };
+    };
+    const result = spec.write ? await o.limiter.run(exchange) : await exchange();
+    if (result.ok) remember(req, result.data);
+    return result;
+  }
+
+  return {
+    async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+      try {
+        return (await run(req)) as OpResult<N>;
+      } catch (e) {
+        if (e instanceof GatewayFailure) return { ok: false, error: e.toError() };
+        return { ok: false, error: gwError('upstream') };
+      }
+    },
+    async bindPr(pr, opts) {
+      return bind(pr, await requireToken(pr), opts?.fresh === true);
+    },
+    prepare,
+    decode,
+  };
+}
