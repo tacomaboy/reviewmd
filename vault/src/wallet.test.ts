@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { createVaultStore, type VaultStore } from './store';
 import { createWallet } from './wallet';
-import { setUpPassphrase, setUpSession, lock } from './unlock';
+import { setUpPassphrase, setUpSession, lock, unlockWithPassphrase, UNLOCK_WINDOW_MS } from './unlock';
+import { vi } from 'vitest';
 
 let store: VaultStore;
 beforeEach(() => { store = createVaultStore(); });
@@ -55,13 +56,15 @@ describe('wallet', () => {
     expect(await w.tokenFor('acme')).toBe('supersecret');
   });
 
-  test('persisted token while locked: null, no throw; survives unlock', async () => {
+  test('persisted token while locked: null, no throw; is readable again after unlock', async () => {
     await setUpPassphrase('pw pw pw', store);
     const w = createWallet(store);
     await w.put('acme', fg('t'));
     await lock(store);
     expect(await w.tokenFor('acme')).toBeNull();
     expect((await w.listOwners())).toHaveLength(1);
+    await unlockWithPassphrase('pw pw pw', store);
+    expect(await w.tokenFor('acme')).toBe('t');
   });
 
   test('put of a persisted token while locked throws a generic error without the token', async () => {
@@ -127,5 +130,45 @@ describe('wallet', () => {
     await store.wipe();
     expect(await store.getConfig()).toBeNull();
     expect(await w.tokenFor('a')).toBeNull();
+  });
+
+  test('lock clears memory-only tokens in session mode', async () => {
+    await setUpSession(store);
+    const w = createWallet(store);
+    await w.put('acme', fg('a'));
+    await lock(store, w);
+    expect(await w.tokenFor('acme')).toBeNull();
+    expect(await w.listOwners()).toEqual([]);
+  });
+
+  test('lock clears memory-only classic tokens in passphrase mode and they stay gone after unlock', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('other', classic('c'));
+    expect(await w.tokenFor('other')).toBe('c');
+    await lock(store, w);
+    expect(await w.tokenFor('other')).toBeNull();
+    await unlockWithPassphrase('pw pw pw', store);
+    expect(await w.tokenFor('other')).toBeNull();
+  });
+
+  test('a memory-only classic token in passphrase mode stops working after the unlock window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(5_000_000);
+      await setUpPassphrase('pw pw pw', store);
+      const w = createWallet(store);
+      await w.put('other', classic('c'));
+      vi.setSystemTime(5_000_000 + UNLOCK_WINDOW_MS - 1);
+      expect(await w.tokenFor('other')).toBe('c');
+      vi.setSystemTime(5_000_000 + UNLOCK_WINDOW_MS);
+      expect(await w.tokenFor('other')).toBeNull();
+      // the entry was dropped, not just hidden: a fresh unlock does not bring it back
+      await unlockWithPassphrase('pw pw pw', store);
+      expect(await w.tokenFor('other')).toBeNull();
+      expect(await w.listOwners()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -9,6 +9,9 @@ const WRAP_INFO = 'reviewmd-vault/wrap/v1';
 const PBKDF2_ITERATIONS = 600_000;
 const PASS_SALT_BYTES = 16;
 
+/** Mutable only through crypto.testing.ts, which no production file imports. */
+export const passphraseTuning = { iterations: PBKDF2_ITERATIONS, min: PBKDF2_ITERATIONS };
+
 export function b64urlEncode(bytes: Uint8Array | ArrayBuffer): string {
   const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let s = '';
@@ -59,9 +62,10 @@ export async function wrappingKeyFromPrf(prfOutput: ArrayBuffer, salt: Uint8Arra
 export async function wrappingKeyFromPassphrase(
   passphrase: string,
   salt: Uint8Array,
-  iterations = PBKDF2_ITERATIONS,
+  iterations: number = passphraseTuning.iterations,
 ): Promise<CryptoKey> {
   if (salt.byteLength !== PASS_SALT_BYTES) throw new Error('bad_salt');
+  if (!(iterations >= passphraseTuning.min)) throw new Error('bad_iterations');
   const base = await crypto.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     { name: 'PBKDF2', hash: 'SHA-256', salt: salt as BufferSource, iterations },

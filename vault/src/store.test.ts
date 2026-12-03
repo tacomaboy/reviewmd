@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, test, vi } from 'vitest';
-import { createVaultStore, type VaultStore } from './store';
+import { createVaultStore, WipeBlockedError, type TokenRecord, type VaultStore } from './store';
 import { UNLOCK_WINDOW_MS } from './unlock';
 import { createDataKey } from './crypto';
 
@@ -9,7 +9,19 @@ beforeEach(() => {
 });
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   await store.wipe();
+});
+
+/** What the store may hold: a non-extractable working key. */
+const workingKey = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+const tokenRec = (owner = 'acme'): TokenRecord => ({
+  owner,
+  ownerDisplay: owner,
+  login: 'a',
+  kind: 'classic',
+  iv: new Uint8Array(12),
+  ct: new ArrayBuffer(16),
 });
 
 describe('store', () => {
@@ -28,7 +40,7 @@ describe('store', () => {
   test('unlocked key expires after UNLOCK_WINDOW_MS and getUnlocked returns null', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000_000);
-    const key = await createDataKey();
+    const key = await workingKey();
     await store.setUnlocked(key, Date.now() + UNLOCK_WINDOW_MS);
     expect((await store.getUnlocked())?.key).toBeDefined();
     vi.setSystemTime(1_000_000 + UNLOCK_WINDOW_MS - 1);
@@ -41,19 +53,113 @@ describe('store', () => {
   });
 
   test('clearUnlocked locks', async () => {
-    await store.setUnlocked(await createDataKey(), Date.now() + 1000);
+    await store.setUnlocked(await workingKey(), Date.now() + 1000);
     await store.clearUnlocked();
+    expect(await store.getUnlocked()).toBeNull();
+  });
+
+  test('setUnlocked refuses an extractable key', async () => {
+    const err = await store.setUnlocked(await createDataKey(), Date.now() + 1000).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe('bad_key');
     expect(await store.getUnlocked()).toBeNull();
   });
 
   test('wipe removes config, unlocked key, and all tokens', async () => {
     await store.setConfig({ mode: 'session' });
-    await store.setUnlocked(await createDataKey(), Date.now() + 1000);
-    await store.putToken({ owner: 'acme', ownerDisplay: 'Acme', login: 'a', kind: 'classic', iv: new Uint8Array(12), ct: new ArrayBuffer(16) });
+    await store.setUnlocked(await workingKey(), Date.now() + 1000);
+    await store.putToken(tokenRec());
     await store.wipe();
     const fresh = createVaultStore();
     expect(await fresh.getConfig()).toBeNull();
     expect(await fresh.getUnlocked()).toBeNull();
     expect(await fresh.listTokens()).toEqual([]);
+  });
+});
+
+describe('failing requests', () => {
+  test('a failing request rejects once and leaves no unhandled rejection', async () => {
+    await store.putToken(tokenRec());
+    // make the second put collide: add() on an existing key fails at the request level
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, v: unknown) {
+      return this.add(v);
+    });
+    const proc = (globalThis as unknown as { process: { on(e: string, f: (x: unknown) => void): void; off(e: string, f: (x: unknown) => void): void } }).process;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    proc.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(store.putToken(tokenRec())).rejects.toThrow('storage_failed');
+      await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      proc.off('unhandledRejection', onUnhandled);
+      put.mockRestore();
+    }
+    expect(unhandled).toEqual([]);
+  });
+});
+
+describe('wipe', () => {
+  test('succeeds while a second store has the database open, because it closes on versionchange', async () => {
+    const other = createVaultStore();
+    await other.setConfig({ mode: 'session' });
+    await store.getConfig();
+    await store.wipe();
+    expect(await other.getConfig()).toBeNull(); // really deleted, and `other` reopened cleanly
+    await other.wipe();
+  });
+
+  test('a connection that refuses to close makes wipe reject with WipeBlockedError', async () => {
+    const quick = createVaultStore({ wipeTimeoutMs: 40 });
+    await quick.getConfig();
+    const stubborn = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = indexedDB.open('reviewmd-vault', 1);
+      r.onsuccess = () => resolve(r.result); // no onversionchange handler: never lets go
+      r.onerror = () => reject(new Error('open failed'));
+    });
+    try {
+      await expect(quick.wipe()).rejects.toBeInstanceOf(WipeBlockedError);
+    } finally {
+      stubborn.close();
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  });
+});
+
+describe('commitSetup (one transaction over config, unlocked, tokens)', () => {
+  test('writes config and unlocked, and clears tokens only when asked', async () => {
+    await store.putToken(tokenRec());
+    const key = await workingKey();
+    await store.commitSetup({ config: { mode: 'passphrase', passSalt: 's' }, unlocked: { key, until: Date.now() + 1000 }, wipeTokens: true });
+    expect((await store.getConfig())?.mode).toBe('passphrase');
+    expect(await store.getUnlocked()).not.toBeNull();
+    expect(await store.listTokens()).toEqual([]);
+  });
+
+  test('refuses and changes nothing when tokens exist and wipeTokens is false', async () => {
+    await store.setConfig({ mode: 'session' });
+    await store.putToken(tokenRec());
+    const err = await store
+      .commitSetup({ config: { mode: 'passphrase' }, unlocked: { key: await workingKey(), until: Date.now() + 1000 }, wipeTokens: false })
+      .catch((e: Error) => e);
+    expect((err as Error).message).toBe('tokens_present');
+    expect((await store.getConfig())?.mode).toBe('session');
+    expect(await store.getUnlocked()).toBeNull();
+    expect(await store.listTokens()).toHaveLength(1);
+  });
+
+  test('a failure inside the transaction leaves all three stores unchanged', async () => {
+    await store.setConfig({ mode: 'session', persistClassic: true });
+    const oldKey = await workingKey();
+    await store.setUnlocked(oldKey, Date.now() + 5000);
+    await store.putToken(tokenRec());
+    // a function cannot be structured-cloned, so writing this "key" fails after the config write and token clear were queued
+    const bad = { extractable: false, boom() {} } as unknown as CryptoKey;
+    await expect(
+      store.commitSetup({ config: { mode: 'passphrase' }, unlocked: { key: bad, until: Date.now() + 1000 }, wipeTokens: true }),
+    ).rejects.toThrow('storage_failed');
+    expect(await store.getConfig()).toEqual({ mode: 'session', persistClassic: true });
+    expect((await store.getUnlocked())?.key).toBeDefined();
+    expect(await store.listTokens()).toHaveLength(1);
   });
 });

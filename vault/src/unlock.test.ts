@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { createVaultStore, type VaultStore } from './store';
 import { lock, setUpPasskey, setUpPassphrase, setUpSession, unlockWithPasskey, unlockWithPassphrase, UnlockError, UNLOCK_WINDOW_MS } from './unlock';
 import type { PrfProvider } from './prf';
-import { encryptToken } from './crypto';
+import { decryptToken, encryptToken } from './crypto';
+import { PrfUnsupportedError } from './prf';
 
 let store: VaultStore;
 beforeEach(() => { store = createVaultStore(); });
@@ -31,6 +32,8 @@ describe('passphrase', () => {
     await unlockWithPassphrase('hunter2 hunter2', store);
     expect(await store.getUnlocked()).not.toBeNull();
     expect(sealed.iv.byteLength).toBe(12);
+    // the re-unwrapped working key opens what was sealed before the lock
+    expect(await decryptToken((await store.getUnlocked())!.key, sealed)).toBe('tok');
   });
 
   test('wrong passphrase throws UnlockError and changes no stored state', async () => {
@@ -107,5 +110,91 @@ describe('session and mode switching', () => {
     const w1 = new Uint8Array((await store.getConfig())!.wrappedDataKey!);
     await setUpPassphrase('pw pw pw', store);
     expect(new Uint8Array((await store.getConfig())!.wrappedDataKey!)).not.toEqual(w1);
+  });
+});
+
+describe('unlock failures are UnlockErrors with generic messages', () => {
+  const codeOf = (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e as UnlockError);
+  const prfThrowing = (err: unknown): PrfProvider => ({ ...fakePrf(), evaluate: async () => { throw err; } });
+
+  test('a cancelled passkey prompt is cancelled', async () => {
+    await setUpPasskey(fakePrf(), store);
+    await lock(store);
+    const e = await codeOf(unlockWithPasskey(prfThrowing(new DOMException('secret detail', 'NotAllowedError')), store));
+    expect(e).toBeInstanceOf(UnlockError);
+    expect(e!.code).toBe('cancelled');
+    expect(e!.message).toBe('cancelled');
+  });
+
+  test('an empty PRF result is prf_unsupported', async () => {
+    await setUpPasskey(fakePrf(), store);
+    await lock(store);
+    const e = await codeOf(unlockWithPasskey(prfThrowing(new PrfUnsupportedError()), store));
+    expect(e).toBeInstanceOf(UnlockError);
+    expect(e!.code).toBe('prf_unsupported');
+  });
+
+  test('a corrupted passSalt or prfSalt is corrupt_config', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    await lock(store);
+    const good = (await store.getConfig())!;
+    for (const passSalt of ['!!!not base64!!!', 'AAAA']) {
+      await store.setConfig({ ...good, passSalt });
+      const e = await codeOf(unlockWithPassphrase('pw pw pw', store));
+      expect(e).toBeInstanceOf(UnlockError);
+      expect(e!.code).toBe('corrupt_config');
+    }
+    await setUpPasskey(fakePrf(), store);
+    await lock(store);
+    await store.setConfig({ ...(await store.getConfig())!, prfSalt: '!!!not base64!!!' });
+    const e = await codeOf(unlockWithPasskey(fakePrf(), store));
+    expect(e).toBeInstanceOf(UnlockError);
+    expect(e!.code).toBe('corrupt_config');
+  });
+
+  test('a wrong secret is still wrong_secret', async () => {
+    await setUpPassphrase('right one', store);
+    await lock(store);
+    expect((await codeOf(unlockWithPassphrase('wrong one', store)))!.code).toBe('wrong_secret');
+  });
+});
+
+describe('setup is guarded at the moment of writing', () => {
+  const tok = async () => ({ owner: 'acme', ownerDisplay: 'Acme', login: 'l', kind: 'fine-grained' as const, ...(await encryptToken((await store.getUnlocked())!.key, 't')) });
+
+  test('a token stored while the passkey prompt is open fails setup unless wipeTokens is true', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const before = await store.getConfig();
+    const slow: PrfProvider = { ...fakePrf(), register: async () => { await store.putToken(await tok()); return fakePrf().register(); } };
+    // token appears after the first (empty) check... start from a store with no tokens
+    await store.clearTokens();
+    const e = await setUpPasskey(slow, store).then(() => null, (x: unknown) => x as UnlockError);
+    expect(e).toBeInstanceOf(UnlockError);
+    expect(e!.code).toBe('confirm_required');
+    expect(await store.getConfig()).toEqual(before);
+    expect(await store.listTokens()).toHaveLength(1);
+    await store.clearTokens();
+    await setUpPasskey(slow, store, { wipeTokens: true });
+    expect((await store.getConfig())?.mode).toBe('passkey');
+    expect(await store.listTokens()).toEqual([]);
+  });
+});
+
+describe('persistClassic is kept across re-setup and mode switches', () => {
+  test('carried over by setUpPassphrase, setUpPasskey and setUpSession', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    await store.setConfig({ ...(await store.getConfig())!, persistClassic: true });
+    await setUpPassphrase('pw pw pw', store);
+    expect((await store.getConfig())?.persistClassic).toBe(true);
+    await setUpPasskey(fakePrf(), store);
+    expect((await store.getConfig())?.persistClassic).toBe(true);
+    await setUpSession(store);
+    expect(await store.getConfig()).toEqual({ mode: 'session', persistClassic: true });
+  });
+
+  test('stays unset when it never was set', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    await setUpPassphrase('pw pw pw', store);
+    expect((await store.getConfig())?.persistClassic).toBeUndefined();
   });
 });
