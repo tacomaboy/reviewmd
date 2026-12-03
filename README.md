@@ -19,6 +19,8 @@ npm run dev:vault                # the vault, at http://localhost:5174 (second t
 
 Other commands: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. `npm run test:contract` runs live checks against a GitHub test org and does nothing unless you set it up; see `contract/README.md`.
 
+Without `REVIEWMD_APP_ORIGIN` and `REVIEWMD_VAULT_ORIGIN` set, builds and dev servers use the local addresses above. `npm run deploy` refuses to run unless both are set to real `https://` addresses (not `localhost`).
+
 Installs run with `ignore-scripts=true` (see `.npmrc`). No package needs an install script right now; if one ever does, it will be listed here.
 
 ## Host your own copy

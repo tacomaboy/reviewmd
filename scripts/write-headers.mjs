@@ -3,18 +3,9 @@ import { fileURLToPath } from 'node:url';
 
 export const MAX_LINE = 2000;
 
-export const DEFAULT_ORIGINS = {
-  APP_ORIGIN: 'http://localhost:5173',
-  VAULT_ORIGIN: 'http://localhost:5174',
-};
+import { DEFAULT_ORIGINS, resolveOrigins } from './default-origins.mjs';
 
-/** Origins from the environment, falling back to the local dev values. */
-export function resolveOrigins(env = process.env) {
-  return {
-    APP_ORIGIN: env.REVIEWMD_APP_ORIGIN || DEFAULT_ORIGINS.APP_ORIGIN,
-    VAULT_ORIGIN: env.REVIEWMD_VAULT_ORIGIN || DEFAULT_ORIGINS.VAULT_ORIGIN,
-  };
-}
+export { DEFAULT_ORIGINS, resolveOrigins };
 
 /** Fills {{APP_ORIGIN}} / {{VAULT_ORIGIN}} and rejects lines Cloudflare would drop. */
 export function renderHeaders(template, vars) {

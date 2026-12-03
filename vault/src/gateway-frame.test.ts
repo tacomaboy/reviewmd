@@ -62,9 +62,9 @@ async function unlockVault(): Promise<void> {
   await store.setUnlocked(key, Date.now() + 3_600_000);
 }
 
-function boot(w = fakeWindow()) {
+function boot(w = fakeWindow(), appOrigin = APP) {
   const handle = startGatewayFrame({
-    win: w.win, appOrigin: APP, store, wallet, fetch: fakeFetch, createChannel: (n) => hub.create(n) as unknown as BroadcastChannel,
+    win: w.win, appOrigin, store, wallet, fetch: fakeFetch, createChannel: (n) => hub.create(n) as unknown as BroadcastChannel,
   });
   return { ...w, handle };
 }
@@ -232,6 +232,73 @@ describe('gateway frame', () => {
     const r = await app.ask({ id: 2, kind: 'op', req: GET_VIEWER });
     expect(r?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
     expect(app.inbox).toContainEqual({ kind: 'event', event: 'locked' });
+  });
+
+  test('seeds the unlocked state at start, so a key that expires before the first op still emits locked (M4)', async () => {
+    await unlockVault();
+    await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });
+    const app = connect(boot());
+    await tick();
+    await store.clearUnlocked();
+    const r = await app.ask({ id: 1, kind: 'op', req: GET_VIEWER });
+    expect(r?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
+    expect(app.inbox).toContainEqual({ kind: 'event', event: 'locked' });
+  });
+
+  test('normalises the configured origin: a trailing slash or path still matches (M7)', async () => {
+    for (const configured of [`${APP}/`, `${APP}/some/path`]) {
+      const app = connect(boot(fakeWindow(), configured));
+      expect((await app.ask({ id: 1, kind: 'status' }))?.id).toBe(1);
+    }
+    expect(boot(fakeWindow(), 'not a url').handle.started).toBe(false);
+  });
+
+  describe('memory tokens follow the unlock window (R57, I1)', () => {
+    const memMsg = { type: 'memToken', owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET' };
+    const owners = async (app: ReturnType<typeof connect>, id: number) => ((await app.ask({ id, kind: 'status' }))?.result as { owners: unknown[] }).owners;
+
+    test('passphrase mode: a memory token stops working after clearUnlocked and leaves status', async () => {
+      await unlockVault();
+      const app = connect(boot());
+      hub.create('rmd-vault').postMessage(memMsg);
+      await tick();
+      expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
+      expect(await owners(app, 2)).toHaveLength(1);
+      await store.clearUnlocked();
+      fetchCalls.length = 0;
+      expect(await owners(app, 3)).toEqual([]);
+      expect((await app.ask({ id: 4, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
+      expect(fetchCalls).toEqual([]);
+      // the Map was dropped, so a later unlock does not resurrect it
+      await unlockVault();
+      expect(await owners(app, 5)).toEqual([]);
+    });
+
+    test('passphrase mode: a memory token stops working when the window expires', async () => {
+      await store.setConfig({ mode: 'passphrase' });
+      const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      await store.setUnlocked(key, Date.now() + 150);
+      const app = connect(boot());
+      hub.create('rmd-vault').postMessage(memMsg);
+      await tick();
+      expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
+      await tick(250);
+      expect((await app.ask({ id: 2, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
+      expect(await owners(app, 3)).toEqual([]);
+    });
+
+    test('session mode: memory tokens ignore the unlock window but a locked broadcast still drops them', async () => {
+      await store.setConfig({ mode: 'session' });
+      const app = connect(boot());
+      const other = hub.create('rmd-vault');
+      other.postMessage(memMsg);
+      await tick();
+      expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
+      expect(await owners(app, 2)).toHaveLength(1);
+      other.postMessage({ type: 'locked' });
+      await tick();
+      expect((await app.ask({ id: 3, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
+    });
   });
 
   describe('memory-only tokens', () => {

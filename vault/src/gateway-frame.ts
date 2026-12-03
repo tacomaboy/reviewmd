@@ -54,11 +54,20 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
   // A page opened on its own (or whose parent we cannot reach) must not run a gateway.
   if (!win.parent || win.top === win || win.parent === win) return noop;
   const parent = win.parent;
+  let appOrigin: string;
+  try {
+    appOrigin = new URL(o.appOrigin).origin;
+  } catch {
+    return noop; // an unusable origin means nobody can be trusted
+  }
+  if (appOrigin === 'null') return noop;
 
   const mem = new Map<string, MemEntry>();
   let port: MessagePort | null = null;
   let accepted = false;
   let wasUnlocked = false;
+  // A key that is already unlocked at start counts, so one that lapses before the first op still emits `locked`.
+  void o.store.getUnlocked().then((u) => { if (u) wasUnlocked = true; }, () => {});
 
   const channel = o.createChannel(CHANNEL_NAME);
   const executor = createExecutor({
@@ -70,8 +79,19 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
     appMode: false,
   });
 
+  /**
+   * Memory tokens follow the vault (R57): in passkey/passphrase mode they work only inside the unlock window, and
+   * the whole Map goes when it ends. Session mode has no window; only a `locked` broadcast clears it.
+   */
+  async function liveMem(): Promise<Map<string, MemEntry>> {
+    if (mem.size === 0) return mem;
+    const cfg = await o.store.getConfig();
+    if (cfg && cfg.mode !== 'session' && !(await o.store.getUnlocked())) mem.clear();
+    return mem;
+  }
+
   async function tokenFor(owner: string): Promise<string | null> {
-    const m = mem.get(owner.toLowerCase());
+    const m = (await liveMem()).get(owner.toLowerCase());
     if (m) return m.token;
     return o.wallet.tokenFor(owner);
   }
@@ -86,7 +106,7 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
     const unlocked = await o.store.getUnlocked();
     const owners = new Map<string, { owner: string; login: string; kind: TokenKind }>();
     for (const k of await o.wallet.listOwners()) owners.set(k.owner.toLowerCase(), { owner: k.owner, login: k.login, kind: k.kind });
-    for (const [k, m] of mem) owners.set(k, { owner: m.owner, login: m.login, kind: m.kind });
+    for (const [k, m] of await liveMem()) owners.set(k, { owner: m.owner, login: m.login, kind: m.kind });
     const needsKey = !!cfg && cfg.mode !== 'session';
     return { locked: needsKey && !unlocked, configured: !!cfg, owners: [...owners.values()] };
   }
@@ -133,7 +153,7 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
     const d: unknown = e.data;
     if (accepted || !isRecord(d) || d['type'] !== 'rmd-port' || d['v'] !== PORT_MESSAGE_VERSION) return;
     if (Object.keys(d).length !== 2) return;
-    if (e.origin !== o.appOrigin || e.source !== parent || e.ports.length !== 1) return;
+    if (e.origin !== appOrigin || e.source !== parent || e.ports.length !== 1) return;
     accepted = true;
     port = e.ports[0]!;
     port.onmessage = (ev) => { void onPortMessage(ev); };

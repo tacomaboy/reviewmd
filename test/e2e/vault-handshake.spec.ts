@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { expect, test } from '@playwright/test';
+import { chromium, expect, test } from '@playwright/test';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
 
 // The app's dev server serves /src/*, so the page can load the real vault client.
@@ -57,9 +57,14 @@ test('openKeys opens the vault keys page with from=app', async ({ page }) => {
   expect([`${E2E_VAULT_ORIGIN}/keys.html#from=app&owner=acme`, `${E2E_VAULT_ORIGIN}/keys#from=app&owner=acme`]).toContain(p.url());
 });
 
-test('a page on another origin that frames gateway.html gets nothing back', async ({ page }) => {
-  await page.route('http://other.test/', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>x</title>' }));
-  await page.goto('http://other.test/');
+// A made-up page on another localhost port frames the vault. Chrome's local-network check would otherwise refuse
+// to load the frame at all, which would make the silence below prove nothing, so this one test launches its own browser with that check off.
+test('a page on another origin that frames gateway.html gets nothing back', async () => {
+  const browser = await chromium.launch({ args: ['--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests'] });
+  try {
+  const page = await browser.newPage();
+  await page.route('http://localhost:5999/', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>x</title>' }));
+  await page.goto('http://localhost:5999/');
   const heard = await page.evaluate(async (vault) => {
     const frame = document.createElement('iframe');
     frame.src = `${vault}/gateway.html`;
@@ -75,4 +80,27 @@ test('a page on another origin that frames gateway.html gets nothing back', asyn
     return got;
   }, E2E_VAULT_ORIGIN);
   expect(heard).toEqual([]);
+
+  // Positive control: the framed gateway really is running, so the silence above means something. A same-origin
+  // channel inside the frame (Playwright can run code there) gets its own memory-token broadcast echoed back by a
+  // running gateway on memSync, and nothing else would answer.
+  const vaultFrame = page.frames().find((f) => f.url().startsWith(`${E2E_VAULT_ORIGIN}/gateway`));
+  expect(vaultFrame).toBeDefined();
+  const echoed = await vaultFrame!.evaluate(async () => {
+    const ch = new BroadcastChannel('rmd-vault');
+    const msg = { type: 'memToken', owner: 'control', login: 'ctl', kind: 'classic', token: 'ghp_CONTROL' };
+    const got = new Promise<boolean>((resolve) => {
+      ch.onmessage = (e) => { if (JSON.stringify(e.data) === JSON.stringify(msg)) resolve(true); };
+      setTimeout(() => resolve(false), 3000);
+    });
+    ch.postMessage(msg);
+    ch.postMessage({ type: 'memSync' });
+    const ok = await got;
+    ch.close();
+    return ok;
+  });
+  expect(echoed).toBe(true);
+  } finally {
+    await browser.close();
+  }
 });

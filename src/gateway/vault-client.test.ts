@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { createVaultGateway, type VaultGateway } from './vault-client';
+import { VaultUnavailableError, createVaultGateway, type VaultGateway } from './vault-client';
 
 const VAULT = 'https://vault.example';
 const APP = 'https://app.example';
@@ -96,6 +96,58 @@ describe('vault client', () => {
     iframe.dispatchEvent(new Event('load'));
     expect(await p).toMatchObject({ ok: false, error: { code: 'upstream' } });
     expect(await gw.call(REQ)).toMatchObject({ ok: false, error: { code: 'upstream' } });
+  });
+
+  test('status() rejects with VaultUnavailableError when the vault is gone or silent (M1)', async () => {
+    const { gw } = await start({ timeoutMs: 40 });
+    const slow = gw.status();
+    await expect(slow).rejects.toBeInstanceOf(VaultUnavailableError);
+    await expect(slow).rejects.toMatchObject({ name: 'VaultUnavailableError', message: expect.not.stringMatching(/token|secret/i) });
+    gw.dispose();
+    await expect(gw.status()).rejects.toBeInstanceOf(VaultUnavailableError);
+  });
+
+  test('a pending status() rejects when the frame goes away (M1)', async () => {
+    const { gw, iframe } = await start();
+    const s = gw.status();
+    iframe.dispatchEvent(new Event('load'));
+    await expect(s).rejects.toBeInstanceOf(VaultUnavailableError);
+  });
+
+  test('the frame reloading emits a client-side unavailable event, once (M2)', async () => {
+    const { gw, iframe } = await start();
+    const events: string[] = [];
+    gw.onEvent((e) => events.push(e));
+    iframe.dispatchEvent(new Event('load'));
+    iframe.dispatchEvent(new Event('load'));
+    expect(events).toEqual(['unavailable']);
+  });
+
+  test('dispose does not emit unavailable (M2)', async () => {
+    const { gw } = await start();
+    const events: string[] = [];
+    gw.onEvent((e) => events.push(e));
+    gw.dispose();
+    expect(events).toEqual([]);
+  });
+
+  test('every failure path removes the iframe (M3)', async () => {
+    // frame loaded but has no window
+    const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount });
+    const iframe = mount.querySelector('iframe')!;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: () => null });
+    iframe.dispatchEvent(new Event('load'));
+    await expect(p).rejects.toThrow('vault_unavailable');
+    expect(mount.querySelector('iframe')).toBeNull();
+  });
+
+  test('a frame that never loads is removed after the load timeout (M3)', async () => {
+    vi.useFakeTimers();
+    const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount });
+    const caught = p.catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await caught).toMatchObject({ message: 'vault_unavailable' });
+    expect(mount.querySelector('iframe')).toBeNull();
   });
 
   test('status() and events', async () => {

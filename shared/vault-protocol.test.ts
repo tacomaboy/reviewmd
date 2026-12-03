@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { MAX_MESSAGE_BYTES, isVaultEvent, isVaultRequest, isVaultResponse } from './vault-protocol';
+import { MAX_MESSAGE_BYTES, isVaultEvent, isVaultRequest, isVaultResponse, isVaultStatus } from './vault-protocol';
 
 const REQ = { op: 'getViewer', pr: { owner: 'acme', repo: 'docs', number: 1 }, vars: {} };
 
@@ -47,5 +47,17 @@ describe('protocol validators', () => {
     expect(isVaultEvent({ kind: 'event', event: 'keysChanged' })).toBe(true);
     expect(isVaultEvent({ kind: 'event', event: 'boom' })).toBe(false);
     expect(isVaultEvent({ kind: 'event', event: 'locked', x: 1 })).toBe(false);
+  });
+});
+
+describe('isVaultStatus', () => {
+  const ok = { locked: false, configured: true, owners: [{ owner: 'acme', login: 'amy', kind: 'classic' }] };
+  test('accepts a well-formed status', () => expect(isVaultStatus(ok)).toBe(true));
+  test('rejects extra keys on an owner entry (M8)', () => {
+    expect(isVaultStatus({ ...ok, owners: [{ owner: 'acme', login: 'amy', kind: 'classic', token: 'x' }] })).toBe(false);
+  });
+  test('rejects missing owner fields and extra top-level keys', () => {
+    expect(isVaultStatus({ ...ok, owners: [{ owner: 'acme', login: 'amy' }] })).toBe(false);
+    expect(isVaultStatus({ ...ok, extra: 1 })).toBe(false);
   });
 });

@@ -30,6 +30,10 @@ function goodRoutes() {
     'https://vault.app.example/keys.html': {
       status: 200,
       headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors https://app.example" }
+    },
+    'https://vault.app.example/gateway.html': {
+      status: 200,
+      headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors https://app.example" }
     }
   };
 }
@@ -135,11 +139,31 @@ describe('checkDeploy', () => {
     'https://vault.app.example/index.html',
     'https://vault.app.example/sandbox/mermaid.html',
     'https://vault.app.example/assets/x.js',
-    'https://vault.app.example/keys.html'
+    'https://vault.app.example/keys.html',
+    'https://vault.app.example/gateway.html'
   ])('reports a fetch error for each request instead of throwing', async (url) => {
     const routes = goodRoutes();
     routes[url] = 'throw';
     expect(await run(routes)).toContain(`${url} could not be fetched`);
+  });
+});
+
+describe('gateway.html (C1)', () => {
+  const GW = 'https://vault.app.example/gateway.html';
+  test('fails when gateway.html is not 200', async () => {
+    const routes = goodRoutes();
+    routes[GW].status = 404;
+    expect(await run(routes)).toEqual(['vault /gateway.html returned 404 (expected 200)']);
+  });
+  test.each([
+    ["default-src 'none'"],
+    ["default-src 'none'; frame-ancestors https://evil.example"],
+    ["default-src 'none'; frame-ancestors https://app.example https://evil.example"],
+    ["default-src 'none'; frame-ancestors 'none'"]
+  ])('fails when gateway.html CSP is %s', async (csp) => {
+    const routes = goodRoutes();
+    routes[GW].headers['Content-Security-Policy'] = csp;
+    expect(await run(routes)).toEqual(['vault /gateway.html frame-ancestors is not the app origin']);
   });
 });
 
@@ -170,5 +194,27 @@ describe('same-site check (R54)', () => {
     expect(msg).not.toMatch(/PSL|registrable/i);
     expect(await run('https://a.acct1.workers.dev', 'https://b.acct2.workers.dev')).toHaveLength(1);
     expect(await run('https://reviewmd.workers.dev', 'https://vault.example.com')).toHaveLength(1);
+  });
+});
+
+describe('same-site check: schemes and IP addresses (M5)', () => {
+  const run = (appOrigin, vaultOrigin) =>
+    checkDeploy({ appOrigin, vaultOrigin, fetch: async () => { throw new Error('offline'); } })
+      .then((f) => f.filter((m) => m.includes('same site')));
+
+  test('different schemes are not the same site', async () => {
+    expect(await run('http://app.example.com', 'https://vault.example.com')).toHaveLength(1);
+  });
+  test('IPv4 literals need the exact same host', async () => {
+    expect(await run('http://10.0.0.1:5173', 'http://10.0.0.1:5174')).toEqual([]);
+    expect(await run('http://10.0.0.1:5173', 'http://192.168.0.1:5174')).toHaveLength(1);
+    expect(await run('http://10.0.1.1', 'http://10.0.2.1')).toHaveLength(1);
+  });
+  test('IPv6 literals need the exact same host', async () => {
+    expect(await run('http://[::1]:5173', 'http://[::1]:5174')).toEqual([]);
+    expect(await run('http://[2001:db8::1]', 'http://[2001:db8::2]')).toHaveLength(1);
+  });
+  test('localhost stays same-site across ports', async () => {
+    expect(await run('http://localhost:5273', 'http://localhost:5274')).toEqual([]);
   });
 });

@@ -53,7 +53,7 @@ export function isVaultStatus(x: unknown): x is VaultStatus {
   if (!isRecord(x) || Object.keys(x).length !== 3) return false;
   if (typeof x['locked'] !== 'boolean' || typeof x['configured'] !== 'boolean' || !Array.isArray(x['owners'])) return false;
   return x['owners'].every(
-    (o) => isRecord(o) && typeof o['owner'] === 'string' && typeof o['login'] === 'string' && typeof o['kind'] === 'string' && KINDS.includes(o['kind']),
+    (o) => isRecord(o) && Object.keys(o).length === 3 && typeof o['owner'] === 'string' && typeof o['login'] === 'string' && typeof o['kind'] === 'string' && KINDS.includes(o['kind']),
   );
 }
 

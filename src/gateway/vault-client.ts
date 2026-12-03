@@ -9,11 +9,23 @@ import {
 export const REQUEST_TIMEOUT_MS = 60_000;
 const LOAD_TIMEOUT_MS = 15_000;
 
+/** What the app hears from the gateway: the frame's events, plus `unavailable` raised by this client when the frame or port is gone. */
+export type VaultClientEvent = VaultEventName | 'unavailable';
+
+/** `status()` could not get an answer from the vault. Generic on purpose. */
+export class VaultUnavailableError extends Error {
+  constructor(message = 'The key vault is not available. Reload the page and try again.') {
+    super(message);
+    this.name = 'VaultUnavailableError';
+  }
+}
+
 export interface VaultGateway extends Gateway {
+  /** Rejects with `VaultUnavailableError` when the vault does not answer. */
   status(): Promise<VaultStatus>;
   /** Opens the vault's key page in a popup. Call it from a click. Returns nothing: the popup holds no link back to the app. */
   openKeys(owner?: string): void;
-  onEvent(cb: (e: VaultEventName) => void): () => void;
+  onEvent(cb: (e: VaultClientEvent) => void): () => void;
   /** Removes the frame and fails anything still waiting. */
   dispose(): void;
 }
@@ -33,6 +45,11 @@ const SLOW = 'The key vault did not answer in time. Try again.';
 
 type Pending = { kind: 'op' | 'status'; settle: (r: unknown) => void; timer: ReturnType<typeof setTimeout> };
 
+/**
+ * Mounts the vault frame and completes the handshake. A gateway does not recover on its own: when the frame reloads
+ * or the port is lost, pending calls fail, `onEvent` listeners get `unavailable`, and the caller must dispose this
+ * gateway and create a new one.
+ */
 export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway> {
   const vaultOrigin = o.vaultOrigin.replace(/\/+$/, '');
   const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -48,7 +65,7 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
   let dead = false;
   let nextId = 0;
   const pending = new Map<number, Pending>();
-  const listeners = new Set<(e: VaultEventName) => void>();
+  const listeners = new Set<(e: VaultClientEvent) => void>();
 
   function failAll(): void {
     for (const [id, p] of [...pending]) {
@@ -63,6 +80,13 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
     failAll();
     port?.close();
     port = null;
+  }
+
+  /** The frame or port went away on its own (not a dispose): tell listeners once. */
+  function lost(): void {
+    if (dead) return;
+    kill();
+    for (const cb of [...listeners]) cb('unavailable');
   }
 
   function send<T>(kind: 'op' | 'status', body: Record<string, unknown>, fallback: (msg: string) => T): Promise<T> {
@@ -105,7 +129,8 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
     },
     async status() {
       const s = await send<VaultStatus | null>('status', {}, () => null);
-      return s ?? { locked: true, configured: false, owners: [] };
+      if (!s) throw new VaultUnavailableError();
+      return s;
     },
     openKeys(owner) {
       const hash = `from=app${isValidOwner(owner) ? `&owner=${encodeURIComponent(owner)}` : ''}`;
@@ -134,12 +159,13 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
     iframe.addEventListener('load', () => {
       if (handshaken) {
         // The frame navigated or reloaded: the port we gave it is gone, and a new frame must not be trusted with it.
-        kill();
+        lost();
         return;
       }
       const target = iframe.contentWindow;
       if (!target) {
         clearTimeout(loadTimer);
+        iframe.remove();
         reject(new Error('vault_unavailable'));
         return;
       }
@@ -148,7 +174,7 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
       const ch = new MessageChannel();
       port = ch.port1;
       port.onmessage = onPortMessage;
-      port.onmessageerror = () => kill();
+      port.onmessageerror = () => lost();
       // Private port: only the frame at the vault origin receives port2.
       target.postMessage({ type: 'rmd-port', v: PORT_MESSAGE_VERSION }, vaultOrigin, [ch.port2]);
       resolve(gateway);

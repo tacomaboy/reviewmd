@@ -11,6 +11,15 @@ export function registrableDomain(hostname) {
   return labels.slice(-2).join('.');
 }
 
+const isIpLiteral = (host) => host.startsWith('[') || /^\d+(\.\d+){3}$/.test(host);
+
+/** Same scheme, and the same registrable domain (ports ignored). IP literals must match exactly. */
+function sameSite(a, b) {
+  if (a.protocol !== b.protocol) return false;
+  if (isIpLiteral(a.hostname) || isIpLiteral(b.hostname)) return a.hostname === b.hostname;
+  return registrableDomain(a.hostname) === registrableDomain(b.hostname);
+}
+
 export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.fetch }) {
   const failures = [];
   const appPaths = ['/#/x', '/some/deep/path'];
@@ -23,7 +32,7 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
   // 0. The app and the vault must be the same site: browsers partition a cross-site iframe's storage and
   // BroadcastChannel, which would cut the gateway frame off from the keys page. Ports do not matter.
   try {
-    if (registrableDomain(new URL(appOrigin).hostname) !== registrableDomain(new URL(vaultOrigin).hostname)) {
+    if (!sameSite(new URL(appOrigin), new URL(vaultOrigin))) {
       failures.push('The app and the key vault must be on the same site (for example app.example.com and vault.example.com). Move one of them.');
     }
   } catch {
@@ -57,32 +66,29 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
     }
   }
 
-  // 3. Check vault /keys.html
-  const keysUrl = new URL('/keys.html', vaultOrigin).href;
-  try {
-    const response = await fetch(keysUrl, { redirect: 'manual' });
-    if (response.status !== 200) {
-      failures.push(`vault /keys.html returned ${response.status} (expected 200)`);
-    } else {
+  // 3. The vault's two framed/popup pages: keys.html (the app opens it) and gateway.html (the app frames it).
+  // Each must be served and may be framed only by the app.
+  for (const page of ['/keys.html', '/gateway.html']) {
+    const pageUrl = new URL(page, vaultOrigin).href;
+    try {
+      const response = await fetch(pageUrl, { redirect: 'manual' });
+      if (response.status !== 200) {
+        failures.push(`vault ${page} returned ${response.status} (expected 200)`);
+        continue;
+      }
       const csp = response.headers.get('content-security-policy');
       let frameAncestorsOk = false;
       if (csp) {
-        const directives = csp.split(';').map(d => d.trim());
-        const frameAncestorDirective = directives.find(d => d.startsWith('frame-ancestors'));
-        if (frameAncestorDirective) {
-          const value = frameAncestorDirective.slice('frame-ancestors'.length).trim();
-          const tokens = value.split(/\s+/).filter(t => t);
-          if (tokens.length === 1 && tokens[0] === appOrigin) {
-            frameAncestorsOk = true;
-          }
+        const directive = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('frame-ancestors'));
+        if (directive) {
+          const tokens = directive.slice('frame-ancestors'.length).trim().split(/\s+/).filter((t) => t);
+          frameAncestorsOk = tokens.length === 1 && tokens[0] === appOrigin;
         }
       }
-      if (!frameAncestorsOk) {
-        failures.push('vault /keys.html frame-ancestors is not the app origin');
-      }
+      if (!frameAncestorsOk) failures.push(`vault ${page} frame-ancestors is not the app origin`);
+    } catch {
+      failures.push(`${pageUrl} could not be fetched`);
     }
-  } catch {
-    failures.push(`${keysUrl} could not be fetched`);
   }
 
   return failures;
