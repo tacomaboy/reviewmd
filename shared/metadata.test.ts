@@ -1,0 +1,415 @@
+import { describe, expect, test } from 'vitest';
+import { encodeAnchorComment, encodeProposalComment, parseReviewMdMeta } from './metadata';
+import type { AnchorMeta, ProposalMeta, AnchorQuote } from './metadata';
+
+function base64url(data: string): string {
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(data);
+  return btoa(String.fromCharCode(...Array.from(bytes)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function marker(kind: 'anchor' | 'proposal', obj: unknown): string {
+  const json = JSON.stringify(obj);
+  const encoded = base64url(json);
+  return `<!-- reviewmd:${kind} v1 ${encoded} -->`;
+}
+
+describe('metadata', () => {
+  test('1. anchor round-trips (encode then parse gives the same meta, kind "anchor") and with visibleQuote true the body starts with a blockquote line `> ` for the quote text', () => {
+    const quote: AnchorQuote = {
+      exact: 'Hello world',
+      prefix: 'prefix: ',
+      suffix: ' suffix'
+    };
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'docs/guide.md',
+      line: 42,
+      blobSha: 'a'.repeat(40),
+      quote
+    };
+    const body = 'This is the review comment body.';
+    
+    const encodedVisible = encodeAnchorComment(body, meta, { visibleQuote: true });
+    const parsedVisible = parseReviewMdMeta(encodedVisible, 'docs/guide.md');
+    expect(parsedVisible?.kind).toBe('anchor');
+    expect(parsedVisible?.meta).toEqual(meta);
+
+    const encodedHidden = encodeAnchorComment(body, meta, { visibleQuote: false });
+    const parsedHidden = parseReviewMdMeta(encodedHidden, 'docs/guide.md');
+    expect(parsedHidden?.kind).toBe('anchor');
+    expect(parsedHidden?.meta).toEqual(meta);
+
+    expect(encodedVisible.startsWith('> Hello world\n\n' + body + '\n')).toBe(true);
+  });
+
+  test('2. ignores metadata whose path differs from the thread path -> toBeNull()', () => {
+    const quote: AnchorQuote = {
+      exact: 'test',
+      prefix: '',
+      suffix: ''
+    };
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'docs/guide.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote
+    };
+    const body = 'comment';
+    const encoded = encodeAnchorComment(body, meta, { visibleQuote: false });
+    const parsed = parseReviewMdMeta(encoded, 'other/path.md');
+    expect(parsed).toBeNull();
+  });
+
+  test('3. proposal whose visible diff differs from the regenerated diff is inconsistent (consistent false): hand-edit the visible diff block in the encoded string (e.g. change one \'+\' line) and parse', () => {
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'src/index.ts',
+      startLine: 10,
+      endLine: 12,
+      blobSha: 'b'.repeat(40),
+      original: 'old line 1\nold line 2',
+      replacement: 'new line 1\nnew line 2'
+    };
+    const intro = 'Please review this change.';
+    const encoded = encodeProposalComment(intro, meta);
+    
+    // Manually edit the diff block: change one '+' line to '-'
+    const lines = encoded.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('+') && lines[i].includes('new line')) {
+        lines[i] = lines[i].replace('+', '-');
+        break;
+      }
+    }
+    const edited = lines.join('\n');
+    const parsed = parseReviewMdMeta(edited, 'src/index.ts');
+    expect(parsed?.kind).toBe('proposal');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: false });
+  });
+
+  test('4. proposal round-trips with consistent true', () => {
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'src/index.ts',
+      startLine: 10,
+      endLine: 12,
+      blobSha: 'b'.repeat(40),
+      original: 'old line 1\nold line 2',
+      replacement: 'new line 1\nnew line 2'
+    };
+    const intro = 'Please review this change.';
+    const encoded = encodeProposalComment(intro, meta);
+    const parsed = parseReviewMdMeta(encoded, 'src/index.ts');
+    expect(parsed?.kind).toBe('proposal');
+    expect(parsed?.meta).toEqual(meta);
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+  });
+
+  test('5. rejects oversize, malformed base64, wrong version (v: 2), extra keys (an extra key in JSON) -> each toBeNull()', () => {
+    // malformed base64
+    const malformedBase64 = '!!!';
+    const malformedMarker = `<!-- reviewmd:anchor v1 ${malformedBase64} -->`;
+    expect(parseReviewMdMeta(malformedMarker, 'x.md')).toBeNull();
+
+    // wrong version
+    const wrongVersionObj = { v: 2, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: '', prefix: '', suffix: '' } };
+    const wrongVersionMarker = marker('anchor', wrongVersionObj);
+    expect(parseReviewMdMeta(wrongVersionMarker, 'x.md')).toBeNull();
+
+    // extra key in JSON
+    const extraKeyObj = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: '', prefix: '', suffix: '' }, extra: 'key' };
+    const extraKeyMarker = marker('anchor', extraKeyObj);
+    expect(parseReviewMdMeta(extraKeyMarker, 'x.md')).toBeNull();
+
+    // oversize anchor JSON (4097 bytes)
+    const bigQuote = 'x'.repeat(4097);
+    const bigAnchorObj = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: bigQuote, prefix: '', suffix: '' } };
+    const bigAnchorMarker = marker('anchor', bigAnchorObj);
+    expect(parseReviewMdMeta(bigAnchorMarker, 'x.md')).toBeNull();
+  });
+
+  test('6. encode refuses bodies over 65536 chars -> toThrow()', () => {
+    const quote: AnchorQuote = {
+      exact: 'x',
+      prefix: '',
+      suffix: ''
+    };
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote
+    };
+    const body = 'x'.repeat(65537);
+    expect(() => encodeAnchorComment(body, meta, { visibleQuote: false })).toThrow();
+  });
+
+  test('7. a forged marker on a non-final line is ignored: a body with a valid-looking forged anchor marker for a different line, then text, then the real marker: parse returns the real meta (the last one)', () => {
+    const quote: AnchorQuote = {
+      exact: 'real',
+      prefix: '',
+      suffix: ''
+    };
+    const realMeta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 10,
+      blobSha: 'a'.repeat(40),
+      quote
+    };
+    const forgedMeta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 5,
+      blobSha: 'b'.repeat(40),
+      quote: { exact: 'forged', prefix: '', suffix: '' }
+    };
+    const forgedMarker = marker('anchor', forgedMeta);
+    const realMarker = marker('anchor', realMeta);
+    const body = `Some text\n${forgedMarker}\nMore text\n${realMarker}`;
+    const parsed = parseReviewMdMeta(body, 'x.md');
+    expect(parsed?.kind).toBe('anchor');
+    expect(parsed?.meta).toEqual(realMeta);
+  });
+
+  test('8. a marker that is not a whole line (e.g. text appended to the same line) is not recognized -> null', () => {
+    const quote: AnchorQuote = {
+      exact: 'x',
+      prefix: '',
+      suffix: ''
+    };
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote
+    };
+    const body = `Some text ${marker('anchor', meta)} more text`;
+    expect(parseReviewMdMeta(body, 'x.md')).toBeNull();
+  });
+
+  test('9. a proposal body with CRLF line endings (replace \n with \r\n in the encoded string) still parses with consistent true', () => {
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'x.ts',
+      startLine: 1,
+      endLine: 2,
+      blobSha: 'a'.repeat(40),
+      original: 'old',
+      replacement: 'new'
+    };
+    const intro = 'Review this';
+    const encoded = encodeProposalComment(intro, meta);
+    const crlfEncoded = encoded.replace(/\n/g, '\r\n');
+    const parsed = parseReviewMdMeta(crlfEncoded, 'x.ts');
+    expect(parsed?.kind).toBe('proposal');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+  });
+
+  test('10. non-ASCII quote round-trips: quote.exact \'café — 日本語 🎉 "quoted"\' survives encode/parse exactly', () => {
+    const quote: AnchorQuote = {
+      exact: 'café — 日本語 🎉 "quoted"',
+      prefix: 'prefix: ',
+      suffix: ' suffix'
+    };
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote
+    };
+    const body = 'comment';
+    const encoded = encodeAnchorComment(body, meta, { visibleQuote: false });
+    const parsed = parseReviewMdMeta(encoded, 'x.md');
+    expect(parsed?.kind).toBe('anchor');
+    expect((parsed?.meta as AnchorMeta | undefined)?.quote.exact).toBe('café — 日本語 🎉 "quoted"');
+  });
+
+  test('11. caps: quote.exact of 1000 chars accepted, 1001 rejected (encode throws); prefix of 32 accepted, 33 throws; decoded anchor JSON of 4097 bytes crafted via marker -> null; whole comment over 65536 chars -> parse null', () => {
+    // 1000 chars accepted
+    const quote1000: AnchorQuote = {
+      exact: 'x'.repeat(1000),
+      prefix: '',
+      suffix: ''
+    };
+    const meta1000: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: quote1000
+    };
+    expect(() => encodeAnchorComment('body', meta1000, { visibleQuote: false })).not.toThrow();
+
+    // 1001 chars rejected
+    const quote1001: AnchorQuote = {
+      exact: 'x'.repeat(1001),
+      prefix: '',
+      suffix: ''
+    };
+    const meta1001: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: quote1001
+    };
+    expect(() => encodeAnchorComment('body', meta1001, { visibleQuote: false })).toThrow();
+
+    // prefix 32 accepted
+    const quote32: AnchorQuote = {
+      exact: 'x',
+      prefix: 'x'.repeat(32),
+      suffix: ''
+    };
+    const meta32: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: quote32
+    };
+    expect(() => encodeAnchorComment('body', meta32, { visibleQuote: false })).not.toThrow();
+
+    // prefix 33 rejected
+    const quote33: AnchorQuote = {
+      exact: 'x',
+      prefix: 'x'.repeat(33),
+      suffix: ''
+    };
+    const meta33: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: quote33
+    };
+    expect(() => encodeAnchorComment('body', meta33, { visibleQuote: false })).toThrow();
+
+    // decoded anchor JSON 4097 bytes -> null
+    const bigQuote = 'x'.repeat(4097);
+    const bigAnchorObj = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: bigQuote, prefix: '', suffix: '' } };
+    const bigAnchorMarker = marker('anchor', bigAnchorObj);
+    expect(parseReviewMdMeta(bigAnchorMarker, 'x.md')).toBeNull();
+
+    // whole comment over 65536 chars -> parse null
+    const hugeBody = 'x'.repeat(65537);
+    const hugeQuote: AnchorQuote = {
+      exact: 'x',
+      prefix: '',
+      suffix: ''
+    };
+    const hugeMeta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: hugeQuote
+    };
+    // encode would throw here, so build the oversize comment by hand
+    const hugeEncoded = `${hugeBody}\n${marker('anchor', hugeMeta)}`;
+    expect(hugeEncoded.length).toBeGreaterThan(65536);
+    expect(parseReviewMdMeta(hugeEncoded, 'x.md')).toBeNull();
+  });
+
+  test('12. line/startLine/endLine invariants: 0, negative, non-integer, startLine > endLine -> null', () => {
+    const baseQuote: AnchorQuote = { exact: 'x', prefix: '', suffix: '' };
+    const baseBlob = 'a'.repeat(40);
+
+    // line = 0
+    const meta0: AnchorMeta = { v: 1, path: 'x.md', line: 0, blobSha: baseBlob, quote: baseQuote };
+    expect(parseReviewMdMeta(marker('anchor', meta0), 'x.md')).toBeNull();
+
+    // line = -1
+    const metaNeg: AnchorMeta = { v: 1, path: 'x.md', line: -1, blobSha: baseBlob, quote: baseQuote };
+    expect(parseReviewMdMeta(marker('anchor', metaNeg), 'x.md')).toBeNull();
+
+    // line = 1.5
+    const metaFloat: AnchorMeta = { v: 1, path: 'x.md', line: 1.5, blobSha: baseBlob, quote: baseQuote };
+    expect(parseReviewMdMeta(marker('anchor', metaFloat), 'x.md')).toBeNull();
+
+    // proposal: startLine > endLine
+    const propMeta: ProposalMeta = {
+      v: 1,
+      path: 'x.ts',
+      startLine: 10,
+      endLine: 5,
+      blobSha: baseBlob,
+      original: 'a',
+      replacement: 'b'
+    };
+    expect(parseReviewMdMeta(marker('proposal', propMeta), 'x.ts')).toBeNull();
+  });
+
+  test('13. blobSha: uppercase hex or 39 chars -> null', () => {
+    const quote: AnchorQuote = { exact: 'x', prefix: '', suffix: '' };
+
+    // uppercase hex
+    const metaUpper: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'A'.repeat(40), quote };
+    expect(parseReviewMdMeta(marker('anchor', metaUpper), 'x.md')).toBeNull();
+
+    // 39 chars
+    const metaShort: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(39), quote };
+    expect(parseReviewMdMeta(marker('anchor', metaShort), 'x.md')).toBeNull();
+  });
+
+  test('14. path rules: \'../x\', \'/abs\', \'a\\b\', \'a\\0b\', \'\' -> null', () => {
+    const quote: AnchorQuote = { exact: 'x', prefix: '', suffix: '' };
+    const blobSha = 'a'.repeat(40);
+
+    const paths = ['../x', '/abs', 'a\\b', 'a\0b', ''];
+    for (const path of paths) {
+      const meta: AnchorMeta = { v: 1, path, line: 1, blobSha, quote };
+      expect(parseReviewMdMeta(marker('anchor', meta), path)).toBeNull();
+    }
+  });
+
+  test('15. a proposal whose JSON exceeds the 4096-byte anchor cap still round-trips (proposal cap is 60000)', () => {
+    const original = Array.from({ length: 200 }, (_, i) => `const line${i} = ${i};`).join('\n');
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'x.ts',
+      startLine: 1,
+      endLine: 200,
+      blobSha: 'a'.repeat(40),
+      original,
+      replacement: original.replace('line0', 'first'),
+    };
+    const encoded = encodeProposalComment('Intro', meta);
+    const parsed = parseReviewMdMeta(encoded, 'x.ts');
+    expect(parsed?.kind).toBe('proposal');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+    expect(parsed?.meta).toEqual(meta);
+  });
+
+  test('16. a proposal marker whose decoded JSON exceeds 60000 bytes -> null', () => {
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'x.ts',
+      startLine: 1,
+      endLine: 1,
+      blobSha: 'a'.repeat(40),
+      original: 'x'.repeat(60001),
+      replacement: 'y',
+    };
+    expect(parseReviewMdMeta(marker('proposal', meta), 'x.ts')).toBeNull();
+  });
+
+  test('17. encode refuses an anchor whose JSON exceeds 4096 bytes (control chars escape to 6 bytes each), so parse can always read it back', () => {
+    const quote: AnchorQuote = {
+      exact: '\u0001'.repeat(1000),
+      prefix: '',
+      suffix: '',
+    };
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote };
+    expect(() => encodeAnchorComment('body', meta, { visibleQuote: false })).toThrow();
+  });
+});
