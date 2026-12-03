@@ -50,18 +50,50 @@ describe('PrPage loads the document view on demand (R93)', () => {
     expect(host.querySelector('[data-role="dv"]')?.textContent).toBe('document view for docs/guide.md');
   });
 
-  test('a chunk that fails to load shows the "couldn\'t load" state with Try again, which loads it afresh', async () => {
-    let fail = true;
-    vi.doMock('../doc/DocumentView', () => { if (fail) throw new Error('Failed to fetch dynamically imported module'); return okModule(); });
+  test('N9: a chunk that fails to load offers "Reload the page" (a newer deploy may have removed it), not Try again', async () => {
+    vi.doMock('../doc/DocumentView', () => { throw new Error('Failed to fetch dynamically imported module'); });
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    try {
+      await show('docs/guide.md');
+      const panel = host.querySelector('[data-role="open-file"] [role="alert"]')!;
+      expect(panel.textContent).toContain('ReviewMD may have been updated');
+      expect([...panel.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Reload the page']);
+      expect(host.querySelector('[data-role="dv"]')).toBeNull();
+      await act(async () => { (panel.querySelector('button') as HTMLButtonElement).click(); });
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      quiet.mockRestore();
+      reload.mockRestore();
+    }
+  });
+
+  test('N9: a vite:preloadError while the chunk loads (one of its files failed) is a chunk-load failure too', async () => {
+    vi.doMock('../doc/DocumentView', () => {
+      window.dispatchEvent(Object.assign(new Event('vite:preloadError', { cancelable: true }), { payload: new Error('preload') }));
+      return okModule();
+    });
     const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       await show('docs/guide.md');
-      const panel = host.querySelector('[data-role="open-file"] [role="alert"]');
-      expect(panel?.textContent).toContain("ReviewMD couldn't load this file.");
       expect(host.querySelector('[data-role="dv"]')).toBeNull();
+      expect([...host.querySelectorAll('button')].map((b) => b.textContent)).toContain('Reload the page');
+    } finally {
+      quiet.mockRestore();
+    }
+  });
+
+  test("N9: a document view that fails while drawing is told apart from a failed chunk: \"couldn't show\" with Try again", async () => {
+    let fail = true;
+    vi.doMock('../doc/DocumentView', () => ({ DocumentView: (p: { path: string }) => { if (fail) throw new Error('render bug'); return <p data-role="dv">document view for {p.path}</p>; } }));
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await show('docs/guide.md');
+      const panel = host.querySelector('[data-role="open-file"] [role="alert"]')!;
+      expect(panel.textContent).toContain("ReviewMD couldn't show this file.");
+      expect(panel.textContent).not.toContain('Reload');
       fail = false;
-      vi.resetModules();
-      const again = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Try again')!;
+      const again = [...panel.querySelectorAll('button')].find((b) => b.textContent === 'Try again')!;
       await act(async () => { again.click(); });
       await settle();
       expect(host.querySelector('[data-role="dv"]')?.textContent).toBe('document view for docs/guide.md');

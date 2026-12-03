@@ -1,14 +1,15 @@
 /// <reference lib="dom" />
 import { expect, test } from '@playwright/test';
 import { HEAD_OID } from '../mock-github/fixtures.ts';
-import { expectNoReports, serveBuilt, signIn, watch } from './built-app';
+import { expectNoReports, reportingHeaders, serveBuilt, signIn, watch } from './built-app';
+import { E2E_APP_ORIGIN } from './origins';
 
 // The built app under its real CSP (see built-app.ts; global-setup.ts builds it).
 test.describe.configure({ mode: 'serial' });
 
 test('spec.md renders under the real policy: headings, table, callout, chips, highlighted code, safe links; nothing blocked', async ({ page }) => {
   const served = await serveBuilt(page.context());
-  const seen = watch(page);
+  const seen = await watch(page);
   await signIn(page);
   // R93: the PR's file list does not load the document view; opening a file loads its chunk from /assets/.
   await page.goto('/#/acme/docs/pull/1');
@@ -68,7 +69,7 @@ test('spec.md renders under the real policy: headings, table, callout, chips, hi
 
 test('Source view: CodeMirror styles apply under style-src self (adopted stylesheet), with line numbers and the earmark gutter', async ({ page }) => {
   const served = await serveBuilt(page.context());
-  const seen = watch(page);
+  const seen = await watch(page);
   await signIn(page);
   await page.goto('/#/acme/docs/pull/1?file=docs%2Fspec.md');
   await expect(page.locator('[data-role="doc-body"] h1')).toBeVisible();
@@ -121,4 +122,26 @@ test('the report collector works: a deliberate violation on the page reaches it 
   });
   await expect.poll(() => served.reports.join(' | '), { timeout: 10_000 }).toMatch(/style-src/);
   await expect.poll(() => served.reports.join(' | '), { timeout: 10_000 }).toMatch(/require-trusted-types-for/);
+});
+
+test('N7: the report collector works for the Worker too: a violation inside a module Worker under /assets/ reaches it', async ({ page }) => {
+  const served = await serveBuilt(page.context());
+  // A test-only Worker script, served from the app's /assets/ with the same (reporting) headers as the parse Worker. It
+  // tries eval, which script-src refuses: the report comes from the Worker's own scope, which no page listener can see.
+  const headers = reportingHeaders();
+  await page.context().route(`${E2E_APP_ORIGIN}/assets/parse-worker-control.js`, (route) => route.fulfill({
+    status: 200,
+    headers: { ...headers, 'content-type': 'text/javascript; charset=utf-8' },
+    body: 'let r = "blocked"; try { r = String(eval("1 + 1")); } catch { /* refused by the policy */ } postMessage(r);',
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('link', { name: 'Sign in with GitHub' })).toBeVisible();
+  const said = await page.evaluate(() => new Promise<string>((resolve) => {
+    const w = new Worker('/assets/parse-worker-control.js', { type: 'module' });
+    w.onmessage = (e) => resolve(String(e.data));
+    w.onerror = () => resolve('error');
+    setTimeout(() => resolve('silent'), 10_000);
+  }));
+  expect(said).toBe('blocked');
+  await expect.poll(() => served.reports.join(' | '), { timeout: 10_000 }).toMatch(/enforce script-src[^|]*eval[^|]*parse-worker-control.js/);
 });

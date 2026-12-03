@@ -15,6 +15,7 @@ const IMAGE_SCHEMES = new Set(['http', 'https']);
  * - Images: http, https, relative paths, and `blob:` made by this page. No mailto, no fragment, never `data:`.
  *
  * Anything else is refused: other schemes, protocol-relative (`//host`, and the backslash spellings browsers treat the same),
+ * `http:`/`https:` not followed by `//` (a browser reads `https:#/x` or `https:/api` as relative to the page, N1),
  * addresses with control characters or leading or trailing space, and the empty address.
  */
 export function isAllowedUrl(href: string, kind: 'link' | 'image'): boolean {
@@ -25,6 +26,7 @@ export function isAllowedUrl(href: string, kind: 'link' | 'image'): boolean {
   if (href.startsWith('//')) return false;
   const scheme = SCHEME.exec(href)?.[1]?.toLowerCase();
   if (scheme === 'blob') return kind === 'image' && isOwnBlob(href);
+  if ((scheme === 'http' || scheme === 'https') && !href.startsWith('//', scheme.length + 1)) return false;
   if (scheme !== undefined) return (kind === 'link' ? LINK_SCHEMES : IMAGE_SCHEMES).has(scheme);
   if (href.startsWith('#')) return kind === 'link';
   return true; // a relative path

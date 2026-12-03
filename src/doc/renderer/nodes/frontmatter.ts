@@ -8,9 +8,12 @@ export const frontMatterView: NodeViewConstructor = (node) => {
   return { dom, stopEvent: () => true, ignoreMutation: () => true };
 };
 
-/** Block math is shown as source in a chip. No math is drawn, so no math library ships. */
+/**
+ * Block math is shown as written in a chip: its original source, `$` lines included, so text on the opening line is
+ * visible too (R106). No math is drawn, so no math library ships.
+ */
 export const mathBlockView: NodeViewConstructor = (node) => {
   const { dom, body } = chip('math_block', 'Math (shown as written)');
-  body.append(sourceBlock(String(node.attrs.value)));
+  body.append(sourceBlock(String(node.attrs.source)));
   return { dom, stopEvent: () => true, ignoreMutation: () => true };
 };

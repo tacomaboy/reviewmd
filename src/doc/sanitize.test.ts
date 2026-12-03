@@ -184,8 +184,9 @@ describe('sanitizeHtml', () => {
       expect(SANITIZE_CONFIG).toEqual({
         USE_PROFILES: { html: true },
         // R97: map/area/dialog and usemap/popover* added to the brief's list (nothing in a preview may change the address bar or overlay the page).
-        FORBID_ATTR: ['style', 'class', 'id', 'usemap', 'popover', 'popovertarget', 'popovertargetaction'],
-        FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'map', 'area', 'dialog'],
+        // Fix round 2: R106 (attributes that hide text GitHub shows) and N10 (template; command/commandfor).
+        FORBID_ATTR: ['style', 'class', 'id', 'usemap', 'popover', 'popovertarget', 'popovertargetaction', 'hidden', 'color', 'bgcolor', 'face', 'size', 'command', 'commandfor'],
+        FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'map', 'area', 'dialog', 'template'],
         RETURN_DOM_FRAGMENT: true,
         SANITIZE_NAMED_PROPS: true,
       });
@@ -273,5 +274,49 @@ describe('sanitizeHtml: no navigation, no overlays (R97)', () => {
     const f = sanitizeHtml('<svg><a xlink:href="#/x"><text>t</text></a></svg><svg><a href="/#/y">u</a></svg>', ctx);
     expect(navigating(f)).toEqual([]);
     expect(problems(f)).toEqual([]);
+  });
+});
+
+// Fix round 2: previews show the text GitHub shows (R106), hold nothing the app reads (N3), cannot keep inert subtrees
+// the second pass does not reach (N10), and http(s) addresses that only look absolute are refused (N1).
+describe('sanitizeHtml: fix round 2', () => {
+  const ctx = { owner: 'acme', repo: 'docs', headOid: 'b'.repeat(40), path: 'docs/guide.md' };
+
+  test('R106: hidden, and color/bgcolor/face/size on any element, are removed, so GitHub-visible text is visible', () => {
+    const f = sanitizeHtml('<div hidden>ZQ19 do not merge</div><p hidden="until-found">ZQ20</p><table><tr><td bgcolor="#ffffff"><font color="#ffffff" face="x" size="7">ZQ5</font></td></tr></table><hr size="9" color="red"><span color="red">s</span>');
+    for (const name of ['hidden', 'color', 'bgcolor', 'face', 'size']) expect(f.querySelector(`[${name}]`), name).toBeNull();
+    for (const words of ['ZQ19 do not merge', 'ZQ20', 'ZQ5']) expect(f.textContent).toContain(words);
+  });
+
+  test('N3: every data-* attribute is removed, so a forged data-fragment never reaches the page', () => {
+    const f = sanitizeHtml('<a data-fragment="far-heading" href="https://example.com/">x</a><div data-role="html-preview" data-x="1" data-node="alert">y</div>', ctx);
+    const names = Array.from(f.querySelectorAll('*')).flatMap((el) => Array.from(el.attributes).map((a) => a.name));
+    expect(names.filter((n) => n.startsWith('data-'))).toEqual([]);
+    expect(f.querySelector('a')!.getAttribute('href')).toBe('https://example.com/');
+  });
+
+  test('N10: <template> is removed with what it holds; command and commandfor are removed', () => {
+    const f = sanitizeHtml('<div><template><img src="https://camo.githubusercontent.com/tpl-probe"><a href="#/evil/r/pull/2">tpl</a></template>kept</div><div command="show-modal" commandfor="d">z</div>', ctx);
+    expect(f.querySelector('template')).toBeNull();
+    expect(f.textContent).not.toContain('tpl');
+    expect(f.textContent).toContain('kept');
+    expect(f.querySelector('[command],[commandfor]')).toBeNull();
+  });
+
+  test('N1: an http(s) href without // (relative to the app in a browser) is removed, with or without a link context', () => {
+    for (const links of [ctx, undefined]) {
+      const f = sanitizeHtml('<a href="https:#/attacker/repo/pull/3">a</a><a href="HTTPS:/api/auth/login">b</a><a href="http:x.md">c</a>', links);
+      expect(Array.from(f.querySelectorAll('a')).map((a) => a.getAttribute('href'))).toEqual([null, null, null]);
+    }
+  });
+});
+
+describe('isAllowedUrl: http(s) must be followed by // (N1)', () => {
+  test.each(['https:#/attacker/repo/pull/1?file=notes.md', 'HTTPS:/api/auth/login', 'http:x', 'https:', 'https:/', 'http:#x', 'https:?q'])('%j is refused for links and images', (href) => {
+    expect(isAllowedUrl(href, 'link')).toBe(false);
+    expect(isAllowedUrl(href, 'image')).toBe(false);
+  });
+  test('ordinary absolute addresses still pass', () => {
+    for (const ok of ['https://example.com', 'HTTP://EXAMPLE.COM/a', 'mailto:a@example.com']) expect(isAllowedUrl(ok, 'link')).toBe(true);
   });
 });

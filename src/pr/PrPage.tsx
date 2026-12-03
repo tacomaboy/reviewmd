@@ -88,17 +88,49 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
 
 // R93: the document view (Milkdown, ProseMirror, CodeMirror, DOMPurify) is its own chunk under /assets/, loaded only
 // when a file is opened. A fresh lazy component per attempt, because React keeps a failed import's error.
-const loadDocumentView = () => lazy(() => import('../doc/DocumentView').then((m) => ({ default: m.DocumentView })));
 
-/** A chunk that failed to load: the same "couldn't load" state the document view uses, with Try again. */
-class ChunkBoundary extends Component<{ onRetry(): void; children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
+/** The document view's code could not be loaded (N9): a newer deploy may have removed it, so only a reload can help. */
+class ChunkLoadError extends Error {}
+
+/**
+ * Loads the document view's chunk. Any failure of the import, or a `vite:preloadError` (one of the files the chunk needs
+ * failed to load) while it loads, is a ChunkLoadError.
+ */
+const loadDocumentView = () => lazy(async () => {
+  let preloadFailed = false;
+  const onPreloadError = () => { preloadFailed = true; };
+  window.addEventListener('vite:preloadError', onPreloadError);
+  try {
+    const m = await import('../doc/DocumentView');
+    if (preloadFailed) throw new ChunkLoadError('A file the document view needs did not load');
+    return { default: m.DocumentView };
+  } catch (e) {
+    throw e instanceof ChunkLoadError ? e : new ChunkLoadError('The document view did not load', { cause: e });
+  } finally {
+    window.removeEventListener('vite:preloadError', onPreloadError);
+  }
+});
+
+/**
+ * Tells a chunk that failed to load (offer a reload: Try again would ask for the same, possibly removed, file) from a
+ * document view that failed while drawing (Try again builds it afresh).
+ */
+class ChunkBoundary extends Component<{ onRetry(): void; children: ReactNode }, { failed: 'chunk' | 'render' | null }> {
+  state: { failed: 'chunk' | 'render' | null } = { failed: null };
+  static getDerivedStateFromError(e: unknown) { return { failed: e instanceof ChunkLoadError ? 'chunk' : 'render' }; }
   render() {
-    if (!this.state.failed) return this.props.children;
+    if (this.state.failed === null) return this.props.children;
+    if (this.state.failed === 'chunk') {
+      return (
+        <div className="panel" role="alert">
+          <p>ReviewMD couldn't load this file. ReviewMD may have been updated since you opened it.</p>
+          <button type="button" onClick={() => window.location.reload()}>Reload the page</button>
+        </div>
+      );
+    }
     return (
       <div className="panel" role="alert">
-        <p>ReviewMD couldn't load this file.</p>
+        <p>ReviewMD couldn't show this file.</p>
         <button type="button" onClick={this.props.onRetry}>Try again</button>
       </div>
     );

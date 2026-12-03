@@ -22,9 +22,58 @@ export function countNodes(doc: PmNode): number {
   return n;
 }
 
+type MdText = { type: string; value?: unknown; meta?: unknown; children?: MdText[] };
+// mdast nodes whose text the reader sees, one way or another (R106). Math's `meta` is the text on its opening `$$` line.
+const TEXT_BEARING = new Set(['text', 'inlineCode', 'code', 'html', 'math', 'inlineMath', 'yaml']);
+// Document nodes that show their original Markdown (the chips), and what other leaves stand for in the text.
+const SOURCE_LEAVES = new Set(['front_matter', 'html_block', 'mermaid', 'math_block']);
+
+/**
+ * R106, no silent drops: true when every character of the Markdown's text-bearing values (text, inline code, code,
+ * HTML, math, front matter) appears, in order, in the document's text stream plus the chips' source. An alert stands for
+ * its marker line, a line break for its line ending (Milkdown drops the \r of a CRLF soft break). Greedy subsequence matching: linear in the two texts.
+ */
+export function coversText(root: unknown, doc: PmNode): boolean {
+  const hay: string[] = [];
+  doc.descendants((node) => {
+    const name = node.type.name;
+    if (node.isText) hay.push(node.text ?? '');
+    else if (SOURCE_LEAVES.has(name)) hay.push(String(node.attrs.source ?? ''));
+    else if (name === 'alert') {
+      const source = String(node.attrs.source ?? '');
+      const eol = source.indexOf('\n');
+      hay.push(eol === -1 ? source : source.slice(0, eol + 1));
+    } else if (name === 'hardbreak') hay.push('\r\n'); // a line break, however the file ends its lines
+    else if (node.isLeaf && typeof node.attrs.value === 'string') hay.push(node.attrs.value); // inline HTML, shown as text
+    return SOURCE_LEAVES.has(name) ? false : undefined;
+  });
+  const text = hay.join('');
+  let at = 0;
+  const consume = (s: string): boolean => {
+    for (let i = 0; i < s.length; i++) {
+      const found = text.indexOf(s[i]!, at);
+      if (found === -1) return false;
+      at = found + 1;
+    }
+    return true;
+  };
+  const stack: MdText[] = [root as MdText];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    if (TEXT_BEARING.has(n.type)) {
+      if (n.type === 'math' && typeof n.meta === 'string' && !consume(n.meta)) return false;
+      if (typeof n.value === 'string' && !consume(n.value)) return false;
+    }
+    const kids = n.children ?? [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!);
+  }
+  return true;
+}
+
 /**
  * Runs the editor's own pipeline (text, syntax tree, document, source map). ok: false if anything throws, including a
- * dropped node (R98). `nodes` is what the page would have to draw (R102).
+ * dropped node (R98), or if the document lost any of the Markdown's text (R106). `nodes` is what the page would have to
+ * draw (R102).
  */
 export function parseChecked(parse: (markdown: string) => PmNode, text: string): { ok: true; doc: PmNode; text: string; nodes: number } | { ok: false } {
   try {
@@ -32,6 +81,7 @@ export function parseChecked(parse: (markdown: string) => PmNode, text: string):
     const root = parseMdast(info.text);
     const doc = parse(info.text);
     buildSourceMap(info, root, doc);
+    if (!coversText(root, doc)) return { ok: false };
     return { ok: true, doc, text: info.text, nodes: countNodes(doc) };
   } catch {
     return { ok: false };

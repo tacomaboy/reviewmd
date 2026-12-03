@@ -21,7 +21,9 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
-      - run: npm test
+      # N4: build first, so the unit tests' build checks (scripts/dist-clean.test.mjs: lazy chunks, Worker-only highlighter,
+      # one Worker and no blob: workers, no mocks) run against this build; without dist/ they fail in CI instead of skipping.
       - run: npm run build
+      - run: npm test
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e

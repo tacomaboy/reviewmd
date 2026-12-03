@@ -74,3 +74,30 @@ describe('no HTML-string sinks under src/doc/', () => {
     expect(m.some((x) => /no-restricted/.test(x))).toBe(true);
   });
 });
+
+// N5: GuardedText (text that has been through the parse guard, R95) is made only by parse-guard.ts.
+describe('GuardedText is minted only by the parse guard (N5)', () => {
+  const CASTS = {
+    'as cast': 'const t = s as GuardedText;',
+    'cast through unknown': 'const t = s as unknown as GuardedText;',
+    'angle-bracket cast': 'const t = <GuardedText>s;',
+  };
+  test.each(Object.entries(CASTS))('%s is an error anywhere in src/ but parse-guard.ts', async (_n, code) => {
+    for (const file of ['src/doc/x.ts', 'src/doc/renderer/x.ts', 'src/pr/x.ts', 'src/x.ts']) {
+      const m = await messages(code, file);
+      expect(m.some((x) => /no-restricted-syntax/.test(x) && /GuardedText/.test(x)), `${file}: ${m.join(' | ')}`).toBe(true);
+    }
+  });
+
+  test('parse-guard.ts may make one, and tests may stand in for the guard', async () => {
+    for (const file of ['src/doc/parse-guard.ts', 'src/doc/x.test.ts', 'src/pr/x.test.tsx']) {
+      const m = await messages('const t = s as GuardedText;', file);
+      expect(m.filter((x) => /GuardedText/.test(x)), file).toEqual([]);
+    }
+  });
+
+  test('the src/doc sink rules still apply alongside it', async () => {
+    const m = await messages('el.innerHTML = x;', 'src/doc/parse-guard.ts');
+    expect(m.some((x) => /no-restricted-syntax/.test(x))).toBe(true);
+  });
+});

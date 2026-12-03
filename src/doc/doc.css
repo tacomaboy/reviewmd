@@ -21,7 +21,8 @@
 .rmd-chip-body { padding: 0.5rem 0.75rem; }
 .rmd-chip-body pre { margin: 0; overflow-x: auto; }
 .rmd-chip-body pre code { background: none; padding: 0; white-space: pre; }
-.rmd-chip [data-role='html-preview'] { margin-bottom: 0.5rem; }
+/* N2: a preview paints and takes clicks only inside its own box, however wide, tall or right-to-left its content is. */
+.rmd-chip [data-role='html-preview'] { margin-bottom: 0.5rem; position: relative; max-width: 100%; overflow: clip; contain: paint; isolation: isolate; }
 .rmd-chip summary { cursor: pointer; color: var(--muted); font-size: 0.8rem; }
 
 .rmd-alert { margin: 1em 0; padding: 0.5rem 1rem; border-left: 0.25em solid var(--alert-color, var(--accent)); background: var(--surface); border-radius: 0 6px 6px 0; }

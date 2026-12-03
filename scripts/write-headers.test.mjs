@@ -17,7 +17,12 @@ describe('renderHeaders', () => {
 
   test('R91: the app policy lets the parse Worker policy (reviewmd-worker) through Trusted Types, and nothing else new', () => {
     const out = renderHeaders(template('../public/_headers.template'), vars);
-    expect(out).toMatch(/trusted-types reviewmd-html reviewmd-worker dompurify ProseMirrorClipboard\r?\n/);
+    expect(out).toMatch(/trusted-types reviewmd-worker dompurify ProseMirrorClipboard\r?\n/);
+  });
+
+  test('N8: no policy name the app never creates is allowed (reviewmd-html is gone)', () => {
+    const out = renderHeaders(template('../public/_headers.template'), vars);
+    expect(out).not.toContain('reviewmd-html');
   });
 
   test('renders vault CSP with frame-ancestors set to the app origin', () => {

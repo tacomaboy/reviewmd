@@ -28,7 +28,9 @@ type AnyNode = { type: string; value?: string; lang?: string | null; children?: 
 
 export const ALERT_KINDS = ['note', 'tip', 'important', 'warning', 'caution'] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
-// The marker must end its line (or the paragraph): GitHub renders `> [!NOTE] text` as a plain block quote.
+// The marker must be the whole first line (R106): GitHub renders `> [!NOTE] text`, and `> [!NOTE] **text**`, as a plain
+// block quote. The regular expression sees only the first text node, so a marker at the end of that node also needs the
+// node to end the paragraph or be followed by a line break.
 const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n|$)/i;
 // Containers whose children are blocks: an HTML node directly inside one is a block, not inline HTML. A blockquote is
 // renamed 'alertBlock' before its children are visited, so that name is here too (R98: otherwise the HTML stays inline,
@@ -72,7 +74,9 @@ function remarkReviewMd() {
           const first = node.children?.[0];
           const text = first?.type === 'paragraph' ? first.children?.[0] : undefined;
           const m = text?.type === 'text' ? ALERT_RE.exec(text.value ?? '') : null;
-          if (first && text && m) {
+          const next = first?.children?.[1];
+          const wholeLine = m !== null && (/\n$/.test(m[0]) || next === undefined || next.type === 'break');
+          if (first && text && m && wholeLine) {
             text.value = (text.value ?? '').slice(m[0].length);
             if (text.value === '') first.children!.shift();
             if (first.children!.length === 0) node.children!.shift();

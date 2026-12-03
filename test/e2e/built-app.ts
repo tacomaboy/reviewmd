@@ -27,6 +27,16 @@ export function builtHeaders(): Record<string, string> {
 
 export type Served = { reports: string[]; requests: string[] };
 
+/** The built headers, each CSP header given a report-uri (test server only). Worker scripts must be served with them too. */
+export function reportingHeaders(): Record<string, string> {
+  const headers = builtHeaders();
+  for (const name of ['content-security-policy', 'content-security-policy-report-only']) {
+    expect(headers[name], name).toBeTruthy();
+    headers[name] = `${headers[name]}; report-uri ${REPORT_PATH}`;
+  }
+  return headers;
+}
+
 /**
  * Serves dist/client at the app origin with the built headers, each CSP header given a report-uri, so violations raised
  * anywhere the policy applies (the page, and the parse Worker, whose script is served with the same headers) are
@@ -34,11 +44,7 @@ export type Served = { reports: string[]; requests: string[] };
  */
 export async function serveBuilt(context: BrowserContext): Promise<Served> {
   const served: Served = { reports: [], requests: [] };
-  const headers = builtHeaders();
-  for (const name of ['content-security-policy', 'content-security-policy-report-only']) {
-    expect(headers[name], name).toBeTruthy();
-    headers[name] = `${headers[name]}; report-uri ${REPORT_PATH}`;
-  }
+  const headers = reportingHeaders();
   await context.route((u) => u.origin === E2E_APP_ORIGIN && !u.pathname.startsWith('/api/'), async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === REPORT_PATH) {
@@ -68,13 +74,17 @@ export async function expectNoReports(page: Page, served: Served): Promise<void>
 
 export type Seen = { enforced: string[]; reportOnly: string[]; console: string[] };
 
-export function watch(page: Page): Seen {
+/**
+ * Collects the page's CSP violations (by disposition), page errors and CSP console lines. Awaited (N7): the binding and
+ * the listener are in place before the caller's next navigation, so an early violation is recorded, not lost.
+ */
+export async function watch(page: Page): Promise<Seen> {
   const seen: Seen = { enforced: [], reportOnly: [], console: [] };
   page.on('pageerror', (e) => seen.console.push(`page error: ${e.message}`));
   // Any CSP line in the console counts (review Minor 7: connect-src lines are no longer filtered out).
   page.on('console', (m) => { if (/Content Security Policy|Refused to|violates the following|Trusted Type/i.test(m.text())) seen.console.push(m.text()); });
-  void page.exposeFunction('__csp', (disposition: string, text: string) => { (disposition === 'enforce' ? seen.enforced : seen.reportOnly).push(text); });
-  void page.addInitScript(() => {
+  await page.exposeFunction('__csp', (disposition: string, text: string) => { (disposition === 'enforce' ? seen.enforced : seen.reportOnly).push(text); });
+  await page.addInitScript(() => {
     document.addEventListener('securitypolicyviolation', (e) => {
       (window as unknown as { __csp(d: string, t: string): void }).__csp(e.disposition, `${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`);
     });

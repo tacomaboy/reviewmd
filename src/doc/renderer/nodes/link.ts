@@ -8,6 +8,9 @@ import { classifyHref, EXTERNAL_REL, githubBlobUrl, type LinkContext } from '../
  * focusable `role="link"` that the editor scrolls on click, Enter or Space.
  * Anything else was already refused when the document was parsed; if it reaches here it renders as plain text.
  */
+/** The fragment links this module drew for Markdown links: the only elements the editor scrolls for (N3). */
+export const markdownFragmentLinks = new WeakSet<Element>();
+
 export function linkView(ctx: LinkContext | undefined): MarkViewConstructor {
   return (mark) => {
     const href = String(mark.attrs.href);
@@ -24,6 +27,7 @@ export function linkView(ctx: LinkContext | undefined): MarkViewConstructor {
       a.setAttribute('data-fragment', target.slice(1));
       a.setAttribute('role', 'link');
       a.setAttribute('tabindex', '0');
+      markdownFragmentLinks.add(a);
     } else {
       a.setAttribute('href', target);
       a.setAttribute('target', '_blank');

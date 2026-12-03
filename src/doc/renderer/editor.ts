@@ -21,7 +21,7 @@ import { codeBlockView } from './nodes/code';
 import { frontMatterView, mathBlockView } from './nodes/frontmatter';
 import { htmlBlockView } from './nodes/html-block';
 import { imageView } from './nodes/image';
-import { linkView } from './nodes/link';
+import { linkView, markdownFragmentLinks } from './nodes/link';
 import { type MermaidRenderer, mermaidView } from './nodes/mermaid';
 import {
   alertSchema, customNodes, DROPPED_CONTENT, frontMatterSchema, hljsMarkSchema, hljsOnlyInCode, htmlBlockSchema, mathBlockSchema, mermaidSchema, readOnlyCommonmark,
@@ -66,10 +66,14 @@ function scrollToFragment(view: EditorView, headings: ReadonlyMap<string, number
   if (el instanceof HTMLElement) el.scrollIntoView({ block: 'start' });
 }
 
-/** A fragment link (no href; see nodes/link.ts) was clicked, or Enter or Space was pressed on it: scroll, never navigate. */
+/**
+ * A Markdown fragment link (no href; see nodes/link.ts) was clicked, or Enter or Space was pressed on it: scroll, never
+ * navigate. Only the link mark view's own elements count (N3): anything inside a raw HTML preview, or any other element
+ * that merely carries data-fragment, is left alone.
+ */
 function followFragment(view: EditorView, headings: ReadonlyMap<string, number>, event: Event): boolean {
   const a = event.target instanceof Element ? event.target.closest('[data-fragment]') : null;
-  if (!a || !view.dom.contains(a)) return false;
+  if (!a || !markdownFragmentLinks.has(a) || a.closest('[data-role="html-preview"]') || !view.dom.contains(a)) return false;
   event.preventDefault();
   scrollToFragment(view, headings, a.getAttribute('data-fragment') ?? '');
   return true;

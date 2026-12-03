@@ -20,8 +20,10 @@ function deepFreeze<T>(o: T): T {
 export const SANITIZE_CONFIG = deepFreeze({
   USE_PROFILES: { html: true },
   // R97: the brief's list, plus what lets a preview navigate the app tab (image maps) or paint over the page (dialog, popover).
-  FORBID_ATTR: ['style', 'class', 'id', 'usemap', 'popover', 'popovertarget', 'popovertargetaction'],
-  FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'map', 'area', 'dialog'],
+  // R106: attributes that hide text GitHub shows (GitHub strips them). N10: command/commandfor, and template (its inert
+  // content is out of the second pass's reach).
+  FORBID_ATTR: ['style', 'class', 'id', 'usemap', 'popover', 'popovertarget', 'popovertargetaction', 'hidden', 'color', 'bgcolor', 'face', 'size', 'command', 'commandfor'],
+  FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'map', 'area', 'dialog', 'template'],
   RETURN_DOM_FRAGMENT: true,
   SANITIZE_NAMED_PROPS: true,
 } as const);
@@ -70,6 +72,8 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
   // Second pass with DOM calls only (no hooks into DOMPurify): addresses are re-checked against our own allow-list.
   for (const el of Array.from(fragment.querySelectorAll('*'))) {
     for (const name of LOADING_ATTRS) el.removeAttribute(name);
+    // N3: the page reads data-* attributes (data-fragment, data-role, data-node); a preview keeps none.
+    for (const a of Array.from(el.attributes)) if (a.name.startsWith('data-')) el.removeAttribute(a.name);
     for (const name of URL_ATTRS) {
       const v = el.getAttribute(name);
       if (v !== null && !isAllowedUrl(v, 'link')) el.removeAttribute(name);
