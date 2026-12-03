@@ -1,0 +1,8 @@
+* text=auto eol=lf
+# Line-ending fixtures must keep their exact bytes (CRLF, CR, mixed, BOM).
+test/corpus/** -text
+test/mock-github/fixtures/** -text
+*.png binary
+*.jpg binary
+*.gif binary
+*.webp binary

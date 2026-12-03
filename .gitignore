@@ -1,0 +1,9 @@
+.superpowers/
+node_modules/
+dist/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.wrangler/
+test-results/
+playwright-report/
