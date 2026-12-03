@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { checkDeploy } from './check-deploy.mjs';
+import { checkDeploy, registrableDomain } from './check-deploy.mjs';
 
 function goodRoutes() {
   return {
@@ -11,23 +11,23 @@ function goodRoutes() {
       status: 200,
       headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'" }
     },
-    'https://vault.example/': {
+    'https://vault.app.example/': {
       status: 404,
       headers: {}
     },
-    'https://vault.example/index.html': {
+    'https://vault.app.example/index.html': {
       status: 404,
       headers: {}
     },
-    'https://vault.example/sandbox/mermaid.html': {
+    'https://vault.app.example/sandbox/mermaid.html': {
       status: 404,
       headers: {}
     },
-    'https://vault.example/assets/x.js': {
+    'https://vault.app.example/assets/x.js': {
       status: 404,
       headers: {}
     },
-    'https://vault.example/keys.html': {
+    'https://vault.app.example/keys.html': {
       status: 200,
       headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors https://app.example" }
     }
@@ -58,7 +58,7 @@ function makeFetch(routes) {
 function run(routes) {
   return checkDeploy({
     appOrigin: 'https://app.example',
-    vaultOrigin: 'https://vault.example',
+    vaultOrigin: 'https://vault.app.example',
     fetch: makeFetch(routes)
   });
 }
@@ -70,7 +70,7 @@ describe('checkDeploy', () => {
 
   test('fails when vault host serves index.html', async () => {
     const routes = goodRoutes();
-    routes['https://vault.example/'] = { status: 200, headers: {} };
+    routes['https://vault.app.example/'] = { status: 200, headers: {} };
     expect(await run(routes)).toContain('vault host served / (expected 404)');
   });
 
@@ -89,13 +89,13 @@ describe('checkDeploy', () => {
     '/assets/x.js'
   ])('fails when vault path %s returns 200', async (path) => {
     const routes = goodRoutes();
-    routes[`https://vault.example${path}`] = { status: 200, headers: {} };
+    routes[`https://vault.app.example${path}`] = { status: 200, headers: {} };
     expect(await run(routes)).toEqual([`vault host served ${path} (expected 404)`]);
   });
 
   test('fails when keys.html is not 200', async () => {
     const routes = goodRoutes();
-    routes['https://vault.example/keys.html'].status = 503;
+    routes['https://vault.app.example/keys.html'].status = 503;
     expect(await run(routes)).toEqual(['vault /keys.html returned 503 (expected 200)']);
   });
 
@@ -109,21 +109,21 @@ describe('checkDeploy', () => {
 
   test('fails when keys.html frame-ancestors has an extra origin', async () => {
     const routes = goodRoutes();
-    routes['https://vault.example/keys.html'].headers['Content-Security-Policy'] =
+    routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
       "default-src 'none'; frame-ancestors https://app.example https://evil.example";
     expect(await run(routes)).toEqual(['vault /keys.html frame-ancestors is not the app origin']);
   });
 
   test('fails when keys.html has no frame-ancestors directive', async () => {
     const routes = goodRoutes();
-    routes['https://vault.example/keys.html'].headers['Content-Security-Policy'] =
+    routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
       "default-src 'none'";
     expect(await run(routes)).toEqual(['vault /keys.html frame-ancestors is not the app origin']);
   });
 
   test('fails when keys.html frame-ancestors is a different origin', async () => {
     const routes = goodRoutes();
-    routes['https://vault.example/keys.html'].headers['Content-Security-Policy'] =
+    routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
       "default-src 'none'; frame-ancestors https://evil.example";
     expect(await run(routes)).toEqual(['vault /keys.html frame-ancestors is not the app origin']);
   });
@@ -131,14 +131,44 @@ describe('checkDeploy', () => {
   test.each([
     'https://app.example/#/x',
     'https://app.example/some/deep/path',
-    'https://vault.example/',
-    'https://vault.example/index.html',
-    'https://vault.example/sandbox/mermaid.html',
-    'https://vault.example/assets/x.js',
-    'https://vault.example/keys.html'
+    'https://vault.app.example/',
+    'https://vault.app.example/index.html',
+    'https://vault.app.example/sandbox/mermaid.html',
+    'https://vault.app.example/assets/x.js',
+    'https://vault.app.example/keys.html'
   ])('reports a fetch error for each request instead of throwing', async (url) => {
     const routes = goodRoutes();
     routes[url] = 'throw';
     expect(await run(routes)).toContain(`${url} could not be fetched`);
+  });
+});
+
+describe('same-site check (R54)', () => {
+  const run = (appOrigin, vaultOrigin) =>
+    checkDeploy({ appOrigin, vaultOrigin, fetch: async () => { throw new Error('offline'); } })
+      .then((f) => f.filter((m) => m.includes('same site')));
+
+  test('registrable domain: last two labels, workers.dev takes three', () => {
+    expect(registrableDomain('app.example.com')).toBe('example.com');
+    expect(registrableDomain('vault.app.example.com')).toBe('example.com');
+    expect(registrableDomain('example.com')).toBe('example.com');
+    expect(registrableDomain('localhost')).toBe('localhost');
+    expect(registrableDomain('reviewmd.acct.workers.dev')).toBe('acct.workers.dev');
+    expect(registrableDomain('reviewmd-vault.acct.workers.dev')).toBe('acct.workers.dev');
+    expect(registrableDomain('acct.workers.dev')).toBe('acct.workers.dev');
+  });
+
+  test('same registrable domain passes, ports ignored', async () => {
+    expect(await run('https://app.example.com', 'https://vault.example.com')).toEqual([]);
+    expect(await run('http://localhost:5273', 'http://localhost:5274')).toEqual([]);
+    expect(await run('https://a.acct.workers.dev', 'https://b.acct.workers.dev')).toEqual([]);
+  });
+
+  test('different sites fail with a plain message', async () => {
+    const [msg] = await run('https://app.example.com', 'https://vault.other.com');
+    expect(msg).toContain('same site');
+    expect(msg).not.toMatch(/PSL|registrable/i);
+    expect(await run('https://a.acct1.workers.dev', 'https://b.acct2.workers.dev')).toHaveLength(1);
+    expect(await run('https://reviewmd.workers.dev', 'https://vault.example.com')).toHaveLength(1);
   });
 });

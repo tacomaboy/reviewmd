@@ -1,5 +1,16 @@
 import { fileURLToPath } from 'node:url';
 
+/**
+ * Registrable domain (the "site"), without a Public Suffix List dependency: `workers.dev` is hardcoded as a public
+ * suffix (so `<acct>.workers.dev` is the registrable domain), and for anything else the last two labels are used.
+ * That is wrong for suffixes like `co.uk`; use a custom domain on a plain TLD, or extend this list.
+ */
+export function registrableDomain(hostname) {
+  const labels = hostname.toLowerCase().replace(/\.$/, '').split('.');
+  if (labels.length >= 3 && labels.slice(-2).join('.') === 'workers.dev') return labels.slice(-3).join('.');
+  return labels.slice(-2).join('.');
+}
+
 export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.fetch }) {
   const failures = [];
   const appPaths = ['/#/x', '/some/deep/path'];
@@ -8,6 +19,16 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
   // Normalize origins (strip trailing slash)
   appOrigin = appOrigin.replace(/\/$/, '');
   vaultOrigin = vaultOrigin.replace(/\/$/, '');
+
+  // 0. The app and the vault must be the same site: browsers partition a cross-site iframe's storage and
+  // BroadcastChannel, which would cut the gateway frame off from the keys page. Ports do not matter.
+  try {
+    if (registrableDomain(new URL(appOrigin).hostname) !== registrableDomain(new URL(vaultOrigin).hostname)) {
+      failures.push('The app and the key vault must be on the same site (for example app.example.com and vault.example.com). Move one of them.');
+    }
+  } catch {
+    failures.push('The app or vault address is not a valid web address');
+  }
 
   // 1. Check app paths for CSP with frame-ancestors 'none'
   for (const path of appPaths) {
