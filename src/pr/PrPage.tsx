@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
@@ -32,7 +32,7 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
     // The app is installed on this owner, so the link is the likely problem. Nothing is said about whether the repository exists.
     return (
       <div className="panel" role="alert">
-        <p>This pull request could not be found. Check the link.</p>
+        <p>This pull request could not be found. Check the link, or ask the repository's owner to give ReviewMD access to it.</p>
       </div>
     );
   }
@@ -59,6 +59,7 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
       <div className="panel" role="alert">
         <p>GitHub didn't accept your key for {owner}. It may have expired or been revoked.</p>
         {keysButton(`Add your own key for ${owner}`)}
+        <button type="button" onClick={retry}>Try again</button>
       </div>
     );
   }
@@ -67,6 +68,7 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
       <div className="panel" role="alert">
         <p>{owner}'s key can't see this pull request. Check the link, or add a key that can read this repository.</p>
         {keysButton(`Add your own key for ${owner}`)}
+        <button type="button" onClick={retry}>Try again</button>
       </div>
     );
   }
@@ -104,7 +106,20 @@ export function PrPage(p: PrPageProps) {
   const { pr, gateway, onLoaded } = p;
   // Only what changes who can read the PR reloads it: the keys locking or unlocking, or a key for this owner coming or going.
   const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
-  const { load, reload } = usePullRequest(gateway, pr, `${p.vault?.locked ?? 'none'}:${hasKey}`, p.mode === 'worker');
+  const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}`;
+  const { load, reload } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker');
+  // While the load is in error, ANY vault event may be the fix (a replaced key for the same owner), so it reloads once per event.
+  // While loaded, ordinary events do not reload: only the quiet key above (locking, or a key for this owner coming or going) does, and the hook handles that itself.
+  const seenVault = useRef(p.vault);
+  const seenQuiet = useRef(quietKey);
+  const failed = load.status === 'error';
+  useEffect(() => {
+    if (seenVault.current === p.vault) return;
+    seenVault.current = p.vault;
+    if (seenQuiet.current !== quietKey) { seenQuiet.current = quietKey; return; }
+    if (failed) reload();
+  }, [p.vault, quietKey, failed, reload]);
+
   const loaded = load.status === 'ready';
   useEffect(() => {
     if (loaded) onLoaded?.({ owner: pr.owner, repo: pr.repo, number: pr.number });

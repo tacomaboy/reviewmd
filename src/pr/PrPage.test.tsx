@@ -190,7 +190,7 @@ describe('PrPage', () => {
 
   test('worker mode, not found on an owner the app is installed on: "check the link", not the install message', async () => {
     const p = await show(gw({ getPullRequest: fail('not_found'), getWriteAccess: fail('not_found', { owner: 'outsider' }) }));
-    expect(text()).toContain('This pull request could not be found. Check the link.');
+    expect(text()).toContain("This pull request could not be found. Check the link, or ask the repository's owner to give ReviewMD access to it.");
     expect(text()).not.toContain('must be installed');
     expect(link(/^Install/)).toBeUndefined();
     expect(p.onLoaded).not.toHaveBeenCalled();
@@ -206,5 +206,40 @@ describe('PrPage', () => {
     await show(gw({ getPullRequest: fail('token_expired') }), { mode: 'vault', vault });
     expect(text()).toContain("didn't accept your key for outsider");
     expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Add your own key for outsider')).toBe(true);
+  });
+
+  test.each(['token_expired', 'not_found'] as const)('a %s key panel offers Try again, and it reloads the PR', async (code) => {
+    let opens = 0;
+    const failing = gw({ getPullRequest: fail(code) });
+    const counting: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { if (req.op === 'getPullRequest') opens++; return failing.call(req); } };
+    const vault: VaultStatus = { locked: false, configured: true, owners: [{ owner: 'outsider', login: 'octo', kind: 'fine-grained' }] };
+    await show(counting, { mode: 'vault', vault });
+    expect(opens).toBe(1);
+    const retry = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Try again');
+    expect(retry).toBeDefined();
+    await act(async () => { retry!.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(2);
+  });
+
+  test('after a key was refused, replacing it for the same owner reloads the PR exactly once and shows it', async () => {
+    let opens = 0;
+    let refused = true;
+    const gateway: Gateway = {
+      async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+        if (req.op === 'getPullRequest') { opens++; if (refused) return fail('token_expired') as OpResult<N>; }
+        return gw().call(req);
+      },
+    };
+    const v1: VaultStatus = { locked: false, configured: true, owners: [{ owner: 'outsider', login: 'octo', kind: 'fine-grained' }] };
+    const props: PrPageProps = { gateway, mode: 'vault', pr: PR, vault: v1, appSlug: null, onOpenKeys: vi.fn() };
+    await act(async () => { root.render(<PrPage {...props} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(1);
+    refused = false;
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ ...v1.owners[0]!, login: 'renamed' }] }} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(2);
+    expect(host.querySelector('h1')!.textContent).toContain('Rewrite');
   });
 });
