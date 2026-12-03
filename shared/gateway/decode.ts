@@ -104,6 +104,11 @@ function graphqlError(errors: unknown[], h: Headers, write: boolean, ctx: Decode
   }
   if (nullResult) return gwError(nullResult);
   if (write && messages.some((m) => /\blocked\b/i.test(m))) return gwError('locked');
+  const u = types.indexOf('UNPROCESSABLE');
+  if (write && u >= 0) {
+    const text = plainGithubMessage(messages[u] ?? null);
+    return gwError('conflict', text ? { message: text } : {});
+  }
   return gwError('upstream');
 }
 

@@ -86,10 +86,10 @@ export const RMD_createPendingReview = `mutation RmdCreatePendingReview($prId: I
   }
 }`;
 
-export const RMD_addDraftThread = `mutation RmdAddDraftThread($reviewId: ID!, $path: String!, $body: String!, $subjectType: PullRequestReviewThreadSubjectType!, $line: Int, $startLine: Int) {
+export const RMD_addDraftThread = `mutation RmdAddDraftThread($reviewId: ID!, $path: String!, $body: String!, $subjectType: PullRequestReviewThreadSubjectType!, $line: Int, $startLine: Int, $side: DiffSide, $startSide: DiffSide) {
   addPullRequestReviewThread(input: {
     pullRequestReviewId: $reviewId, path: $path, body: $body, subjectType: $subjectType,
-    line: $line, startLine: $startLine, side: RIGHT, startSide: RIGHT
+    line: $line, startLine: $startLine, side: $side, startSide: $startSide
   }) {
     thread { id comments(first: 1) { nodes { id } } }
   }

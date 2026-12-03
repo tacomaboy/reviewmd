@@ -388,6 +388,60 @@ describe('ownership (Own) checks', () => {
     expect(calls.filter((c) => c.query === Q.RMD_node)).toHaveLength(1);
   });
 
+  test('F1: a slow call on PR A cannot add its IDs to the cache that PR B trusts', async () => {
+    const knownIds = { threads: new Set<string>(), reviews: new Set<string>(), comments: new Set<string>() };
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const threadA = { id: 'PRRT_of_A', path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
+      viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true, comments: { nodes: [] } };
+    const { x, calls } = executor({
+      RMD_listThreads: () => gate.then(() => gql({ repository: { pullRequest: { reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [threadA] } } } })) as unknown as Response,
+      RMD_getViewer: () => gql({ viewer: { login: 'me', databaseId: 1, avatarUrl: 'u' } }),
+      RMD_node: () => gql(nodeData('PullRequestReviewThread', {}, 'PR_other')),
+      RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
+    }, { knownIds });
+    const prB = { ...PR, number: 8 };
+    const slowA = x.call(R('listThreads', { after: null }));
+    await new Promise((r) => setTimeout(r, 0));
+    await x.call({ op: 'getViewer', pr: prB, vars: {} }); // PR B takes over the cache scope while A is in flight
+    release();
+    expect((await slowA).ok).toBe(true);
+    const r = await x.call({ op: 'resolveThread', pr: prB, vars: { threadId: 'PRRT_of_A' } });
+    expect(err(r).code).toBe('forbidden');
+    expect(calls.some((c) => c.query === Q.RMD_node)).toBe(true);
+    expect(calls.some((c) => c.query === Q.RMD_resolveThread)).toBe(false);
+  });
+
+  test('F1: the cache is dropped when the token changes', async () => {
+    let token = 'tok_one';
+    const knownIds = { threads: new Set(['PRRT_1']), reviews: new Set<string>(), comments: new Set<string>() };
+    const { x, calls } = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewThread', {}, 'PR_other')),
+      RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
+    }, { knownIds, getToken: async () => token });
+    expect((await x.call(R('resolveThread', { threadId: 'PRRT_1' }))).ok).toBe(true);
+    token = 'tok_two';
+    expect(err(await x.call(R('resolveThread', { threadId: 'PRRT_1' }))).code).toBe('forbidden');
+    expect(calls.filter((c) => c.query === Q.RMD_node)).toHaveLength(1);
+  });
+
+  test('F2: addDraftThread variables for a single-line, multi-line and file thread', async () => {
+    const { x, calls } = executor({
+      ...PR_ROUTE,
+      RMD_node: () => gql(nodeData('PullRequestReview', { viewerDidAuthor: true, state: 'PENDING' })),
+      RMD_addDraftThread: () => gql({ addPullRequestReviewThread: { thread: { id: 'PRRT_n', comments: { nodes: [{ id: 'PRRC_n' }] } } } }),
+    });
+    const sent = () => calls.filter((c) => c.query === Q.RMD_addDraftThread).at(-1)!.variables;
+    const base = { reviewId: 'PRR_1', path: 'a.md', body: 'x' };
+    await x.call(R('addDraftThread', { ...base, subjectType: 'LINE', line: 5 }));
+    expect(sent()).toEqual({ ...base, subjectType: 'LINE', line: 5, side: 'RIGHT' });
+    await x.call(R('addDraftThread', { ...base, subjectType: 'LINE', line: 5, startLine: 3 }));
+    expect(sent()).toEqual({ ...base, subjectType: 'LINE', line: 5, startLine: 3, side: 'RIGHT', startSide: 'RIGHT' });
+    await x.call(R('addDraftThread', { ...base, subjectType: 'FILE' }));
+    expect(sent()).toEqual({ ...base, subjectType: 'FILE' });
+    expect(Q.RMD_addDraftThread).not.toContain('side: RIGHT');
+  });
+
   test('addDraftThread sends RIGHT sides, decodes ids, and a null thread maps to invalid', async () => {
     const own = { ...PR_ROUTE, RMD_node: () => gql(nodeData('PullRequestReview', { viewerDidAuthor: true, state: 'PENDING' })) };
     const ok = executor({ ...own, RMD_addDraftThread: () => gql({ addPullRequestReviewThread: { thread: { id: 'PRRT_n', comments: { nodes: [{ id: 'PRRC_n' }] } } } }) });
@@ -395,8 +449,7 @@ describe('ownership (Own) checks', () => {
     expect(await ok.x.call(R('addDraftThread', vars))).toEqual({ ok: true, data: { threadId: 'PRRT_n', commentId: 'PRRC_n' } });
     const sent = ok.calls.at(-1)!;
     expect(sent.variables).toMatchObject({ reviewId: 'PRR_1', path: 'a.md', body: 'x', subjectType: 'LINE', line: 5, startLine: 3 });
-    expect(sent.query).toContain('side: RIGHT');
-    expect(sent.query).toContain('startSide: RIGHT');
+    expect(sent.variables).toMatchObject({ side: 'RIGHT', startSide: 'RIGHT' });
     const nul = executor({ ...own, RMD_addDraftThread: () => gql({ addPullRequestReviewThread: { thread: null } }) });
     expect(err(await nul.x.call(R('addDraftThread', vars))).code).toBe('invalid');
   });
@@ -509,6 +562,21 @@ describe('error mapping', () => {
     const b = err(await mk(409, 'x'.repeat(1000)).x.call(R('resolveThread', { threadId: 'PRRT_1' })));
     expect(b.code).toBe('conflict');
     expect(b.message.length).toBeLessThan(400);
+  });
+
+  test('F4: GraphQL UNPROCESSABLE is conflict on a write (plain text, tags stripped, <= 300) and upstream on a read', async () => {
+    const msg = 'Review <b>thread</b> cannot be resolved. ' + 'y'.repeat(600);
+    const w = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+      RMD_resolveThread: () => gql(null, [{ type: 'UNPROCESSABLE', message: msg }]),
+    });
+    const e = err(await w.x.call(R('resolveThread', { threadId: 'PRRT_1' })));
+    expect(e.code).toBe('conflict');
+    expect(e.message).toContain('Review thread cannot be resolved.');
+    expect(e.message).not.toContain('<');
+    expect(e.message.length).toBeLessThanOrEqual(300);
+    const rd = executor({ RMD_getViewer: () => gql(null, [{ type: 'UNPROCESSABLE', message: 'nope' }]) });
+    expect(err(await rd.x.call(R('getViewer', {}))).code).toBe('upstream');
   });
 
   test('a locked conversation on a write maps to locked', async () => {
@@ -773,5 +841,53 @@ describe('prepare and decode are the pure halves', () => {
     const h = (o: Record<string, string>) => new Headers(o);
     expect(x.decode('getViewer', { status: 401, headers: h({}), body: {} }, { pr: PR })).toEqual({ ok: false, error: expect.objectContaining({ code: 'unauthorized', owner: 'acme' }) });
     expect(x.decode('getViewer', { status: 429, headers: h({ 'retry-after': '7' }), body: {} }, { pr: PR })).toEqual({ ok: false, error: expect.objectContaining({ code: 'rate_limited', retryAfterSec: 7 }) });
+  });
+});
+
+describe('F3: callStream runs the full pipeline', () => {
+  const threadsOk = () => gql({ repository: { pullRequest: { reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [] } } } });
+
+  test('2xx returns the upstream Response with its body unread', async () => {
+    const up = new Response('RAW-BODY', { status: 200, headers: { 'x-marker': '1' } });
+    const { x, calls } = executor({ ['GET /repos/acme/docs/git/blobs/' + 'a'.repeat(40)]: () => up });
+    const r = await x.callStream(R('getImageBlob', { sha: 'a'.repeat(40) }));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.response).toBe(up);
+    expect(r.response.bodyUsed).toBe(false);
+    expect(await r.response.text()).toBe('RAW-BODY');
+    expect(calls[0]!.headers['authorization']).toBe('Bearer tok_secret');
+  });
+
+  test('a non-stream op, an invalid request and a missing token are errors and reach nothing', async () => {
+    const { x, calls } = executor({ RMD_getViewer: () => gql({}) });
+    expect(await x.callStream(R('getViewer', {}))).toMatchObject({ ok: false, error: { code: 'invalid' } });
+    expect(await x.callStream({ op: 'listThreads', pr: PR, vars: { after: null, extra: 1 } })).toMatchObject({ ok: false, error: { code: 'invalid' } });
+    expect(calls).toHaveLength(0);
+    const noTok = executor({}, { getToken: async () => null });
+    expect(await noTok.x.callStream(R('listThreads', { after: null }))).toMatchObject({ ok: false, error: { code: 'unauthorized' } });
+  });
+
+  test('non-2xx maps through the same error rules', async () => {
+    const { x } = executor({ RMD_listThreads: () => json({ message: 'Not Found' }, { status: 404 }) });
+    expect(await x.callStream(R('listThreads', { after: null }))).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    const rl = executor({ RMD_listThreads: () => json({ message: 'x' }, { status: 429, headers: { 'retry-after': '7' } }) });
+    expect(await rl.x.callStream(R('listThreads', { after: null }))).toMatchObject({ ok: false, error: { code: 'rate_limited', retryAfterSec: 7 } });
+  });
+
+  test('binds the PR first, so getFileText with a stale ref is refused before any file fetch', async () => {
+    const { x, calls } = executor({ ...PR_ROUTE, 'GET /repos/acme/docs/contents/a.md': () => json({}) });
+    const r = await x.callStream(R('getFileText', { ref: OLD, path: 'a.md' }));
+    expect(r).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(calls.filter((c) => c.method === 'GET')).toHaveLength(0);
+    const ok = await x.callStream(R('getFileText', { ref: HEAD, path: 'a.md' }));
+    expect(ok.ok).toBe(true);
+  });
+
+  test('GraphQL stream ops return the raw response too', async () => {
+    const { x } = executor({ RMD_listThreads: threadsOk });
+    const r = await x.callStream(R('listThreads', { after: null }));
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(((await r.response.json()) as { data: { repository: { pullRequest: { reviewThreads: { nodes: unknown[] } } } } }).data.repository.pullRequest.reviewThreads.nodes).toEqual([]);
   });
 });

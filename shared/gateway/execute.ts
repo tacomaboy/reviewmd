@@ -7,7 +7,7 @@ import { GatewayFailure, fail, gwError } from './errors';
 import * as Q from './queries';
 import type { WriteLimiter } from './limiter';
 import type {
-  BoundPr, Gateway, OpData, OpName, OpRequest, OpResult, OpVars, PrRef, UpstreamRequest, UpstreamResponse,
+  BoundPr, Gateway, GatewayError, OpData, OpName, OpRequest, OpResult, OpVars, PrRef, UpstreamRequest, UpstreamResponse,
 } from './types';
 
 export const API_VERSION = '2026-03-10';
@@ -34,9 +34,17 @@ export type ExecutorOptions = {
 };
 
 export type Executor = Gateway & {
+  /**
+   * Same pipeline as `call` (validate, bind, ownership, write limiter, prepare, fetch) for ops whose catalog entry has
+   * `stream: true`. A 2xx returns the upstream Response with its body unread; anything else is an error mapped by the
+   * same rules as `call`. A non-stream op is `invalid`.
+   */
+  callStream(req: unknown): Promise<{ ok: true; response: Response } | { ok: false; error: GatewayError }>;
   /** Reads the PR fresh from GitHub (cached 30 s per PR and token; `fresh` skips the cache). */
   bindPr(pr: PrRef, opts?: { fresh?: boolean }): Promise<BoundPr>;
   /**
+   * SERVERS MUST USE `call` / `callStream` ONLY. `prepare` and `decode` skip validation, ownership and the write
+   * limiter; they are exported for tests and for the app-side `decode`.
    * Pure. Builds the upstream request and runs every synchronous rule (head match, review-event rules).
    * Throws `GatewayFailure` when a rule refuses. `token` adds the Authorization header.
    */
@@ -115,8 +123,9 @@ export function createExecutor(o: ExecutorOptions): Executor {
         needBound();
         const a = v as OpVars['addDraftThread'];
         const vars: Record<string, unknown> = { reviewId: a.reviewId, path: a.path, body: a.body, subjectType: a.subjectType };
-        if (a.line !== undefined) vars['line'] = a.line;
-        if (a.startLine !== undefined) vars['startLine'] = a.startLine;
+        // FILE threads send neither line nor side; startSide only goes with startLine.
+        if (a.subjectType === 'LINE' && a.line !== undefined) { vars['line'] = a.line; vars['side'] = 'RIGHT'; }
+        if (a.subjectType === 'LINE' && a.startLine !== undefined) { vars['startLine'] = a.startLine; vars['startSide'] = 'RIGHT'; }
         return graphql(Q.RMD_addDraftThread, vars, token);
       }
       case 'replyToThread': return graphql(Q.RMD_replyToThread, { threadId: (v as OpVars['replyToThread']).threadId, body: (v as OpVars['replyToThread']).body }, token);
@@ -184,15 +193,20 @@ export function createExecutor(o: ExecutorOptions): Executor {
 
   // ---------- ownership ----------
 
+  // The cache is only valid for one PR and one account. Concurrent calls can switch the scope while another call is
+  // awaiting, so every read and write of the cache re-checks that the scope is still the caller's.
   let knownFor: string | null = null;
-  function scopeKnownIds(pr: PrRef): void {
+  let knownToken: string | null = null;
+  function scopeKnownIds(pr: PrRef, token: string): void {
     if (!o.knownIds) return;
     const key = prKey(pr);
-    if (knownFor !== null && knownFor !== key) {
+    if ((knownFor !== null && knownFor !== key) || (knownToken !== null && knownToken !== token)) {
       o.knownIds.threads.clear(); o.knownIds.reviews.clear(); o.knownIds.comments.clear();
     }
     knownFor = key;
+    knownToken = token;
   }
+  const inScope = (pr: PrRef, token: string) => knownFor === prKey(pr) && knownToken === token;
 
   const KIND_TYPENAME = { review: 'PullRequestReview', thread: 'PullRequestReviewThread', comment: 'PullRequestReviewComment' } as const;
 
@@ -201,7 +215,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
     if (!own) return;
     const id = (req.vars as Record<string, string>)[own.field]!;
     const known = o.knownIds?.[own.kind === 'review' ? 'reviews' : own.kind === 'thread' ? 'threads' : 'comments'];
-    if (known?.has(id)) return;
+    if (inScope(req.pr, token) && known?.has(id)) return;
     const res = await send(graphql(Q.RMD_node, { id, ...prVars(req.pr) }, token), false);
     const ctx = { pr: req.pr, now: now() };
     const e = gqlEnvelopeError(res, false, ctx);
@@ -214,9 +228,9 @@ export function createExecutor(o: ExecutorOptions): Executor {
     if (!sameNode || !samePr || !mine || !pending) fail('forbidden');
   }
 
-  function remember(req: OpRequest, data: unknown): void {
+  function remember(req: OpRequest, token: string, data: unknown): void {
     const k = o.knownIds;
-    if (!k) return;
+    if (!k || !inScope(req.pr, token)) return;
     switch (req.op) {
       case 'listThreads':
         for (const t of (data as OpData['listThreads']).threads) {
@@ -255,17 +269,25 @@ export function createExecutor(o: ExecutorOptions): Executor {
 
   // ---------- the full executor ----------
 
-  async function run(raw: unknown): Promise<OpResult> {
+  /** Validate -> token -> bind -> ownership -> prepare. The one front half of both `call` and `callStream`. */
+  async function admit(raw: unknown, wantStream: boolean): Promise<{ ok: false; error: GatewayError } | { ok: true; req: OpRequest; token: string; up: UpstreamRequest }> {
     const v = validateRequest(raw);
     if (!v.ok) return { ok: false, error: { code: 'invalid', message: v.message } };
     const req = v.req;
     const spec = CATALOG[req.op];
+    if (wantStream && !spec.stream) return { ok: false, error: gwError('invalid') };
     const token = await requireToken(req.pr);
-    scopeKnownIds(req.pr);
+    scopeKnownIds(req.pr, token);
     const bound = spec.bind ? await bind(req.pr, token, req.op === 'submitReview') : null;
     await checkOwnership(req, token);
     // Rules run before the limiter so a refused request never uses up write quota.
-    const up = prepare(req, bound, token);
+    return { ok: true, req, token, up: prepare(req, bound, token) };
+  }
+
+  async function run(raw: unknown): Promise<OpResult> {
+    const a = await admit(raw, false);
+    if (!a.ok) return a;
+    const { req, token, up } = a;
     const exchange = async (): Promise<OpResult> => {
       const res = await send(up, req.op === 'renderMarkdown');
       const r = decode(req.op, res, { pr: req.pr, vars: req.vars });
@@ -274,9 +296,31 @@ export function createExecutor(o: ExecutorOptions): Executor {
       if (typeof inst !== 'boolean') return inst;
       return { ok: true, data: { ...(r.data as OpData['getWriteAccess']), appInstalled: inst } };
     };
-    const result = spec.write ? await o.limiter.run(exchange) : await exchange();
-    if (result.ok) remember(req, result.data);
+    const result = CATALOG[req.op].write ? await o.limiter.run(exchange) : await exchange();
+    if (result.ok) remember(req, token, result.data);
     return result;
+  }
+
+  type StreamResult = { ok: true; response: Response } | { ok: false; error: GatewayError };
+
+  async function runStream(raw: unknown): Promise<StreamResult> {
+    const a = await admit(raw, true);
+    if (!a.ok) return a;
+    const { req, up } = a;
+    const exchange = async (): Promise<StreamResult> => {
+      let res: Response;
+      try {
+        res = await o.fetch(up.url, { method: up.method, headers: up.headers, body: up.body, redirect: 'manual' });
+      } catch {
+        return { ok: false, error: gwError('upstream') };
+      }
+      if (res.status >= 200 && res.status < 300) return { ok: true, response: res }; // body left unread
+      let body: unknown = null;
+      try { const t = await res.text(); try { body = JSON.parse(t); } catch { body = t; } } catch { /* unreadable error body */ }
+      const e = errorFromResponse({ status: res.status, headers: res.headers, body }, CATALOG[req.op].write, { pr: req.pr, now: now() });
+      return { ok: false, error: e ?? gwError('upstream') };
+    };
+    return CATALOG[req.op].write ? o.limiter.run(exchange) : exchange();
   }
 
   return {
@@ -286,6 +330,14 @@ export function createExecutor(o: ExecutorOptions): Executor {
       } catch (e) {
         if (e instanceof GatewayFailure) return { ok: false, error: e.toError() };
         return { ok: false, error: gwError('upstream') };
+      }
+    },
+    async callStream(req: unknown) {
+      try {
+        return await runStream(req);
+      } catch (e) {
+        if (e instanceof GatewayFailure) return { ok: false as const, error: e.toError() };
+        return { ok: false as const, error: gwError('upstream') };
       }
     },
     async bindPr(pr, opts) {
