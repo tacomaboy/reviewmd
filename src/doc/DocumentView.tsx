@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
 import './doc.css';
-import { githubFileUrl } from './links';
+import { EXTERNAL_REL, githubFileUrl } from './links';
 import { guardParse } from './parse-guard';
 import { createReviewEditor, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
 import { SourceView } from './SourceView';
@@ -99,7 +99,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     return (
       <div className="panel" role="alert" data-role="doc-notice">
         <p>{phase.why === 'too_large' ? 'This file is too large to show here.' : 'This file is too complicated to show here.'}</p>
-        <p><a href={gitHubUrl} target="_blank" rel="noopener noreferrer">Open it on GitHub</a></p>
+        <p><a href={gitHubUrl} target="_blank" rel={EXTERNAL_REL}>Open it on GitHub</a></p>
       </div>
     );
   }

@@ -35,12 +35,25 @@ export default tseslint.config(
     rules: {
       'no-restricted-syntax': [
         'error',
-        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.name=/^(innerHTML|outerHTML)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
-        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.value=/^(innerHTML|outerHTML)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
-        { selector: "Property[key.name=/^(innerHTML|outerHTML)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
-        { selector: "CallExpression[callee.property.name=/^(insertAdjacentHTML|createContextualFragment)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
-        { selector: "CallExpression[callee.object.name='document'][callee.property.name=/^(write|writeln)$/]", message: 'No document.write in src/doc (spec 8.6).' },
+        // Markup properties (innerHTML, outerHTML) and srcdoc, however the key is written: el.x =, el['x'] =, el[`x`] =, { x: }, { ['x']: }.
+        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.name=/^(innerHTML|outerHTML|srcdoc)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.value=/^(innerHTML|outerHTML|srcdoc)$/i]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "AssignmentExpression[left.type='MemberExpression'][left.property.type='TemplateLiteral'][left.property.quasis.0.value.raw=/^(innerHTML|outerHTML|srcdoc)$/i]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "Property[key.name=/^(innerHTML|outerHTML|srcdoc)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "Property[key.value=/^(innerHTML|outerHTML|srcdoc)$/i]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "CallExpression[callee.object.name='Reflect'][callee.property.name=/^(set|defineProperty)$/][arguments.1.value=/^(innerHTML|outerHTML|srcdoc)$/i]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        // Calls that parse a string into markup.
+        { selector: "CallExpression[callee.property.name=/^(insertAdjacentHTML|createContextualFragment|setHTMLUnsafe|parseHTMLUnsafe)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        { selector: "CallExpression[callee.name=/^(setHTMLUnsafe|parseHTMLUnsafe)$/]", message: 'No HTML strings in src/doc: build DOM nodes (spec 8.6).' },
+        // Any .write()/.writeln(): document, window.document, frame.contentDocument, or an alias of one. Nothing in src/doc writes streams.
+        { selector: "CallExpression[callee.type='MemberExpression'][callee.property.name=/^(write|writeln)$/]", message: 'No document.write in src/doc (spec 8.6).' },
+        // Attributes that are markup or script: srcdoc and event handlers, by literal or template name.
+        { selector: "CallExpression[callee.property.name='setAttribute'][arguments.0.value=/^(srcdoc|on)/i]", message: 'No srcdoc or on* attributes in src/doc (spec 8.6).' },
+        { selector: "CallExpression[callee.property.name='setAttribute'][arguments.0.type='TemplateLiteral'][arguments.0.quasis.0.value.raw=/^(srcdoc|on)/i]", message: 'No srcdoc or on* attributes in src/doc (spec 8.6).' },
+        { selector: "CallExpression[callee.property.name='setAttributeNS'][arguments.1.value=/^(srcdoc|on)/i]", message: 'No srcdoc or on* attributes in src/doc (spec 8.6).' },
+        { selector: "CallExpression[callee.property.name='setAttributeNS'][arguments.1.type='TemplateLiteral'][arguments.1.quasis.0.value.raw=/^(srcdoc|on)/i]", message: 'No srcdoc or on* attributes in src/doc (spec 8.6).' },
         { selector: "NewExpression[callee.name='DOMParser']", message: 'No DOMParser on document text in src/doc: the sanitizer is the only parser of untrusted HTML (spec 9.1).' },
+        { selector: "NewExpression[callee.property.name='DOMParser']", message: 'No DOMParser on document text in src/doc: the sanitizer is the only parser of untrusted HTML (spec 9.1).' },
         { selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']", message: 'No dangerouslySetInnerHTML in src/doc (spec 8.6).' },
       ],
     },

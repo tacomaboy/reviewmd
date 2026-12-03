@@ -21,6 +21,25 @@ const SINKS = {
   'dangerouslySetInnerHTML': 'const a = <div dangerouslySetInnerHTML={{ __html: x }} />;',
   'createContextualFragment': 'range.createContextualFragment(x);',
   'new DOMParser': 'new DOMParser().parseFromString(x, "text/html");',
+  // Review Minor 5 / sweep S7
+  'setHTMLUnsafe': 'el.setHTMLUnsafe(x);',
+  'shadowRoot.setHTMLUnsafe': 'host.shadowRoot.setHTMLUnsafe(x);',
+  'Document.parseHTMLUnsafe': 'Document.parseHTMLUnsafe(x);',
+  'srcdoc assignment': 'frame.srcdoc = x;',
+  'computed srcdoc assignment': 'frame["srcdoc"] = x;',
+  'setAttribute srcdoc': 'frame.setAttribute("srcdoc", x);',
+  'setAttribute SRCDOC': "frame.setAttribute('SRCDOC', x);",
+  'setAttribute on* handler': 'el.setAttribute("onclick", x);',
+  'setAttribute template on*': 'el.setAttribute(`on${name}`, x);',
+  'setAttributeNS on* handler': 'el.setAttributeNS(null, "onload", x);',
+  'window.document.write': 'window.document.write(x);',
+  'contentDocument.writeln': 'frame.contentDocument.writeln(x);',
+  'aliased document write': 'const d = document; d.write(x);',
+  'computed-key innerHTML in an object': 'Object.assign(el, { ["innerHTML"]: x });',
+  'string-key innerHTML in an object': "Object.assign(el, { 'outerHTML': x });",
+  'template computed innerHTML': 'el[`innerHTML`] = x;',
+  'Reflect.set innerHTML': 'Reflect.set(el, "innerHTML", x);',
+  'window.DOMParser': 'new window.DOMParser().parseFromString(x, "text/html");',
 };
 
 describe('no HTML-string sinks under src/doc/', () => {
@@ -35,8 +54,8 @@ describe('no HTML-string sinks under src/doc/', () => {
     expect(m.some((x) => /no-restricted/.test(x))).toBe(true);
   });
 
-  test('textContent, replaceChildren and reading innerHTML are fine', async () => {
-    const m = await messages('el.textContent = x; el.replaceChildren(a); const s = el.innerHTML; const t = el.outerHTML;', 'src/doc/x.ts');
+  test('textContent, replaceChildren, reading innerHTML and ordinary setAttribute are fine', async () => {
+    const m = await messages('el.textContent = x; el.replaceChildren(a); const s = el.innerHTML; const t = el.outerHTML; el.setAttribute("data-node", "x"); el.setAttribute("role", "link"); el.setAttribute("title", t);', 'src/doc/x.ts');
     expect(m.filter((x) => /no-restricted/.test(x))).toEqual([]);
   });
 

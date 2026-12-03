@@ -70,7 +70,7 @@ describe('DocumentView', () => {
     const a = panel.querySelector('a')!;
     expect(a.getAttribute('href')).toBe(GITHUB);
     expect(a.getAttribute('target')).toBe('_blank');
-    expect(a.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(a.getAttribute('rel')).toBe('noopener noreferrer nofollow'); // review Minor 9: EXTERNAL_REL
     expect(host.textContent).not.toMatch(/\bPAT\b|OAuth|hunk/);
   });
 

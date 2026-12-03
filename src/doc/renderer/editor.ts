@@ -57,6 +57,15 @@ function scrollToFragment(view: EditorView, fragment: string): void {
   if (el instanceof HTMLElement) el.scrollIntoView({ block: 'start' });
 }
 
+/** A fragment link (no href; see nodes/link.ts) was clicked, or Enter or Space was pressed on it: scroll, never navigate. */
+function followFragment(view: EditorView, event: Event): boolean {
+  const a = event.target instanceof Element ? event.target.closest('[data-fragment]') : null;
+  if (!a || !view.dom.contains(a)) return false;
+  event.preventDefault();
+  scrollToFragment(view, a.getAttribute('data-fragment') ?? '');
+  return true;
+}
+
 export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions): Promise<ReviewEditor> {
   const info = analyzeSource(o.markdown);
   const decorations = $prose(() => new Plugin<DecorationSet>({
@@ -71,20 +80,15 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
     props: {
       decorations: (state) => decorationsKey.getState(state),
       handleDOMEvents: {
-        click: (view, event) => {
-          const a = event.target instanceof Element ? event.target.closest('a[data-fragment]') : null;
-          if (!a) return false;
-          event.preventDefault();
-          scrollToFragment(view, a.getAttribute('data-fragment') ?? '');
-          return true;
-        },
+        click: (view, event) => followFragment(view, event),
+        keydown: (view, event) => (event.key === 'Enter' || event.key === ' ' ? followFragment(view, event) : false),
       },
     },
   }));
 
   const views = [
     $view(frontMatterSchema.node, () => frontMatterView),
-    $view(htmlBlockSchema.node, () => htmlBlockView),
+    $view(htmlBlockSchema.node, () => htmlBlockView(o.links)),
     $view(mathBlockSchema.node, () => mathBlockView),
     $view(alertSchema.node, () => alertView),
     $view(mermaidSchema.node, () => mermaidView({ mermaid: o.mermaid, theme: o.theme })),

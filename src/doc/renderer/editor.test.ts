@@ -57,8 +57,74 @@ describe('createReviewEditor', () => {
     expect(a[1]!.getAttribute('href')).toBe(`https://github.com/acme/docs/blob/${'b'.repeat(40)}/x.md#h`);
     expect(a[1]!.getAttribute('target')).toBe('_blank');
     expect(a[1]!.getAttribute('rel')).toBe('noopener noreferrer nofollow');
-    expect(a[2]!.getAttribute('href')).toBe('#heading');
+    // Review Minor 2 / R97: a fragment link has no href at all, so middle-click, Ctrl-click and "copy link" have nothing to open.
+    expect(a[2]!.hasAttribute('href')).toBe(false);
+    expect(a[2]!.getAttribute('data-fragment')).toBe('heading');
+    expect(a[2]!.getAttribute('role')).toBe('link');
+    expect(a[2]!.getAttribute('tabindex')).toBe('0');
     expect(a[2]!.hasAttribute('target')).toBe(false);
+  });
+
+  test('a route-shaped fragment link [x](#/other/repo/pull/9) carries no address anywhere in the page', async () => {
+    const { el } = await open('[x](#/other/repo/pull/9)\n');
+    const a = el.querySelector('[data-fragment]')!;
+    expect(a.textContent).toBe('x');
+    expect(a.hasAttribute('href')).toBe(false);
+    expect(el.querySelector('[href*="#/"]')).toBeNull();
+    const before = location.href;
+    a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(location.href).toBe(before);
+  });
+
+  test('a fragment link scrolls on Enter and on Space too', async () => {
+    const { el } = await open('[go](#second-part)\n\n# First\n\n# Second part\n');
+    const target = el.querySelectorAll('h1')[1] as HTMLElement;
+    const scroll = vi.fn();
+    target.scrollIntoView = scroll;
+    const a = el.querySelector('[data-fragment]') as HTMLElement;
+    for (const key of ['Enter', ' ']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      a.dispatchEvent(ev);
+      expect(ev.defaultPrevented, key).toBe(true);
+    }
+    expect(scroll).toHaveBeenCalledTimes(2);
+  });
+
+  test('raw HTML previews: relative links go to GitHub at the head commit; route-shaped ones are dropped', async () => {
+    const links = { owner: 'acme', repo: 'docs', headOid: 'b'.repeat(40), path: 'docs/guide.md' };
+    const { el } = await open('<div><a href="other.md">o</a> <a href="/#/attacker/repo/pull/1?file=x.md">r</a></div>\n', { links });
+    const a = Array.from(el.querySelectorAll('[data-role="html-preview"] a'));
+    expect(a.map((x) => x.getAttribute('href'))).toEqual([`https://github.com/acme/docs/blob/${'b'.repeat(40)}/docs/other.md`, null]);
+  });
+
+  test('raw HTML previews are pre-scanned: a tag with too many attributes, or a block that is too long, shows its source with a plain note', async () => {
+    const many = '<div ' + Array.from({ length: 65 }, (_, i) => `a${i}`).join(' ') + '>hello</div>';
+    const long = '<div>' + 'y'.repeat(20_000) + '</div>';
+    const { el } = await open(`${many}
+
+text
+
+${long}
+
+<p><b>fine</b></p>
+`);
+    const chips = Array.from(el.querySelectorAll('[data-node="html_block"]'));
+    expect(chips).toHaveLength(3);
+    for (const c of chips.slice(0, 2)) {
+      expect(c.querySelector('[data-role="html-preview"]')).toBeNull();
+      expect(c.textContent).toContain('Too complex to preview');
+      expect(c.querySelector('pre code')?.textContent?.startsWith('<div')).toBe(true);
+    }
+    expect(chips[2]!.querySelector('[data-role="html-preview"] b')?.textContent).toBe('fine');
+  });
+
+  test('a document previews at most 200,000 characters of raw HTML; later blocks show their source', async () => {
+    const block = '<p>' + 'x'.repeat(19_990) + '</p>';
+    const { el } = await open(Array.from({ length: 11 }, () => block).join('\n\n') + '\n');
+    const chips = Array.from(el.querySelectorAll('[data-node="html_block"]'));
+    expect(chips).toHaveLength(11);
+    expect(chips.filter((c) => c.querySelector('[data-role="html-preview"]')).length).toBe(10);
+    expect(chips[10]!.textContent).toContain('Too complex to preview');
   });
 
   test('a fragment link scrolls to its heading instead of changing the address', async () => {

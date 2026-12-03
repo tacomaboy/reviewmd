@@ -151,7 +151,8 @@ export const safeLinkSchema = linkSchema.extendSchema((prev) => (ctx) => {
     attrs: { href: { validate: urlValidator('link') }, title: { default: null, validate: 'string|null' } },
     toDOM: (mark) => {
       const href = String(mark.attrs.href);
-      const attrs: Record<string, string> = { href };
+      // A fragment link carries no address (the app's router lives in the hash; see nodes/link.ts).
+      const attrs: Record<string, string> = href.startsWith('#') ? { 'data-fragment': href.slice(1), role: 'link' } : { href };
       if (typeof mark.attrs.title === 'string') attrs.title = mark.attrs.title;
       if (/^[a-z][a-z0-9+.-]*:/i.test(href)) Object.assign(attrs, { target: '_blank', rel: EXTERNAL_REL });
       return ['a', attrs];

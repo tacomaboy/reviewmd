@@ -152,15 +152,40 @@ describe('sanitizeHtml', () => {
   describe('the configuration cannot be changed at runtime', () => {
     afterEach(() => vi.restoreAllMocks());
 
-    test('sanitizeHtml takes exactly one argument', () => {
-      expect(sanitizeHtml.length).toBe(1);
+    test('sanitizeHtml takes the HTML and, optionally, where relative links point; a configuration passed in its place changes nothing', () => {
+      expect(sanitizeHtml.length).toBeLessThanOrEqual(2);
+      const hostile = { ALLOWED_TAGS: ['script', 'img'], ALLOWED_ATTR: ['onerror', 'src'], ADD_TAGS: ['script'], owner: 'a', repo: 'b', headOid: 'c', path: 'd.md' };
+      const f = sanitizeHtml('<script>alert(1)</script><img src=x onerror=alert(1)><b>k</b>', hostile as never);
+      expect(problems(f)).toEqual([]);
+      expect(f.textContent).toBe('k');
+    });
+
+    test('a polluted Object.prototype (ALLOWED_TAGS, ADD_ATTR, ADD_TAGS, ...) lets nothing extra through', () => {
+      const proto = Object.prototype as Record<string, unknown>;
+      const keys = ['ALLOWED_TAGS', 'ALLOWED_ATTR', 'ADD_ATTR', 'ADD_TAGS', 'ALLOW_UNKNOWN_PROTOCOLS'];
+      proto.ALLOWED_TAGS = ['script', 'iframe', 'img', 'b'];
+      proto.ALLOWED_ATTR = ['onerror', 'src', 'style', 'srcdoc'];
+      proto.ADD_ATTR = ['onerror', 'onclick', 'style', 'srcdoc'];
+      proto.ADD_TAGS = ['script', 'iframe', 'map', 'area', 'dialog'];
+      proto.ALLOW_UNKNOWN_PROTOCOLS = true;
+      let f: DocumentFragment;
+      try {
+        f = sanitizeHtml('<script>alert(1)</script><iframe srcdoc="<script>alert(1)</script>"></iframe><img src=x onerror=alert(1)><b style="x" onclick="y">k</b><dialog open>d</dialog><map name=m><area href="https://evil.example/"></map><a href="javascript:alert(1)">j</a>');
+      } finally {
+        for (const k of keys) delete proto[k];
+      }
+      expect(problems(f)).toEqual([]);
+      expect(f.querySelector('iframe,dialog,map,area,[style],[srcdoc],[onclick]')).toBeNull();
+      expect(f.querySelector('a')?.hasAttribute('href')).toBe(false);
+      expect(keys.filter((k) => Object.prototype.hasOwnProperty.call(Object.prototype, k))).toEqual([]);
     });
 
     test('the exported configuration is deep-frozen and matches the agreed values', () => {
       expect(SANITIZE_CONFIG).toEqual({
         USE_PROFILES: { html: true },
-        FORBID_ATTR: ['style', 'class', 'id'],
-        FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select'],
+        // R97: map/area/dialog and usemap/popover* added to the brief's list (nothing in a preview may change the address bar or overlay the page).
+        FORBID_ATTR: ['style', 'class', 'id', 'usemap', 'popover', 'popovertarget', 'popovertargetaction'],
+        FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'map', 'area', 'dialog'],
         RETURN_DOM_FRAGMENT: true,
         SANITIZE_NAMED_PROPS: true,
       });
@@ -191,5 +216,62 @@ describe('sanitizeHtml', () => {
       const mod = await import('./sanitize');
       expect(Object.keys(mod).sort()).toEqual(['SANITIZE_CONFIG', 'isAllowedUrl', 'sanitizeHtml']);
     });
+  });
+});
+
+// R97: nothing in a raw HTML preview can navigate the app tab or paint over the page.
+describe('sanitizeHtml: no navigation, no overlays (R97)', () => {
+  const ctx = { owner: 'acme', repo: 'docs', headOid: 'b'.repeat(40), path: 'docs/guide.md' };
+  const BLOB = `https://github.com/acme/docs/blob/${'b'.repeat(40)}`;
+  const navigating = (f: DocumentFragment) => Array.from(f.querySelectorAll('*')).flatMap((el) =>
+    ['href', 'xlink:href', 'action', 'formaction', 'ping'].filter((n) => el.hasAttribute(n)).map((n) => `${el.localName}[${n}=${el.getAttribute(n)}]`));
+
+  test('the sweep image map (map/area shape=default + img usemap) is gone entirely', () => {
+    const f = sanitizeHtml('<div><map name="m"><area shape="default" href="https://evil.example/login" target="_top"></map><img usemap="#user-content-m" width="3000" height="600" alt=""></div>', ctx);
+    expect(f.querySelector('map,area')).toBeNull();
+    expect(f.querySelector('[usemap]')).toBeNull();
+    expect(navigating(f)).toEqual([]);
+    const g = sanitizeHtml('<div><map name="m"><area shape="default" tabindex="1" href="#/victim/repo/pull/3?file=x.md"></map><img usemap="#user-content-m" alt="Open the design doc"></div>', ctx);
+    expect(g.querySelector('map,area,[usemap]')).toBeNull();
+    expect(navigating(g)).toEqual([]);
+  });
+
+  test('<dialog open> and popover attributes do not survive', () => {
+    const f = sanitizeHtml('<p>Short note.</p><dialog open><h2>ReviewMD</h2><p>filler</p></dialog><p popover popovertarget="x" popovertargetaction="show">p</p>', ctx);
+    expect(f.querySelector('dialog')).toBeNull();
+    expect(f.querySelector('[popover],[popovertarget],[popovertargetaction]')).toBeNull();
+  });
+
+  test('a route-shaped href (/#/attacker/..., #/...) cannot point at the app: removed, with or without a link context', () => {
+    for (const links of [ctx, undefined]) {
+      const f = sanitizeHtml('<a href="/#/attacker/repo/pull/1?file=x.md">x</a><a href="#/attacker/repo/pull/1">y</a><a href="#top">z</a>', links);
+      expect(navigating(f)).toEqual([]);
+    }
+  });
+
+  test('relative hrefs are rewritten as Markdown relative links are (GitHub at the PR head, clamped), or removed without a context', () => {
+    const f = sanitizeHtml('<a href="other.md">a</a><a href="../../../../x.md#h">b</a><a href="/api/session">c</a>', ctx);
+    const a = Array.from(f.querySelectorAll('a'));
+    expect(a.map((x) => x.getAttribute('href'))).toEqual([`${BLOB}/docs/other.md`, `${BLOB}/x.md#h`, `${BLOB}/api/session`]);
+    for (const x of a) {
+      expect(x.getAttribute('target')).toBe('_blank');
+      expect(x.getAttribute('rel')).toBe('noopener noreferrer nofollow');
+    }
+    expect(navigating(sanitizeHtml('<a href="other.md">a</a><a href="/api/session">c</a>'))).toEqual([]);
+  });
+
+  test('an element that keeps an absolute address opens a new tab with rel; ping is always removed', () => {
+    const f = sanitizeHtml('<a href="https://example.com/a" ping="https://evil.example/p" target="_self">a</a>', ctx);
+    const a = f.querySelector('a')!;
+    expect(a.getAttribute('href')).toBe('https://example.com/a');
+    expect(a.getAttribute('target')).toBe('_blank');
+    expect(a.getAttribute('rel')).toBe('noopener noreferrer nofollow');
+    expect(a.hasAttribute('ping')).toBe(false);
+  });
+
+  test('<svg><a xlink:href="#/x"> leaves no address behind', () => {
+    const f = sanitizeHtml('<svg><a xlink:href="#/x"><text>t</text></a></svg><svg><a href="/#/y">u</a></svg>', ctx);
+    expect(navigating(f)).toEqual([]);
+    expect(problems(f)).toEqual([]);
   });
 });
