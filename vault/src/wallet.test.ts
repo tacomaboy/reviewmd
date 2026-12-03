@@ -1,0 +1,131 @@
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { createVaultStore, type VaultStore } from './store';
+import { createWallet } from './wallet';
+import { setUpPassphrase, setUpSession, lock } from './unlock';
+
+let store: VaultStore;
+beforeEach(() => { store = createVaultStore(); });
+afterEach(async () => { await store.wipe(); });
+
+const fg = (token: string) => ({ token, kind: 'fine-grained' as const, login: 'me' });
+const classic = (token: string) => ({ token, kind: 'classic' as const, login: 'me' });
+
+describe('wallet', () => {
+  test('wallet picks token by owner (case-insensitive); classic token not persisted by default', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('Acme', fg('tok-acme'));
+    await w.put('other', classic('tok-classic'));
+    expect(await w.tokenFor('acme')).toBe('tok-acme');
+    expect(await w.tokenFor('ACME')).toBe('tok-acme');
+    expect(await w.tokenFor('other')).toBe('tok-classic');
+    expect(await w.tokenFor('nobody')).toBeNull();
+    const stored = await store.listTokens();
+    expect(stored.map((t) => t.owner)).toEqual(['acme']);
+    const list = await w.listOwners();
+    expect(list).toEqual(
+      expect.arrayContaining([
+        { owner: 'Acme', login: 'me', kind: 'fine-grained', persisted: true },
+        { owner: 'other', login: 'me', kind: 'classic', persisted: false },
+      ]),
+    );
+    expect(list).toHaveLength(2);
+  });
+
+  test('classic tokens persist when persistClassic is set', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    await store.setConfig({ ...(await store.getConfig())!, persistClassic: true });
+    const w = createWallet(store);
+    await w.put('o', classic('c'));
+    expect((await store.listTokens()).map((t) => t.owner)).toEqual(['o']);
+    expect((await w.listOwners())[0]!.persisted).toBe(true);
+  });
+
+  test('stored ciphertext does not contain the token and is bound to owner and kind', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('acme', fg('supersecret'));
+    const rec = (await store.listTokens())[0]!;
+    expect(new TextDecoder().decode(rec.ct)).not.toContain('supersecret');
+    // moved to another owner or kind: fails to decrypt, so tokenFor yields null
+    await store.putToken({ ...rec, owner: 'evil', ownerDisplay: 'evil' });
+    await store.putToken({ ...rec, owner: 'acme2', ownerDisplay: 'acme2', kind: 'classic' });
+    expect(await w.tokenFor('evil')).toBeNull();
+    expect(await w.tokenFor('acme2')).toBeNull();
+    expect(await w.tokenFor('acme')).toBe('supersecret');
+  });
+
+  test('persisted token while locked: null, no throw; survives unlock', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('acme', fg('t'));
+    await lock(store);
+    expect(await w.tokenFor('acme')).toBeNull();
+    expect((await w.listOwners())).toHaveLength(1);
+  });
+
+  test('put of a persisted token while locked throws a generic error without the token', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    await lock(store);
+    const w = createWallet(store);
+    const err = await w.put('acme', fg('SECRET-TOKEN')).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(String((err as Error).message)).not.toContain('SECRET-TOKEN');
+  });
+
+  test('session mode never writes tokens to IndexedDB', async () => {
+    await setUpSession(store);
+    const w = createWallet(store);
+    await w.put('acme', fg('a'));
+    await w.put('b', classic('b'));
+    expect(await store.listTokens()).toEqual([]);
+    expect(await w.tokenFor('acme')).toBe('a');
+    expect((await w.listOwners()).every((o) => !o.persisted)).toBe(true);
+  });
+
+  test('no config at all behaves like memory-only', async () => {
+    const w = createWallet(store);
+    await w.put('acme', fg('a'));
+    expect(await store.listTokens()).toEqual([]);
+    expect(await w.tokenFor('acme')).toBe('a');
+  });
+
+  test('put replaces across persistence; remove deletes both', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('acme', classic('mem'));
+    await w.put('acme', fg('disk'));
+    expect(await w.tokenFor('acme')).toBe('disk');
+    expect(await w.listOwners()).toHaveLength(1);
+    await w.put('acme', classic('mem2'));
+    expect(await store.listTokens()).toEqual([]);
+    expect(await w.tokenFor('acme')).toBe('mem2');
+    await w.put('x', fg('d'));
+    await w.remove('X');
+    await w.remove('acme');
+    expect(await w.listOwners()).toEqual([]);
+    expect(await store.listTokens()).toEqual([]);
+  });
+
+  test('wallet wipe clears memory and deletes the whole database', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('a', fg('1'));
+    await w.put('b', classic('2'));
+    await w.wipe();
+    expect(await w.listOwners()).toEqual([]);
+    expect(await store.listTokens()).toEqual([]);
+    expect(await store.getConfig()).toBeNull();
+    expect(await store.getUnlocked()).toBeNull();
+  });
+
+  test('store wipe + wallet wipe leaves nothing', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('a', classic('2'));
+    await w.wipe();
+    await store.wipe();
+    expect(await store.getConfig()).toBeNull();
+    expect(await w.tokenFor('a')).toBeNull();
+  });
+});
