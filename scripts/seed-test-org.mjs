@@ -86,8 +86,9 @@ export function pickOwnerToken(env) {
 }
 
 /**
- * Throws unless a write to `path` stays inside the test org, the owner's own `rmd-own`, or the machine's fork of
- * `<org>/rmd-public` (only once `policy.forkOk()` says its parent was checked). Reads are never blocked.
+ * Throws unless a write to `path` stays inside the test org (including creating repos there with POST /orgs/<org>/repos),
+ * the owner's own `rmd-own`, or the machine's fork of `<org>/rmd-public` (only once `policy.forkOk()` says its parent
+ * was checked). Reads are never blocked.
  */
 export function assertWriteAllowed(method, path, { org, login, machine, forkOk }) {
   if (method === 'GET') return;
@@ -96,7 +97,9 @@ export function assertWriteAllowed(method, path, { org, login, machine, forkOk }
   const owner = m ? decodeURIComponent(m[1]).toLowerCase() : '';
   const repo = m ? decodeURIComponent(m[2]) : '';
   const same = (a, b) => !!b && a === b.toLowerCase();
-  if (m && (same(owner, org) || (repo === 'rmd-own' && same(owner, login)) || (repo === 'rmd-public' && same(owner, machine) && forkOk()))) return;
+  const orgRepos = /^\/orgs\/([^/]+)\/repos$/.exec(path);
+  if (method === 'POST' && orgRepos && same(decodeURIComponent(orgRepos[1]).toLowerCase(), org)) return;
+  if (m &&(same(owner, org) || (repo === 'rmd-own' && same(owner, login)) || (repo === 'rmd-public' && same(owner, machine) && forkOk()))) return;
   throw new Error(`The seed script will not write to ${m ? `${m[1]}/${m[2]}` : path}.`);
 }
 

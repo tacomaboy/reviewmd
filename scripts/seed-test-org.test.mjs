@@ -113,8 +113,45 @@ describe('seed with a stubbed fetch', () => {
   });
 });
 
+describe('seed creates the org repos (fix round 2, N1)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('a stubbed run gets past rmd-own, POSTs /orgs/<org>/repos for the org repos, and finishes', async () => {
+    const f = vi.fn(async (url, init) => {
+      const u = String(url);
+      const method = init.method;
+      if (method === 'GET' && u.endsWith('/user')) return reply(200, { login: 'alice' });
+      if (method === 'POST') return reply(201, { number: 1, default_branch: 'main' });
+      if (method === 'PUT') return reply(200, {});
+      if (u.includes('/git/ref/heads/main')) return reply(200, { object: { sha: 'abc' } });
+      if (u.includes('/git/ref/heads/')) return reply(404, { message: 'Not Found' });
+      if (u.includes('/pulls?state=open')) return reply(200, []);
+      return reply(404, { message: 'Not Found' });
+    });
+    vi.stubGlobal('fetch', f);
+    const made = await seed({ org: 'o', ownerUser: 'alice', machine: null, ownerToken: 'tok', machineToken: null, log: () => {} });
+    const posts = f.mock.calls.filter(([, init]) => init.method === 'POST').map(([url]) => String(url));
+    expect(posts).toContain('https://api.github.com/user/repos');
+    expect(posts).toContain('https://api.github.com/orgs/o/repos');
+    expect(posts.indexOf('https://api.github.com/orgs/o/repos')).toBeGreaterThan(posts.indexOf('https://api.github.com/user/repos'));
+    expect(made).toContain('o/rmd-org#1');
+  });
+});
+
 describe('assertWriteAllowed (M1)', () => {
   const policy = { org: 'the-org', login: 'jane', machine: 'bot', forkOk: () => false };
+  test('POST /orgs/<target org>/repos passes, with the org name in any case', () => {
+    expect(() => assertWriteAllowed('POST', '/orgs/the-org/repos', policy)).not.toThrow();
+    expect(() => assertWriteAllowed('POST', '/orgs/The-Org/repos', policy)).not.toThrow();
+  });
+  test('other org repo creation, an empty org, and every other /orgs/ path are refused', () => {
+    expect(() => assertWriteAllowed('POST', '/orgs/other/repos', policy)).toThrow(/will not write to \/orgs\/other\/repos/);
+    expect(() => assertWriteAllowed('POST', '/orgs//repos', policy)).toThrow(/will not write/);
+    expect(() => assertWriteAllowed('POST', '/orgs//repos', { ...policy, org: '' })).toThrow(/will not write/);
+    expect(() => assertWriteAllowed('POST', '/orgs/the-org/teams', policy)).toThrow(/will not write/);
+    expect(() => assertWriteAllowed('PATCH', '/orgs/the-org', policy)).toThrow(/will not write/);
+    expect(() => assertWriteAllowed('PUT', '/orgs/the-org/repos', policy)).toThrow(/will not write/);
+  });
   test('reads are never blocked', () => {
     expect(() => assertWriteAllowed('GET', '/repos/anyone/anything', policy)).not.toThrow();
   });
