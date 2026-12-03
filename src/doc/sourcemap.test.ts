@@ -1,12 +1,9 @@
-/// <reference types="node" />
 import { beforeAll, describe, expect, test } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
 import { buildSourceMap, lineToPos, locateQuote, posToLine, type BlockRange } from './sourcemap';
 import { createDocParser } from './renderer/schema';
-
-const CORPUS = new URL('../../test/corpus/markdown/', import.meta.url);
+import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
 let parse: (markdown: string) => PmNode;
 
 beforeAll(async () => {
@@ -27,7 +24,7 @@ function walk(blocks: BlockRange[], fn: (b: BlockRange) => void) {
   }
 }
 
-const corpusFiles = readdirSync(CORPUS).filter((f) => f.endsWith('.md'));
+const corpusFiles = corpusNames();
 
 function checkNoOverlap(blocks: BlockRange[]) {
   for (let i = 0; i < blocks.length; i++) {
@@ -67,19 +64,25 @@ describe('document parser (schema)', () => {
   test('a plain blockquote that is not an alert stays a blockquote', () => {
     expect(parse('> [!UNKNOWN]\n> hi\n').child(0).type.name).toBe('blockquote');
   });
+
+  test('an alert marker with text after it on the same line is a plain block quote, as on GitHub', () => {
+    expect(parse('> [!NOTE] text on the same line\n> more\n').child(0).type.name).toBe('blockquote');
+    expect(parse('> [!NOTE]\n> text\n').child(0).type.name).toBe('alert');
+    expect(parse('> [!warning]  \n> text\n').child(0).attrs.kind).toBe('warning');
+  });
 });
 
 describe('buildSourceMap', () => {
   test('every corpus doc maps 1:1 or reports coarse; no block ranges overlap', () => {
     expect(corpusFiles.length).toBeGreaterThanOrEqual(20);
-    let mapped = 0;
+    const coarse: string[] = [];
     for (const f of corpusFiles) {
-      const { map, root, doc, info } = build(readFileSync(new URL(f, CORPUS)).toString('utf8'));
+      const { map, root, doc, info } = build(corpusText(f));
       if (map.coarse) {
         expect(map.blocks).toEqual([]);
+        coarse.push(f);
         continue;
       }
-      mapped++;
       expect(map.blocks.length, f).toBe(root.children.length);
       expect(map.blocks.length, f).toBe(doc.childCount);
       checkNoOverlap(map.blocks);
@@ -88,11 +91,43 @@ describe('buildSourceMap', () => {
         expect(b.startLine, f).toBeGreaterThanOrEqual(1);
       });
     }
-    expect(mapped).toBeGreaterThanOrEqual(corpusFiles.length - 6);
+    // 20 loses its link definitions in the editor (Milkdown drops them); 21 is CR-only. A third coarse file is a regression.
+    expect(coarse).toEqual(['20-mixed-everything.md', '21-cr-only.md']);
+  });
+
+  test('the kitchen sink without link definitions maps block for block (setext headings, nested quote, image, rules)', () => {
+    const { map, root, info } = build(corpusText('24-mixed-everything-no-definitions.md'));
+    expect(map.coarse).toBe(false);
+    expect(root.children.map((c) => c.type)).toEqual(['heading', 'heading', 'heading', 'paragraph', 'thematicBreak', 'thematicBreak', 'blockquote', 'list', 'table']);
+    expect(map.blocks.map((b) => [b.startLine, b.endLine])).toEqual([[1, 1], [3, 4], [6, 7], [9, 10], [12, 12], [14, 14], [16, 21], [23, 25], [27, 30]]);
+    expect(info.text.slice(map.blocks[1].from, map.blocks[1].to)).toBe('A setext heading\n================');
+    // The quote holds a paragraph, a nested quote and a closing paragraph, and the nested quote has its own children.
+    const quote = map.blocks[6];
+    expect(quote.children?.map((c) => [c.startLine, c.endLine])).toEqual([[16, 16], [18, 19], [21, 21]]);
+    expect(quote.children![1].children?.length).toBe(1);
+    expect(map.blocks[7].children?.map((c) => c.startLine)).toEqual([23, 24, 25]);
+    expect(map.blocks[8].children?.map((c) => c.startLine)).toEqual([27, 29, 30]);
+  });
+
+  test('a top-level drop plus add with equal counts is coarse, never a wrong map', () => {
+    const info = analyzeSource('# H\n\npara\n');
+    const root = parseMdast(info.text);
+    const swapped = parse('para\n\n# H\n');
+    expect(swapped.childCount).toBe(root.children.length);
+    expect(buildSourceMap(info, root, swapped).coarse).toBe(true);
+  });
+
+  test('a child whose type does not match its source gets no child ranges', () => {
+    const info = analyzeSource('> a\n>\n> b\n');
+    const root = parseMdast(info.text);
+    expect(buildSourceMap(info, root, parse('> a\n>\n> b\n')).blocks[0].children?.length).toBe(2);
+    const mismatched = buildSourceMap(info, root, parse('> # a\n>\n> b\n'));
+    expect(mismatched.coarse).toBe(false);
+    expect(mismatched.blocks[0].children).toBeUndefined();
   });
 
   test('CR-only files are coarse', () => {
-    const { map } = build(readFileSync(new URL('21-cr-only.md', CORPUS)).toString('utf8'));
+    const { map } = build(corpusText('21-cr-only.md'));
     expect(map.coarse).toBe(true);
   });
 
@@ -129,7 +164,7 @@ describe('buildSourceMap', () => {
 
   test('lineToPos/posToLine round-trip on block starts for every corpus doc', () => {
     for (const f of corpusFiles) {
-      const { map, doc } = build(readFileSync(new URL(f, CORPUS)).toString('utf8'));
+      const { map, doc } = build(corpusText(f));
       walk(map.blocks, (b) => {
         const pos = lineToPos(map, doc, b.startLine);
         expect(pos, f).not.toBeNull();
@@ -150,9 +185,24 @@ describe('buildSourceMap', () => {
     expect(posToLine(map, -1)).toBeNull();
   });
 
+  test('a blank line between blocks maps to the start of the next block, and a trailing blank line to the end of the last block', () => {
+    const { map, doc, info } = build('first\n\nsecond\n\n\n');
+    expect(info.lineCount).toBe(5);
+    expect(map.blocks.map((b) => b.startLine)).toEqual([1, 3]);
+    expect(lineToPos(map, doc, 2)).toBe(map.blocks[1].pmPos);
+    // lines 4 and 5 come after the last block: its end
+    const end = map.blocks[1].pmPos + map.blocks[1].pmSize;
+    expect(lineToPos(map, doc, 4)).toBe(end);
+    expect(lineToPos(map, doc, 5)).toBe(end);
+    expect(lineToPos(map, doc, 6)).toBeNull();
+    // a leading blank line goes to the first block
+    const lead = build('\n\nonly\n');
+    expect(lineToPos(lead.map, lead.doc, 1)).toBe(lead.map.blocks[0].pmPos);
+  });
+
   test('analysing and mapping the largest corpus doc stays under 200 ms', () => {
-    const f = corpusFiles.map((n) => ({ n, s: readFileSync(new URL(n, CORPUS)).length })).sort((a, b) => b.s - a.s)[0].n;
-    const text = readFileSync(new URL(f, CORPUS)).toString('utf8');
+    const f = corpusFiles.map((n) => ({ n, s: corpusText(n).length })).sort((a, b) => b.s - a.s)[0].n;
+    const text = corpusText(f);
     parse(text); // warm up
     const t0 = performance.now();
     const info = analyzeSource(text);
@@ -181,8 +231,8 @@ describe('locateQuote', () => {
     // quote lives on line 3, anchored at line 5 (wrapped para starts at 5)
     const r = locateQuote(doc, map, 5, q('repeated word'))!;
     expect(doc.textBetween(r.from, r.to)).toBe('repeated word');
-    // "beta": line 6 holds one; asked from line 7... nearest wins over line 1 and 3 ones
-    const near = locateQuote(doc, map, 6, q('beta'))!;
+    // "beta" is on lines 1, 3 and 6; asked from line 7, the one on line 6 is nearest
+    const near = locateQuote(doc, map, 7, q('beta'))!;
     expect(doc.textBetween(near.from - 10, near.to)).toContain('with beta');
   });
 
@@ -206,5 +256,67 @@ describe('locateQuote', () => {
     const r = locateQuote(doc, map, 1, q('bold phrase inside'))!;
     expect(doc.textBetween(r.from, r.to)).toBe('bold phrase inside');
   });
-});
 
+  // A hard-wrapped paragraph of 20 lines with the phrase on its first and its 18th line.
+  const wrapped = Array.from({ length: 20 }, (_, i) => (i === 0 || i === 17 ? `line ${i + 1} mentions the request here` : `line ${i + 1} is filler text`)).join('\n') + '\n';
+
+  test('long wrapped paragraph: the occurrence on the asked line wins, not the first in the block', () => {
+    const { map, doc } = build(wrapped);
+    const text = doc.child(0).textContent;
+    const at18 = 1 + text.lastIndexOf('the request');
+    const at1 = 1 + text.indexOf('the request');
+    expect(at18).not.toBe(at1);
+    expect(locateQuote(doc, map, 18, q('the request'))).toEqual({ from: at18, to: at18 + 'the request'.length });
+    expect(locateQuote(doc, map, 1, q('the request'))).toEqual({ from: at1, to: at1 + 'the request'.length });
+    // from line 16 only the line-18 one is inside the window, and line 1 is far outside it
+    expect(locateQuote(doc, map, 16, q('the request'))).toEqual({ from: at18, to: at18 + 'the request'.length });
+    // line 10 is more than 5 lines from both
+    expect(locateQuote(doc, map, 10, q('the request'))).toBeNull();
+  });
+
+  test('long code block: a match far down inside a block that starts in the window is refused; a near one is found', () => {
+    const body = Array.from({ length: 40 }, (_, i) => (i === 36 ? 'const needle = 1;' : `const v${i} = ${i};`)).join('\n');
+    const { map, doc } = build(`intro\n\n\`\`\`ts\n${body}\n\`\`\`\n`);
+    // fence on line 3, so code line i (0-based) is source line 4 + i; "needle" is on source line 40
+    expect(map.blocks[1].startLine).toBe(3);
+    expect(locateQuote(doc, map, 3, q('needle'))).toBeNull();
+    expect(locateQuote(doc, map, 1, q('needle'))).toBeNull();
+    const r = locateQuote(doc, map, 38, q('needle'))!;
+    expect(doc.textBetween(r.from, r.to)).toBe('needle');
+    expect(locateQuote(doc, map, 50, q('needle'))).toBeNull();
+    const near = locateQuote(doc, map, 5, q('v1 '))!;
+    expect(doc.textBetween(near.from - 6, near.to)).toBe('const v1 ');
+  });
+
+  test('table rows are located by their own line', () => {
+    const rows = Array.from({ length: 30 }, (_, i) => `| r${i} | ${i === 3 || i === 27 ? 'dup' : 'x'} |`).join('\n');
+    const { map, doc } = build(`| a | b |\n|---|---|\n${rows}\n`);
+    // row i is on source line 3 + i: "dup" is on lines 6 and 30
+    const r = locateQuote(doc, map, 30, q('dup'))!;
+    expect(doc.textBetween(r.from - 12, r.to)).toContain('r27');
+    expect(locateQuote(doc, map, 17, q('dup'))).toBeNull();
+  });
+
+  test('a true tie between equally near, equally scored matches returns null', () => {
+    const { map, doc } = build('alpha target\n\nbeta target\n');
+    expect(locateQuote(doc, map, 2, q('target'))).toBeNull();
+    // the prefix breaks the tie
+    const r = locateQuote(doc, map, 2, q('target', 'beta '))!;
+    expect(doc.textBetween(r.from - 5, r.to)).toBe('beta target');
+    // being nearer breaks the tie too
+    const near = locateQuote(doc, map, 3, q('target'))!;
+    expect(doc.textBetween(near.from - 5, near.to)).toBe('beta target');
+  });
+
+  test('does not match inside a surrogate pair or in front of a combining mark', () => {
+    const { map, doc } = build('café and café and é e\n\nemoji \u{1F600} here\n');
+    // the only "cafe" is the one followed by a combining acute accent, so it is not a match
+    expect(locateQuote(doc, map, 1, q('cafe'))).toBeNull();
+    const e = locateQuote(doc, map, 1, q('e', ' ', ''))!;
+    expect(doc.textBetween(e.from - 2, e.to)).toBe('́ e');
+    expect(locateQuote(doc, map, 3, q('\ud83d'))).toBeNull();
+    expect(locateQuote(doc, map, 3, q('\ude00'))).toBeNull();
+    const whole = locateQuote(doc, map, 3, q('\u{1F600}'))!;
+    expect(doc.textBetween(whole.from, whole.to)).toBe('\u{1F600}');
+  });
+});

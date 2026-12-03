@@ -49,5 +49,8 @@
     "vite": "8.4.1",
     "vitest": "5.1.2",
     "wrangler": "4.170.0"
+  },
+  "overrides": {
+    "katex": "0.19.1"
   }
 }

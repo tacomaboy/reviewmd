@@ -1,9 +1,13 @@
-/// <reference types="node" />
 import { describe, expect, test } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
 import { analyzeSource, parseMdast } from './source';
+import { corpusBytes, corpusNames, corpusText } from '../../test/support/corpus.mjs';
 
-const CORPUS = new URL('../../test/corpus/markdown/', import.meta.url);
+function hasBytes(haystack: Uint8Array, needle: number[]): boolean {
+  for (let i = 0; i + needle.length <= haystack.length; i++) {
+    if (needle.every((b, j) => haystack[i + j] === b)) return true;
+  }
+  return false;
+}
 
 describe('analyzeSource', () => {
   test('plain LF text', () => {
@@ -48,39 +52,44 @@ describe('analyzeSource', () => {
   });
 
   test('line numbers match GitHub for CRLF/BOM/mixed/CR (corpus bytes)', () => {
-    const crlf = readFileSync(new URL('03-crlf-runbook.md', CORPUS)).toString('utf8');
+    const crlf = corpusText('03-crlf-runbook.md');
     const info = analyzeSource(crlf);
     const lines = crlf.split('\n');
     expect(info.eol).toBe('crlf');
     const seventh = info.text.slice(info.lineStarts[6], info.lineStarts[7] ?? info.text.length);
     expect(seventh).toBe(lines[6] + (lines.length > 7 ? '\n' : ''));
 
-    const bom = analyzeSource(readFileSync(new URL('04-bom-readme.md', CORPUS)).toString('utf8'));
+    const bomText = corpusText('04-bom-readme.md');
+    expect(bomText.charCodeAt(0)).toBe(0xfeff);
+    const bom = analyzeSource(bomText);
     expect(bom.bom).toBe(true);
-    expect(bom.text.startsWith('\uFEFF')).toBe(false);
-    expect(bom.lineStarts[0]).toBe(0);
+    expect(bom.text).toBe(bomText.slice(1));
+    // Line 2 starts right after the first newline; with the mark gone that offset is one less than in the stored text.
+    const firstNewline = bomText.indexOf('\n');
+    expect(bom.lineStarts[1]).toBe(firstNewline);
+    expect(bom.text.slice(0, bom.lineStarts[1])).toBe(bomText.slice(1, firstNewline + 1));
 
-    const cr = analyzeSource(readFileSync(new URL('21-cr-only.md', CORPUS)).toString('utf8'));
+    const cr = analyzeSource(corpusText('21-cr-only.md'));
     expect(cr.eol).toBe('cr');
     expect(cr.lineCount).toBe(1);
 
-    const mixed = analyzeSource(readFileSync(new URL('22-mixed-eol.md', CORPUS)).toString('utf8'));
+    const mixed = analyzeSource(corpusText('22-mixed-eol.md'));
     expect(mixed.eol).toBe('mixed');
   });
 });
 
 describe('corpus bytes survive checkout (.gitattributes test/corpus/** -text)', () => {
   test('the CRLF fixture keeps its \\r\\n bytes and the BOM fixture its EF BB BF', () => {
-    const crlf = readFileSync(new URL('03-crlf-runbook.md', CORPUS));
-    expect(crlf.includes(Buffer.from('\r\n'))).toBe(true);
-    expect(crlf.toString('latin1').replace(/\r\n/g, '').includes('\n')).toBe(false);
-    const bom = readFileSync(new URL('04-bom-readme.md', CORPUS));
-    expect([...bom.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
-    expect(readFileSync(new URL('21-cr-only.md', CORPUS)).includes(Buffer.from('\n'))).toBe(false);
+    const crlf = corpusBytes('03-crlf-runbook.md');
+    expect(hasBytes(crlf, [0x0d, 0x0a])).toBe(true);
+    // Every LF byte is preceded by a CR byte.
+    expect(crlf.every((b, i) => b !== 0x0a || crlf[i - 1] === 0x0d)).toBe(true);
+    expect([...corpusBytes('04-bom-readme.md').subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(corpusBytes('21-cr-only.md').includes(0x0a)).toBe(false);
   });
 
   test('the corpus has at least 20 documents', () => {
-    expect(readdirSync(CORPUS).filter((f) => f.endsWith('.md')).length).toBeGreaterThanOrEqual(20);
+    expect(corpusNames().length).toBeGreaterThanOrEqual(20);
   });
 });
 

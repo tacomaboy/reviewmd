@@ -16,7 +16,8 @@ type AnyNode = { type: string; value?: string; lang?: string | null; children?: 
 
 export const ALERT_KINDS = ['note', 'tip', 'important', 'warning', 'caution'] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
-const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n)?/i;
+// The marker must end its line (or the paragraph): GitHub renders `> [!NOTE] text` as a plain block quote.
+const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n|$)/i;
 // Containers whose children are blocks: an HTML node directly inside one is a block, not inline HTML.
 const FLOW_PARENTS = new Set(['root', 'blockquote', 'listItem', 'footnoteDefinition']);
 
@@ -132,23 +133,11 @@ export const alertSchema = $nodeSchema('alert', () => ({
 
 const customNodes: MilkdownPlugin[] = [frontMatterSchema, htmlBlockSchema, mermaidSchema, mathBlockSchema, alertSchema].flat();
 
-// Milkdown's timers signal through the global addEventListener/dispatchEvent. Browsers and Web Workers have them;
-// plain Node (tests, scripts) does not, so give it an EventTarget to use.
-function ensureGlobalEvents() {
-  const g = globalThis as unknown as Record<string, unknown>;
-  if (typeof g.dispatchEvent === 'function') return;
-  const target = new EventTarget();
-  g.addEventListener = target.addEventListener.bind(target);
-  g.removeEventListener = target.removeEventListener.bind(target);
-  g.dispatchEvent = target.dispatchEvent.bind(target);
-}
-
 /**
  * Builds the Markdown to ProseMirror parser without an editor: the same plugins an Editor would load, run on a bare
  * context. Nothing here touches the DOM.
  */
 export async function createDocParser(): Promise<(markdown: string) => PmNode> {
-  ensureGlobalEvents();
   const ctx = new Ctx(new Container(), new Clock());
   const remarkSetup = config((c) => {
     c.update(remarkPluginsCtx, (list) => [

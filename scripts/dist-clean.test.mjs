@@ -27,3 +27,15 @@ describe('dist/ holds no mock GitHub', () => {
     expect(hits).toEqual([]);
   });
 });
+
+// R88: katex is only used by micromark-extension-math's HTML extension, which ReviewMD does not ship.
+describe('dist/ holds no katex', () => {
+  const built = existsSync(DIST);
+  test.skipIf(!built)('no file in dist/ mentions katex', () => {
+    const hits = [];
+    for (const f of files(DIST)) {
+      if (/katex/i.test(readFileSync(f, 'utf8'))) hits.push(f);
+    }
+    expect(hits).toEqual([]);
+  });
+});
