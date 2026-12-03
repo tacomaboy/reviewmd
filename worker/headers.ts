@@ -4,7 +4,7 @@ export function apiError(status: number, code: string, message: string, requestI
 }
 
 /**
- * Rebuilds the headers of every /api response. Only Set-Cookie and Location survive from the input,
+ * Rebuilds the headers of every /api response. Only Set-Cookie, Location and our own X-RMD-Raw survive from the input,
  * and no CORS header is ever added: the API is same-origin only.
  */
 export function withApiHeaders(res: Response): Response {
@@ -16,6 +16,8 @@ export function withApiHeaders(res: Response): Response {
   h.set('X-Content-Type-Options', 'nosniff');
   h.set('Cache-Control', 'no-store');
   h.set('Referrer-Policy', 'no-referrer');
+  // Ours, set by the proxy on a stream op's passed-through body; the app then runs `decode` itself.
+  if (res.headers.get('x-rmd-raw') === '1') h.set('X-RMD-Raw', '1');
   for (const c of res.headers.getSetCookie()) h.append('Set-Cookie', c);
   const loc = res.headers.get('location');
   if (loc) h.set('Location', loc);
