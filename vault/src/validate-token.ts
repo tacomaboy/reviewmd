@@ -68,7 +68,7 @@ export async function validateToken(token: string, pr: PrRef | null, fetchFn: ty
     appMode: false,
   });
 
-  const verdict = (e: GatewayError, onForbidden: 'no_access_to_pr' | 'unreachable'): ValidateResult => {
+  const verdict = (e: GatewayError, onForbidden: 'no_access_to_pr' | 'unreachable' | 'rejected'): ValidateResult => {
     if (e.code === 'unauthorized') return { ok: false, reason: 'rejected' };
     if (approvalSeen && (e.code === 'forbidden' || e.code === 'not_installed' || e.code === 'not_found')) return { ok: false, reason: 'org_approval_pending' };
     if (e.code === 'not_found') return { ok: false, reason: onForbidden };
@@ -77,7 +77,11 @@ export async function validateToken(token: string, pr: PrRef | null, fetchFn: ty
   };
 
   const viewer: OpResult<'getViewer'> = await executor.call({ op: 'getViewer', pr: pr ?? NO_PR, vars: {} });
-  if (!viewer.ok) return verdict(viewer.error, 'unreachable');
+  if (!viewer.ok) {
+    // GitHub refusing the key itself (403) is a verdict on the key, not a connection problem; only network and upstream failures are "unreachable".
+    if (viewer.error.code === 'forbidden' || viewer.error.code === 'not_installed') return verdict(viewer.error, 'rejected');
+    return verdict(viewer.error, 'unreachable');
+  }
   if (pr) {
     const res = await executor.call({ op: 'getPullRequest', pr, vars: {} });
     if (!res.ok) return verdict(res.error, 'no_access_to_pr');
@@ -85,7 +89,10 @@ export async function validateToken(token: string, pr: PrRef | null, fetchFn: ty
   return { ok: true, login: viewer.data.login, kind };
 }
 
-/** GitHub's pre-filled "new fine-grained key" page. Comment-only needs to read files, not change them. */
+/**
+ * GitHub's pre-filled "new fine-grained key" page. Comment-only needs to read files, not change them.
+ * `repo` is accepted to match the planned signature and is deliberately unused: the page targets the owner, not one repository.
+ */
 export function tokenTemplateUrl(o: { owner: string; repo?: string; commentOnly: boolean }): string {
   const q = new URLSearchParams({
     name: 'ReviewMD',

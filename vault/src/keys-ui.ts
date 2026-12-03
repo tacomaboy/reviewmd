@@ -2,6 +2,7 @@
 // Every string that came from outside (owner, login) goes in through textContent. Nothing here logs, alerts or
 // renders a key or passphrase, and the inputs are emptied the moment a form is submitted.
 import { isValidOwner } from '../../shared/vault-protocol';
+import type { PrRef } from '../../shared/gateway/types';
 import type { PrfProvider } from './prf';
 import { PrfUnsupportedError } from './prf';
 import type { VaultConfig, VaultStore } from './store';
@@ -16,6 +17,7 @@ export type ChannelMessage =
   | { type: 'locked' }
   | { type: 'unlocked' }
   | { type: 'keysChanged' }
+  | { type: 'memSync' }
   | { type: 'memRemove'; owner: string }
   | { type: 'memToken'; owner: string; login: string; kind: 'fine-grained' | 'classic'; token: string };
 
@@ -25,7 +27,9 @@ export type KeysUiDeps = {
   prf: PrfProvider;
   fetch: typeof fetch;
   post(msg: ChannelMessage): void;
-  /** `location.hash`. Only `from=app` and a well-formed `owner` are read from it. */
+  /** Every message other vault pages put on the channel, as received (`event.data`). */
+  listen(cb: (data: unknown) => void): void;
+  /** `location.hash`. Only `from=app`, a well-formed `owner` and a well-formed `pr` are read from it. */
   hash: string;
   close(): void;
 };
@@ -33,10 +37,42 @@ export type KeysUiDeps = {
 export const MIN_PASSPHRASE_CHARS = 12;
 
 /** The hash only pre-fills and says who opened the page. It is never trusted for anything else. */
-export function parseHash(hash: string): { fromApp: boolean; owner: string | null } {
+export function parseHash(hash: string): { fromApp: boolean; owner: string | null; pr: PrRef | null } {
   const p = new URLSearchParams(hash.replace(/^#/, ''));
   const owner = p.get('owner');
-  return { fromApp: p.get('from') === 'app', owner: isValidOwner(owner) ? owner : null };
+  return { fromApp: p.get('from') === 'app', owner: isValidOwner(owner) ? owner : null, pr: parsePrParam(p.get('pr')) };
+}
+
+const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+const PR_NUMBER = /^[1-9][0-9]*$/;
+/** `pr=<owner>/<repo>/<number>`, strictly: GitHub's owner rule, the repo name rule, a positive safe integer. Anything else is absent. */
+export function parsePrParam(value: string | null): PrRef | null {
+  if (value === null) return null;
+  const parts = value.split('/');
+  if (parts.length !== 3) return null;
+  const [owner, repo, num] = parts as [string, string, string];
+  if (!isValidOwner(owner) || !REPO_NAME.test(repo) || repo === '.' || repo === '..' || !PR_NUMBER.test(num)) return null;
+  const number = Number(num);
+  return Number.isSafeInteger(number) && number > 0 ? { owner, repo, number } : null;
+}
+
+/** Shown when the page could not even start. Plain text only. */
+export function showStartFailure(root: HTMLElement): void {
+  root.textContent = 'The key vault could not start. Reload the page to try again.';
+}
+
+const MEM_KINDS = ['fine-grained', 'classic'];
+type MemKey = { owner: string; login: string; kind: 'fine-grained' | 'classic' };
+
+/** A `memToken` reply, reduced to what the list needs. The token is checked for shape and never bound to anything. */
+function memKeyOf(d: unknown): MemKey | null {
+  if (typeof d !== 'object' || d === null || Array.isArray(d)) return null;
+  const keys = Object.keys(d);
+  if (keys.length !== 5 || !['type', 'owner', 'login', 'kind', 'token'].every((k) => keys.includes(k))) return null;
+  const { type, owner, login, kind } = d as Record<string, unknown>;
+  const tokenOk = typeof (d as Record<string, unknown>)['token'] === 'string' && ((d as Record<string, string>)['token'] as string).length >= 1 && ((d as Record<string, string>)['token'] as string).length <= 1024;
+  if (type !== 'memToken' || !tokenOk || !isValidOwner(owner) || typeof login !== 'string' || login.length > 100 || typeof kind !== 'string' || !MEM_KINDS.includes(kind)) return null;
+  return { owner, login, kind: kind as MemKey['kind'] };
 }
 
 const UNLOCK_COPY: Record<string, string> = {
@@ -85,8 +121,13 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
   const { store, wallet, prf, post } = deps;
   const opened = parseHash(deps.hash);
   let busy = false;
+  let closeDialog: (() => void) | null = null;
+  const memKeys = new Map<string, MemKey>(); // keys other pages hold in memory only; never the token
+  let refreshOwners: (() => Promise<void>) | null = null;
 
   const screen = (...kids: Child[]) => {
+    closeDialog?.(); // a screen change drops an open dialog, so settle it as "no"
+    refreshOwners = null;
     root.replaceChildren(h('main', {}, h('h1', {}, 'ReviewMD keys'), ...kids));
   };
   const note = (kind: 'error' | 'info', msg: string) => h('p', { role: kind === 'error' ? 'alert' : 'status', 'data-role': 'message', class: kind }, msg);
@@ -96,21 +137,31 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     where?.insertBefore(note(kind, msg), where.children[1] ?? null);
   };
 
-  /** In-page dialog. `window.confirm` is not used: it can be blocked and cannot be styled or tested. */
+  /** In-page dialog. `window.confirm` is not used: it can be blocked and cannot be styled or tested. Only one at a time, and modal. */
   function askConfirm(message: string, yes: string): Promise<boolean> {
+    if (closeDialog) return Promise.resolve(false);
     return new Promise((resolve) => {
       const dialog = h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Please confirm' }, h('p', {}, message), button(yes, 'confirm-yes'), button('No, keep things as they are', 'confirm-no'));
-      const finish = (v: boolean) => { dialog.remove(); resolve(v); };
+      const disabledHere = [...root.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input')].filter((el) => !el.disabled);
+      for (const el of disabledHere) el.disabled = true;
+      const finish = (v: boolean) => {
+        closeDialog = null;
+        for (const el of disabledHere) el.disabled = false;
+        dialog.remove();
+        resolve(v);
+      };
+      closeDialog = () => finish(false);
       dialog.querySelector('[data-act="confirm-yes"]')!.addEventListener('click', () => finish(true));
       dialog.querySelector('[data-act="confirm-no"]')!.addEventListener('click', () => finish(false));
       root.append(dialog);
     });
   }
 
+  /** Runs one action at a time. Whatever goes wrong is shown in plain words; nothing becomes an unhandled rejection. */
   const guard = async (fn: () => Promise<void>) => {
     if (busy) return;
     busy = true;
-    try { await fn(); } finally { busy = false; }
+    try { await fn(); } catch (e) { setNote('error', errorCopy(e)); } finally { busy = false; }
   };
 
   const hasUnlockedVault = async (cfg: VaultConfig) => cfg.mode === 'session' || (await store.getUnlocked()) !== null;
@@ -135,6 +186,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
         if (!(e instanceof WipeBlockedError)) { setNote('error', errorCopy(e)); return; }
         blocked = true;
       }
+      memKeys.clear();
       post({ type: 'locked' }); // the frames drop their memory copies either way
       post({ type: 'keysChanged' });
       if (blocked) {
@@ -176,7 +228,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     const syncPassBox = () => { if (chosen() === 'passphrase') passBox.removeAttribute('hidden'); else passBox.setAttribute('hidden', ''); };
     syncPassBox();
     form.addEventListener('change', syncPassBox);
-    form.querySelector('[data-act="cancel"]')?.addEventListener('click', () => { void route(); });
+    form.querySelector('[data-act="cancel"]')?.addEventListener('click', () => { void guard(route); });
 
     form.addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -208,6 +260,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
         }
         if (hasKeys) {
           wallet.forgetMemoryTokens();
+          memKeys.clear();
           post({ type: 'locked' });
         }
         if (mode !== 'session') post({ type: 'unlocked' });
@@ -255,7 +308,8 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
 
   const KIND_COPY = { 'fine-grained': 'fine-grained key', classic: 'older-style key' } as const;
 
-  function ownerRow(k: OwnerKey): HTMLElement {
+  type Row = Pick<OwnerKey, 'owner' | 'login' | 'kind' | 'persisted'>;
+  function ownerRow(k: Row): HTMLElement {
     return h('li', {},
       h('strong', {}, k.owner),
       ' — ',
@@ -265,14 +319,14 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
   }
 
   async function showMain(cfg: VaultConfig): Promise<void> {
-    const owners = await wallet.listOwners();
     const ownerInput = h('input', { type: 'text', name: 'owner', autocomplete: 'off', spellcheck: 'false', maxlength: '39' });
     if (opened.owner) ownerInput.value = opened.owner;
-    const keyInput = h('input', { type: 'password', name: 'key', autocomplete: 'off', spellcheck: 'false' });
+    // The key is not in a <form> and says it is not a login: browsers must not offer to save it.
+    const keyInput = h('input', { type: 'password', name: 'key', autocomplete: 'one-time-code', spellcheck: 'false', 'data-1p-ignore': 'true', 'data-lpignore': 'true', 'data-bwignore': 'true', 'data-form-type': 'other' });
     const classic = h('input', { type: 'checkbox', name: 'classic' });
     const commentOnly = h('input', { type: 'checkbox', name: 'commentOnly' });
     const links = h('p', { 'data-role': 'template-links' });
-    const form = h('form', { 'data-form': 'add-key' },
+    const form = h('div', { 'data-form': 'add-key' },
       h('h2', {}, 'Add a key'),
       h('p', {}, 'A key lets ReviewMD read and comment on pull requests in one GitHub account or organization. It stays in this browser and is only ever sent to GitHub.'),
       label('GitHub user or organization', ownerInput),
@@ -280,7 +334,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
       label('Your key', keyInput),
       h('label', { class: 'check' }, commentOnly, h('span', {}, 'I only want to leave comments, not change files')),
       h('label', { class: 'check' }, classic, h('span', {}, 'Allow an older-style key (wider access, less safe)')),
-      submitButton('Check and save key'),
+      button('Check and save key', 'add-key'),
     );
 
     const updateLinks = () => {
@@ -293,44 +347,59 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     ownerInput.addEventListener('input', updateLinks);
     commentOnly.addEventListener('change', updateLinks);
 
+    const ownerList = h('div', { 'data-role': 'owner-list' });
     screen(
       h('p', { 'data-role': 'mode' }, cfg.mode === 'passkey' ? 'Keys are remembered with a passkey.' : cfg.mode === 'passphrase' ? 'Keys are remembered with a passphrase.' : 'Keys are kept for this session only.'),
       h('h2', {}, 'Your keys'),
-      owners.length === 0 ? h('p', {}, 'No keys yet.') : h('ul', { 'data-role': 'owners' }, ...owners.map(ownerRow)),
+      ownerList,
       form,
       h('div', { class: 'actions' }, button('Lock', 'lock'), button('Change how keys are remembered', 'change-storage'), signOutButton()),
     );
     wireSignOut();
 
-    root.querySelectorAll<HTMLButtonElement>('[data-act="remove"]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const owner = b.getAttribute('data-owner')!;
-        void guard(async () => {
-          await wallet.remove(owner);
-          post({ type: 'memRemove', owner });
-          post({ type: 'keysChanged' });
-          await showMain(cfg);
+    /** Saved keys plus the memory-only keys the frames hold, one row per owner (saved wins). */
+    const renderOwners = async () => {
+      const stored = await wallet.listOwners();
+      const seen = new Set(stored.map((k) => k.owner.toLowerCase()));
+      const rows: Row[] = [...stored, ...[...memKeys.values()].filter((m) => !seen.has(m.owner.toLowerCase())).map((m) => ({ ...m, persisted: false }))];
+      ownerList.replaceChildren(rows.length === 0 ? h('p', {}, 'No keys yet.') : h('ul', { 'data-role': 'owners' }, ...rows.map(ownerRow)));
+      ownerList.querySelectorAll<HTMLButtonElement>('[data-act="remove"]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const owner = b.getAttribute('data-owner')!;
+          void guard(async () => {
+            await wallet.remove(owner);
+            memKeys.delete(owner.toLowerCase());
+            post({ type: 'memRemove', owner });
+            post({ type: 'keysChanged' });
+            await renderOwners();
+          });
         });
       });
-    });
+    };
+    await renderOwners();
+    refreshOwners = renderOwners;
+
     root.querySelector('[data-act="lock"]')!.addEventListener('click', () => {
       void guard(async () => {
-        await lock(store, wallet);
-        post({ type: 'locked' });
+        try {
+          await lock(store, wallet);
+        } finally {
+          memKeys.clear();
+          post({ type: 'locked' }); // the frames drop their memory copies even when IndexedDB failed
+        }
         await route();
       });
     });
     root.querySelector('[data-act="change-storage"]')!.addEventListener('click', () => { void showSetup({ switching: true }); });
 
-    form.addEventListener('submit', (ev) => {
-      ev.preventDefault();
+    const submitKey = () => {
       const owner = ownerInput.value.trim();
       const token = keyInput.value;
       const allowClassic = classic.checked;
       keyInput.value = '';
       void guard(async () => {
         if (!isValidOwner(owner)) return setNote('error', 'Enter the GitHub user or organization name this key is for.');
-        const res = await validateToken(token, null, deps.fetch, { allowClassic });
+        const res = await validateToken(token, opened.pr, deps.fetch, { allowClassic });
         if (!res.ok) return setNote('error', REASON_COPY[res.reason]);
         try {
           await wallet.put(owner, { token: token.trim(), kind: res.kind, login: res.login });
@@ -341,13 +410,37 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
         const stored = (await wallet.listOwners()).find((k) => k.owner.toLowerCase() === owner.toLowerCase());
         if (stored && !stored.persisted) post({ type: 'memToken', owner, login: res.login, kind: res.kind, token: token.trim() });
         else post({ type: 'memRemove', owner }); // a saved key replaces any memory copy the frames still hold
+        memKeys.delete(owner.toLowerCase());
         post({ type: 'keysChanged' });
         await showMain(cfg);
         setNote('info', `Saved your key for ${owner} (signed in as ${res.login}).`);
         if (opened.fromApp && opened.owner && opened.owner.toLowerCase() === owner.toLowerCase()) deps.close();
       });
-    });
+    };
+    root.querySelector('[data-act="add-key"]')!.addEventListener('click', submitKey);
+    for (const input of [ownerInput, keyInput]) {
+      input.addEventListener('keydown', (ev) => {
+        if ((ev as KeyboardEvent).key !== 'Enter') return;
+        ev.preventDefault();
+        submitKey();
+      });
+    }
   }
+
+  // What the frames hold in memory only: ask once, keep owner/login/kind from each reply, drop the token at once.
+  deps.listen((data) => {
+    const m = memKeyOf(data);
+    if (m) {
+      memKeys.set(m.owner.toLowerCase(), m);
+      void refreshOwners?.().catch(() => {});
+      return;
+    }
+    if (typeof data === 'object' && data !== null && (data as { type?: unknown }).type === 'locked') {
+      memKeys.clear();
+      void refreshOwners?.().catch(() => {});
+    }
+  });
+  post({ type: 'memSync' });
 
   await route();
 }

@@ -125,3 +125,22 @@ describe('tokenTemplateUrl', () => {
     expect(parse(u).searchParams.getAll('contents')).toEqual(['write']);
   });
 });
+
+describe('validateToken: a refusal on the key check is not a connection problem', () => {
+  test('a plain 403 on getViewer is "rejected", not "unreachable"', async () => {
+    const { f } = stub({ RMD_getViewer: () => json({ message: 'Resource not accessible by personal access token' }, { status: 403 }) });
+    expect(await validateToken(FG, null, f)).toEqual({ ok: false, reason: 'rejected' });
+  });
+
+  test('a 403 on getViewer that talks about approval is still org_approval_pending', async () => {
+    const { f } = stub({ RMD_getViewer: () => json({ message: 'This token is pending approval by the organization.' }, { status: 403 }) });
+    expect(await validateToken(FG, null, f)).toEqual({ ok: false, reason: 'org_approval_pending' });
+  });
+
+  test('rate limits and upstream failures on getViewer stay "unreachable"', async () => {
+    const limited = stub({ RMD_getViewer: () => json({ message: 'API rate limit exceeded' }, { status: 429 }) });
+    expect(await validateToken(FG, null, limited.f)).toEqual({ ok: false, reason: 'unreachable' });
+    const down = stub({ RMD_getViewer: () => json({ message: 'bad gateway' }, { status: 503 }) });
+    expect(await validateToken(FG, null, down.f)).toEqual({ ok: false, reason: 'unreachable' });
+  });
+});

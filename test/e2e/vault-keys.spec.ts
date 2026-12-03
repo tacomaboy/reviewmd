@@ -12,6 +12,9 @@ type Seen = { auth: string | null; query: string };
 
 async function stubGitHub(context: BrowserContext): Promise<Seen[]> {
   const seen: Seen[] = [];
+  // Anything else on github.com or its image host is refused, so a stray request fails loudly instead of reaching the network.
+  await context.route(/github(usercontent)?.com/, (route) => route.abort());
+  // Routes added later win, so the api.github.com stub below still takes its own requests.
   await context.route('https://api.github.com/**', async (route) => {
     const req = route.request();
     const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, OPTIONS' };
@@ -67,7 +70,7 @@ const viewerFor = (app: Page, owner: string) =>
 async function addKey(keys: Page, owner: string): Promise<void> {
   await keys.locator('input[name="owner"]').fill(owner);
   await keys.locator('input[name="key"]').fill(KEY);
-  await keys.locator('form[data-form="add-key"] button[type="submit"]').click();
+  await keys.locator('[data-form="add-key"] [data-act="add-key"]').click();
   await expect(keys.locator('[data-role="message"]')).toContainText(`Saved your key for ${owner}`);
   await expect(keys.locator('input[name="key"]')).toHaveValue('');
 }
@@ -81,7 +84,7 @@ test('passkey: set up, add a key, lock, unlock with the passkey, and the app hea
 
   await expect(keys.locator('input[name="storage"][value="passkey"]')).toBeChecked();
   await keys.locator('form[data-form="setup"] button[type="submit"]').click();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await addKey(keys, 'acme');
   expect(seen.at(-1)).toEqual({ auth: `Bearer ${KEY}`, query: 'getViewer' });
   await expect(keys.locator('[data-role="owners"]')).toContainText('octo-e2e');
@@ -93,7 +96,7 @@ test('passkey: set up, add a key, lock, unlock with the passkey, and the app hea
 
   await clearEvents(app);
   await keys.locator('[data-act="unlock-passkey"]').click();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await expect.poll(() => events(app)).toContain('unlocked');
   // the saved key decrypts again with the passkey
   const res = await viewerFor(app, 'acme');
@@ -114,7 +117,7 @@ test('a device without PRF falls back to passphrase setup with a plain explanati
   await keys.locator('input[name="passphrase"]').fill(PASS);
   await keys.locator('input[name="passphrase2"]').fill(PASS);
   await keys.locator('form[data-form="setup"] button[type="submit"]').click();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
 });
 
 test('a passphrase unlock survives a reload in a real browser, and the saved key still works', async ({ context }) => {
@@ -127,12 +130,12 @@ test('a passphrase unlock survives a reload in a real browser, and the saved key
   await keys.locator('input[name="passphrase"]').fill(PASS);
   await keys.locator('input[name="passphrase2"]').fill(PASS);
   await keys.locator('form[data-form="setup"] button[type="submit"]').click();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await addKey(keys, 'acme');
 
   // The working key is a non-extractable CryptoKey in IndexedDB. A reload has to read it back from the real browser store.
   await keys.reload();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await expect(keys.locator('form[data-form="unlock"]')).toHaveCount(0);
   await expect(keys.locator('[data-role="owners"]')).toContainText('acme');
   expect(await viewerFor(app, 'acme')).toMatchObject({ ok: true, data: { login: 'octo-e2e' } });
@@ -147,7 +150,7 @@ test('the page the app opens closes itself after a successful unlock', async ({ 
   await keys.locator('input[name="passphrase"]').fill(PASS);
   await keys.locator('input[name="passphrase2"]').fill(PASS);
   await keys.locator('form[data-form="setup"] button[type="submit"]').click();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await keys.locator('[data-act="lock"]').click();
   await expect(keys.locator('form[data-form="unlock"]')).toBeVisible();
   await keys.close();
@@ -197,6 +200,30 @@ test('the keys page works under the vault CSP: no inline script, style or handle
   await keys.locator('input[name="passphrase"]').fill(PASS);
   await keys.locator('input[name="passphrase2"]').fill(PASS);
   await keys.locator('form[data-form="setup"] button[type="submit"]').click();
-  await expect(keys.locator('form[data-form="add-key"]')).toBeVisible();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   expect(violations).toEqual([]);
+});
+
+test('the app opens /keys (no .html) with #from=app and the page closes itself after unlock', async ({ context }) => {
+  await stubGitHub(context);
+  const app = await appWithGateway(context);
+  const keys = await context.newPage();
+  await keys.goto(KEYS_URL);
+  await keys.locator('input[name="storage"][value="passphrase"]').check();
+  await keys.locator('input[name="passphrase"]').fill(PASS);
+  await keys.locator('input[name="passphrase2"]').fill(PASS);
+  await keys.locator('form[data-form="setup"] button[type="submit"]').click();
+  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
+  await keys.locator('[data-act="lock"]').click();
+  await expect(keys.locator('form[data-form="unlock"]')).toBeVisible();
+  await keys.close();
+
+  const popupPromise = app.waitForEvent('popup');
+  await app.evaluate((vault) => { window.open(`${vault}/keys#from=app&owner=acme`, '_blank'); }, E2E_VAULT_ORIGIN);
+  const popup = await popupPromise;
+  await expect(popup.locator('form[data-form="unlock"]')).toBeVisible();
+  const closed = popup.waitForEvent('close');
+  await popup.locator('input[name="passphrase"]').fill(PASS);
+  await popup.locator('form[data-form="unlock"] button[type="submit"]').click();
+  await closed;
 });
