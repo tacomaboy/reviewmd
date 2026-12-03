@@ -189,6 +189,9 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
 
   const view = editor.action((ctx) => ctx.get(editorViewCtx));
   const doc = view.state.doc;
+  // The source map re-parses the text (linear, but not free): let the page breathe between drawing and that pass, so the
+  // two never add up to one long main-thread task (R96, hostile-input.spec.ts).
+  await new Promise((r) => setTimeout(r, 0));
   const sourceMap = buildSourceMap(info, parseMdast(info.text), doc);
   return {
     view,

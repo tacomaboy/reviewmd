@@ -1,81 +1,24 @@
 /// <reference lib="dom" />
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { expect, test } from '@playwright/test';
 import { HEAD_OID } from '../mock-github/fixtures.ts';
-import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
+import { expectNoReports, serveBuilt, signIn, watch } from './built-app';
 
-// The dev server ignores _headers, and its unbundled scripts and injected styles could never satisfy the real policy
-// (script-src is the /assets/ folder). So this spec builds the app with the e2e origins and serves the built files from the
-// app's own address with the headers the build wrote (the real CSP from public/_headers.template). Only /api/* goes on to
-// the dev server's Worker, which talks to the mock GitHub.
-const CLIENT = join(process.cwd(), 'dist', 'client');
-const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.map': 'application/json' };
-
-function builtHeaders(): Record<string, string> {
-  const lines = readFileSync(join(CLIENT, '_headers'), 'utf8').split('\n');
-  const out: Record<string, string> = {};
-  for (const line of lines.slice(1)) {
-    if (line.trim() === '') break; // the first rule, "/*", ends at the blank line
-    const m = /^\s+([A-Za-z-]+):\s*(.*)$/.exec(line);
-    if (m) out[m[1]!.toLowerCase()] = m[2]!.trim();
-  }
-  return out;
-}
-
-async function serveBuilt(context: BrowserContext): Promise<void> {
-  const headers = builtHeaders();
-  await context.route((u) => u.origin === E2E_APP_ORIGIN && !u.pathname.startsWith('/api/'), async (route) => {
-    const { pathname } = new URL(route.request().url());
-    let file = join(CLIENT, pathname === '/' ? 'index.html' : pathname);
-    if (!file.startsWith(CLIENT) || !existsSync(file)) file = join(CLIENT, 'index.html'); // single-page fallback
-    await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...headers, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
-  });
-}
-
+// The built app under its real CSP (see built-app.ts; global-setup.ts builds it).
 test.describe.configure({ mode: 'serial' });
-test.beforeAll(() => {
-  const env = { ...process.env, REVIEWMD_APP_ORIGIN: E2E_APP_ORIGIN, REVIEWMD_VAULT_ORIGIN: E2E_VAULT_ORIGIN };
-  execFileSync(process.execPath, ['scripts/write-headers.mjs'], { env, stdio: 'inherit' });
-  execFileSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build'], { env, stdio: 'inherit' });
-});
-
-type Seen = { enforced: string[]; reportOnly: string[]; console: string[] };
-function watch(page: Page): Seen {
-  const seen: Seen = { enforced: [], reportOnly: [], console: [] };
-  page.on('pageerror', (e) => seen.console.push(`page error: ${e.message}`));
-  page.on('console', (m) => { if (/Content Security Policy|Refused to|violates the following/i.test(m.text()) && !/connect-src|WebSocket|ws:/i.test(m.text())) seen.console.push(m.text()); });
-  void page.exposeFunction('__csp', (disposition: string, text: string) => { (disposition === 'enforce' ? seen.enforced : seen.reportOnly).push(text); });
-  void page.addInitScript(() => {
-    document.addEventListener('securitypolicyviolation', (e) => {
-      (window as unknown as { __csp(d: string, t: string): void }).__csp(e.disposition, `${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`);
-    });
-  });
-  return seen;
-}
-
-async function signIn(page: Page): Promise<void> {
-  await page.context().route(/github(usercontent)?\.com/, (route) => route.abort());
-  await page.goto('/');
-  await page.getByRole('link', { name: 'Sign in with GitHub' }).click();
-  await expect(page).toHaveURL(E2E_APP_ORIGIN + '/');
-  // The redirect after sign-in is answered by the dev server, past the route above; reload so the built app (and its policy) is what runs.
-  const res = await page.reload();
-  const csp = res?.headers()['content-security-policy'] ?? '';
-  expect(csp).toContain(`script-src ${E2E_APP_ORIGIN}/assets/`);
-  expect(csp).toContain("style-src 'self'");
-  expect(csp).toContain("default-src 'none'");
-  await expect(page.locator('[data-role="who"]')).toContainText('Signed in as octo-e2e');
-}
 
 test('spec.md renders under the real policy: headings, table, callout, chips, highlighted code, safe links; nothing blocked', async ({ page }) => {
-  await serveBuilt(page.context());
+  const served = await serveBuilt(page.context());
   const seen = watch(page);
   await signIn(page);
+  // R93: the PR's file list does not load the document view; opening a file loads its chunk from /assets/.
+  await page.goto('/#/acme/docs/pull/1');
+  await expect(page.getByRole('link', { name: /docs\/spec\.md/ })).toBeVisible();
+  expect(served.requests.filter((r) => /DocumentView-/.test(r))).toEqual([]);
   await page.goto('/#/acme/docs/pull/1?file=docs%2Fspec.md');
   const doc = page.locator('[data-role="doc-body"]');
   await expect(doc.locator('h1')).toHaveText('Review spec');
+  expect(served.requests.filter((r) => /^\/assets\/DocumentView-[\w-]+\.js$/.test(r))).toHaveLength(1);
+  expect(served.requests.some((r) => /^\/assets\/parse-worker-[\w-]+\.js$/.test(r))).toBe(true);
 
   await expect(doc.locator('table th').first()).toHaveText('Name');
   await expect(doc.locator('table td', { hasText: 'Ada' })).toHaveCount(1);
@@ -101,10 +44,14 @@ test('spec.md renders under the real policy: headings, table, callout, chips, hi
   await expect(doc.locator('[data-node="image"]')).toContainText('A picture');
   await expect(doc.locator('img:not(.ProseMirror-separator)')).toHaveCount(0);
 
-  // a fragment link scrolls in the document and leaves the address alone
+  // a fragment link has no address; it scrolls in the document and leaves the address alone
+  const jump = doc.locator('[data-fragment]', { hasText: 'jump' });
+  await expect(jump).not.toHaveAttribute('href', /.*/);
   const before = page.url();
-  await doc.locator('a', { hasText: 'jump' }).click();
+  await jump.click();
   expect(page.url()).toBe(before);
+  // headings carry user-content- ids only
+  for (const id of await doc.locator('h1,h2,h3,h4,h5,h6').evaluateAll((hs) => hs.map((h) => h.id))) expect(id).toMatch(/^user-content-/);
 
   // no script, no handler attribute, nothing editable, anywhere in the page
   expect(await page.locator('script:not([src])').count()).toBe(0);
@@ -114,12 +61,13 @@ test('spec.md renders under the real policy: headings, table, callout, chips, hi
 
   expect(seen.enforced).toEqual([]);
   expect(seen.console).toEqual([]);
-  // The trusted-types policy is report-only for now, and the document view already satisfies it.
+  // The trusted-types policy is report-only for now, and the document view (and its Worker) already satisfies it.
   expect(seen.reportOnly).toEqual([]);
+  await expectNoReports(page, served);
 });
 
 test('Source view: CodeMirror styles apply under style-src self (adopted stylesheet), with line numbers and the earmark gutter', async ({ page }) => {
-  await serveBuilt(page.context());
+  const served = await serveBuilt(page.context());
   const seen = watch(page);
   await signIn(page);
   await page.goto('/#/acme/docs/pull/1?file=docs%2Fspec.md');
@@ -156,4 +104,21 @@ test('Source view: CodeMirror styles apply under style-src self (adopted stylesh
   expect(probe.readOnly).toBe('false');
   expect(seen.enforced).toEqual([]);
   expect(seen.console).toEqual([]);
+  expect(seen.reportOnly).toEqual([]); // review Minor 7
+  await expectNoReports(page, served);
+});
+
+test('the report collector works: a deliberate violation on the page reaches it (so an empty list means something)', async ({ page }) => {
+  const served = await serveBuilt(page.context());
+  // No sign-in needed (and none spent: sign-ins are rate limited per address): the start page is the built app too.
+  await page.goto('/');
+  await expect(page.getByRole('link', { name: 'Sign in with GitHub' })).toBeVisible();
+  await page.evaluate(() => {
+    const s = document.createElement('style');
+    s.textContent = 'p { color: red }';
+    document.head.append(s); // style-src 'self' refuses inline styles: enforced
+    try { document.createElement('div').innerHTML = '<b>x</b>'; } catch { /* report-only: not thrown */ } // a Trusted Types sink: report-only
+  });
+  await expect.poll(() => served.reports.join(' | '), { timeout: 10_000 }).toMatch(/style-src/);
+  await expect.poll(() => served.reports.join(' | '), { timeout: 10_000 }).toMatch(/require-trusted-types-for/);
 });

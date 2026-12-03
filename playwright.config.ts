@@ -6,6 +6,8 @@ const env = { REVIEWMD_APP_ORIGIN: E2E_APP_ORIGIN, REVIEWMD_VAULT_ORIGIN: E2E_VA
 
 export default defineConfig({
   testDir: 'test/e2e',
+  // Builds the app once (with the e2e origins) for the specs that serve it under the real CSP.
+  globalSetup: './test/e2e/global-setup.ts',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,

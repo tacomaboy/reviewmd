@@ -1,8 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
-import { DocumentView } from '../doc/DocumentView';
+import type { DocumentViewProps } from '../doc/DocumentView';
 import { FileList } from './FileList';
 import { InstallBanner, InstallLinks } from './InstallBanner';
 import { StateBanner } from './StateBanner';
@@ -86,6 +86,38 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
   );
 }
 
+// R93: the document view (Milkdown, ProseMirror, CodeMirror, DOMPurify) is its own chunk under /assets/, loaded only
+// when a file is opened. A fresh lazy component per attempt, because React keeps a failed import's error.
+const loadDocumentView = () => lazy(() => import('../doc/DocumentView').then((m) => ({ default: m.DocumentView })));
+
+/** A chunk that failed to load: the same "couldn't load" state the document view uses, with Try again. */
+class ChunkBoundary extends Component<{ onRetry(): void; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="panel" role="alert">
+        <p>ReviewMD couldn't load this file.</p>
+        <button type="button" onClick={this.props.onRetry}>Try again</button>
+      </div>
+    );
+  }
+}
+
+function LazyDocumentView(props: DocumentViewProps) {
+  const [attempt, setAttempt] = useState(0);
+  const [View, setView] = useState<ComponentType<DocumentViewProps>>(() => loadDocumentView());
+  const retry = useCallback(() => { setView(() => loadDocumentView()); setAttempt((n) => n + 1); }, []);
+  return (
+    <ChunkBoundary key={attempt} onRetry={retry}>
+      <Suspense fallback={<p className="muted" role="status">Opening the document…</p>}>
+        <View {...props} />
+      </Suspense>
+    </ChunkBoundary>
+  );
+}
+
 function OpenFile({ gateway, pr, file, data }: { gateway: Gateway; pr: PrRef; file: string; data: PrData }) {
   const ok = markdownFiles(data.files).openable.some((f) => f.path === file);
   return (
@@ -93,7 +125,7 @@ function OpenFile({ gateway, pr, file, data }: { gateway: Gateway; pr: PrRef; fi
       {ok ? (
         <>
           <h2>{file}</h2>
-          <DocumentView gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} />
+          <LazyDocumentView gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} />
         </>
       ) : (
         <p>{file} isn't one of this pull request's Markdown files.</p>

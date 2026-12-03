@@ -17,5 +17,9 @@ export default defineConfig({
     // guard's Worker needs the plain table-based build. Same results, so the page uses it too.
     alias: { 'decode-named-character-reference': fileURLToPath(new URL('./node_modules/decode-named-character-reference/index.js', import.meta.url)) },
   },
+  // The vault's dev server (vault/vite.config.ts, started alongside this one by the e2e run) uses the default cache folder.
+  // Sharing it made each server re-bundle the other's dependencies at startup; a page reloads after that, but the parse
+  // Worker cannot, so its imports kept pointing at a bundle that no longer existed and it never loaded in dev.
+  cacheDir: 'node_modules/.vite-app',
   plugins: [react(), cloudflare()],
 });

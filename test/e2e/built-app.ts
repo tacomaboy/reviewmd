@@ -1,0 +1,112 @@
+/// <reference lib="dom" />
+import { expect, type BrowserContext, type Page } from '@playwright/test';
+import { existsSync, readFileSync } from 'node:fs';
+import { extname, join } from 'node:path';
+import { E2E_APP_ORIGIN } from './origins';
+
+// The dev server ignores _headers, and its unbundled scripts and injected styles could never satisfy the real policy
+// (script-src is the /assets/ folder). So specs that need the real CSP serve the built app (global-setup.ts builds it with
+// the e2e origins) from the app's own address with the headers the build wrote (public/_headers.template). Only /api/*
+// goes on to the dev server's Worker, which talks to the mock GitHub.
+export const CLIENT = join(process.cwd(), 'dist', 'client');
+const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.map': 'application/json' };
+
+/** Test server only (never in _headers.template): every CSP the built app is served with also reports here. */
+export const REPORT_PATH = '/__csp-report';
+
+export function builtHeaders(): Record<string, string> {
+  const lines = readFileSync(join(CLIENT, '_headers'), 'utf8').split('\n');
+  const out: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    if (line.trim() === '') break; // the first rule, "/*", ends at the blank line
+    const m = /^\s+([A-Za-z-]+):\s*(.*)$/.exec(line);
+    if (m) out[m[1]!.toLowerCase()] = m[2]!.trim();
+  }
+  return out;
+}
+
+export type Served = { reports: string[]; requests: string[] };
+
+/**
+ * Serves dist/client at the app origin with the built headers, each CSP header given a report-uri, so violations raised
+ * anywhere the policy applies (the page, and the parse Worker, whose script is served with the same headers) are
+ * collected in `reports` (sweep S17b: the page's securitypolicyviolation listener never sees the Worker's).
+ */
+export async function serveBuilt(context: BrowserContext): Promise<Served> {
+  const served: Served = { reports: [], requests: [] };
+  const headers = builtHeaders();
+  for (const name of ['content-security-policy', 'content-security-policy-report-only']) {
+    expect(headers[name], name).toBeTruthy();
+    headers[name] = `${headers[name]}; report-uri ${REPORT_PATH}`;
+  }
+  await context.route((u) => u.origin === E2E_APP_ORIGIN && !u.pathname.startsWith('/api/'), async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === REPORT_PATH) {
+      const body = route.request().postData() ?? '';
+      let text = body;
+      try {
+        const r = (JSON.parse(body) as { 'csp-report'?: Record<string, unknown> })['csp-report'] ?? {};
+        text = `${String(r['disposition'])} ${String(r['violated-directive'] ?? r['effective-directive'])} ${String(r['blocked-uri'])} ${String(r['source-file'])}:${String(r['line-number'])}`;
+      } catch { /* keep the raw body */ }
+      served.reports.push(text);
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+    served.requests.push(pathname);
+    let file = join(CLIENT, pathname === '/' ? 'index.html' : pathname);
+    if (!file.startsWith(CLIENT) || !existsSync(file)) file = join(CLIENT, 'index.html'); // single-page fallback
+    await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...headers, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
+  });
+  return served;
+}
+
+/** Waits a moment for reports in flight, then asserts none arrived. */
+export async function expectNoReports(page: Page, served: Served): Promise<void> {
+  await page.waitForTimeout(750);
+  expect(served.reports).toEqual([]);
+}
+
+export type Seen = { enforced: string[]; reportOnly: string[]; console: string[] };
+
+export function watch(page: Page): Seen {
+  const seen: Seen = { enforced: [], reportOnly: [], console: [] };
+  page.on('pageerror', (e) => seen.console.push(`page error: ${e.message}`));
+  // Any CSP line in the console counts (review Minor 7: connect-src lines are no longer filtered out).
+  page.on('console', (m) => { if (/Content Security Policy|Refused to|violates the following|Trusted Type/i.test(m.text())) seen.console.push(m.text()); });
+  void page.exposeFunction('__csp', (disposition: string, text: string) => { (disposition === 'enforce' ? seen.enforced : seen.reportOnly).push(text); });
+  void page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (e) => {
+      (window as unknown as { __csp(d: string, t: string): void }).__csp(e.disposition, `${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`);
+    });
+  });
+  return seen;
+}
+
+export async function signIn(page: Page): Promise<void> {
+  await page.context().route(/github(usercontent)?\.com/, (route) => route.abort());
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Sign in with GitHub' }).click();
+  await expect(page).toHaveURL(E2E_APP_ORIGIN + '/');
+  // The redirect after sign-in is answered by the dev server, past the route above; reload so the built app (and its policy) is what runs.
+  const res = await page.reload();
+  const csp = res?.headers()['content-security-policy'] ?? '';
+  expect(csp).toContain(`script-src ${E2E_APP_ORIGIN}/assets/`);
+  expect(csp).toContain("style-src 'self'");
+  expect(csp).toContain("default-src 'none'");
+  await expect(page.locator('[data-role="who"]')).toContainText('Signed in as octo-e2e');
+}
+
+/**
+ * Answers the gateway's getFileText with `text` (as GitHub's contents API would, base64), so a spec can open any document
+ * through the real app. Every other operation still goes to the dev Worker and the mock GitHub.
+ */
+export async function serveFileText(context: BrowserContext, text: () => string): Promise<void> {
+  await context.route(`${E2E_APP_ORIGIN}/api/gh/op`, async (route) => {
+    let op: unknown;
+    try { op = (JSON.parse(route.request().postData() ?? '{}') as { op?: unknown }).op; } catch { op = null; }
+    if (op !== 'getFileText') { await route.fallback(); return; }
+    const bytes = Buffer.from(text(), 'utf8');
+    const body = { type: 'file', encoding: 'base64', size: bytes.length, sha: 'f'.repeat(40), content: bytes.toString('base64') };
+    await route.fulfill({ status: 200, headers: { 'content-type': 'application/json', 'X-RMD-Raw': '1' }, body: JSON.stringify(body) });
+  });
+}
