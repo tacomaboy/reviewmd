@@ -22,14 +22,21 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@milkdown/kit": "7.23.1",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "remark-frontmatter": "5.0.0",
+    "remark-gfm": "4.0.1",
+    "remark-math": "6.0.0",
+    "remark-parse": "11.0.0",
+    "unified": "11.0.5"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "1.70.2",
     "@cloudflare/workers-types": "5.20261201.1",
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.65.1",
+    "@types/mdast": "4.0.4",
     "@types/node": "26.6.11",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
