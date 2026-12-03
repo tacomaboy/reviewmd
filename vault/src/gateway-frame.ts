@@ -183,6 +183,8 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
         if (!isValidOwner(owner) || typeof login !== 'string' || login.length > 100 || typeof kind !== 'string' || !KINDS.includes(kind)) return;
         if (typeof token !== 'string' || token.length < 1 || token.length > 1024) return;
         mem.set(owner.toLowerCase(), { owner, login, kind: kind as TokenKind, token });
+        // A token that arrives while the vault is locked (passkey/passphrase) is dropped at once.
+        void liveMem().catch(() => {});
         return;
       }
       case 'memRemove':
@@ -190,7 +192,10 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
         return;
       case 'memSync':
         if (!only('type')) return;
-        for (const m of mem.values()) channel.postMessage({ type: 'memToken', owner: m.owner, login: m.login, kind: m.kind, token: m.token });
+        // Only tokens still inside the unlock window are shared; a lapsed window clears the Map and sends nothing.
+        void liveMem().then((live) => {
+          for (const m of live.values()) channel.postMessage({ type: 'memToken', owner: m.owner, login: m.login, kind: m.kind, token: m.token });
+        }, () => {});
         return;
     }
   }

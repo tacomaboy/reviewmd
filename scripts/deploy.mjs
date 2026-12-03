@@ -32,6 +32,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     for (const p of problems) console.error(p);
     process.exit(1);
   }
+  if (process.argv.includes('--check-only')) process.exit(0);
   const APP_ORIGIN = process.env.REVIEWMD_APP_ORIGIN.replace(/\/+$/, '');
   const VAULT_ORIGIN = process.env.REVIEWMD_VAULT_ORIGIN.replace(/\/+$/, '');
   const run = (args) => {

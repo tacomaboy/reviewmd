@@ -299,6 +299,39 @@ describe('gateway frame', () => {
       await tick();
       expect((await app.ask({ id: 3, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
     });
+
+    test('passphrase mode: memSync after clearUnlocked does not leak memory tokens (N1)', async () => {
+      await unlockVault();
+      const app = connect(boot());
+      const spy = hub.create('rmd-vault');
+      const seen: unknown[] = [];
+      spy.onmessage = (e) => seen.push(e.data);
+      spy.postMessage(memMsg);
+      await tick();
+      expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
+      await store.clearUnlocked();
+      seen.length = 0;
+      spy.postMessage({ type: 'memSync' });
+      await tick();
+      expect(seen.filter((m) => (m as { type?: string }).type === 'memToken')).toEqual([]);
+      await unlockVault();
+      expect(await owners(app, 2)).toEqual([]);
+      fetchCalls.length = 0;
+      expect((await app.ask({ id: 3, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
+      expect(fetchCalls).toEqual([]);
+    });
+
+    test('passphrase mode while locked: a memToken that arrives while locked is dropped at once (N1)', async () => {
+      await store.setConfig({ mode: 'passphrase' });
+      const app = connect(boot());
+      hub.create('rmd-vault').postMessage(memMsg);
+      await tick();
+      await unlockVault();
+      expect(await owners(app, 1)).toEqual([]);
+      fetchCalls.length = 0;
+      expect((await app.ask({ id: 2, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
+      expect(fetchCalls).toEqual([]);
+    });
   });
 
   describe('memory-only tokens', () => {
