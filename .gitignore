@@ -7,3 +7,6 @@ dist/
 .wrangler/
 test-results/
 playwright-report/
+public/_headers
+vault/public/_headers
+*.tsbuildinfo

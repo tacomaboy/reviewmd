@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local development. Never commit .dev.vars.
+# Leave the GitHub App values empty to run with "your own key" mode only.
+GITHUB_APP_CLIENT_ID=
+GITHUB_APP_CLIENT_SECRET=
+GITHUB_APP_SLUG=
+SESSION_KEY=
+SESSION_KEY_PREVIOUS=
+SESSION_KID=

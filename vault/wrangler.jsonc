@@ -1,0 +1,9 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "reviewmd-vault",
+  "compatibility_date": "2026-12-02",
+  "assets": {
+    "directory": "../dist/vault",
+    "not_found_handling": "none"
+  }
+}

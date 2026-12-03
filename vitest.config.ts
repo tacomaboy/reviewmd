@@ -1,0 +1,14 @@
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    passWithNoTests: true,
+    projects: [
+      { test: { name: 'shared', include: ['shared/**/*.test.ts'], environment: 'node' } },
+      { test: { name: 'app', include: ['src/**/*.test.{ts,tsx}'], environment: 'node' } },
+      { test: { name: 'vault', include: ['vault/src/**/*.test.ts'], environment: 'node' } },
+      { test: { name: 'worker', include: ['worker/**/*.test.ts'], environment: 'node' } },
+      { test: { name: 'scripts', include: ['scripts/**/*.test.mjs'], environment: 'node' } },
+    ],
+  },
+});
