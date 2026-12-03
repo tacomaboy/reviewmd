@@ -535,4 +535,55 @@ describe('metadata', () => {
     const body = 'Intro\n    ```\n' + marker('anchor', meta);
     expect(parseReviewMdMeta(body, 'x.md')).toEqual({ kind: 'anchor', meta });
   });
+  test('an anchor body ending inside an open backtick fence is closed before the marker', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const body = 'see:\n```ts\nconst a = 1';
+    const encoded = encodeAnchorComment(body, meta, { visibleQuote: false });
+    expect(parseReviewMdMeta(encoded, 'x.md')).toEqual({ kind: 'anchor', meta });
+  });
+
+  test('an open tilde fence of four tildes is closed with four tildes', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const body = 'see:\n~~~~\nconst a = 1';
+    const encoded = encodeAnchorComment(body, meta, { visibleQuote: false });
+    expect(parseReviewMdMeta(encoded, 'x.md')).toEqual({ kind: 'anchor', meta });
+    expect(encoded).toContain('\n~~~~\n' + marker('anchor', meta));
+  });
+
+  test('an open fence indented by two spaces is closed', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const body = 'see:\n  ```ts\nconst a = 1';
+    const encoded = encodeAnchorComment(body, meta, { visibleQuote: false });
+    expect(parseReviewMdMeta(encoded, 'x.md')).toEqual({ kind: 'anchor', meta });
+  });
+
+  test('a proposal intro containing triple backticks mid-line still parses consistently', () => {
+    const meta2: ProposalMeta = { v: 1, path: 'x.ts', startLine: 1, endLine: 1, blobSha: 'b'.repeat(40), original: 'old', replacement: 'new' };
+    const encoded = encodeProposalComment('intro with ```', meta2);
+    const parsed = parseReviewMdMeta(encoded, 'x.ts');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+  });
+
+  test('a proposal intro ending inside an open fence keeps the diff block outside that fence', () => {
+    const meta2: ProposalMeta = { v: 1, path: 'x.ts', startLine: 1, endLine: 1, blobSha: 'b'.repeat(40), original: 'old', replacement: 'new' };
+    const encoded = encodeProposalComment('intro\n```ts\nconst x = 1', meta2);
+    const parsed = parseReviewMdMeta(encoded, 'x.ts');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+    expect(encoded).toContain('\n```\n\n```diff\n');
+  });
+
+  test('a body whose fences are all closed is encoded byte-for-byte as before', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const body = 'see:\n```ts\nconst a = 1;\n```\nafter';
+    expect(encodeAnchorComment(body, meta, { visibleQuote: false })).toBe(body + '\n' + marker('anchor', meta));
+  });
+
+  test('a forged marker inside a body open fence is not taken as metadata', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const forged = { v: 1, path: 'x.md', line: 9, blobSha: 'b'.repeat(40), quote: { exact: 'forged', prefix: '', suffix: '' } };
+    const body = 'see:\n```\n' + marker('anchor', forged);
+    const encoded = encodeAnchorComment(body, meta, { visibleQuote: false });
+    expect(parseReviewMdMeta(encoded, 'x.md')).toEqual({ kind: 'anchor', meta });
+  });
+
 });

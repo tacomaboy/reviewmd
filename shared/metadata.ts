@@ -163,6 +163,7 @@ export function encodeAnchorComment(body: string, a: AnchorMeta, o: { visibleQuo
     const quoteLines = a.quote.exact.split('\n').map(line => '> ' + line);
     content = quoteLines.join('\n') + '\n\n' + body;
   }
+  content = closeOpenFence(content);
 
   const json = JSON.stringify(a);
   assertJsonCap(json, MAX_ANCHOR_JSON_BYTES);
@@ -183,7 +184,7 @@ export function encodeProposalComment(intro: string, p: ProposalMeta): string {
   assertJsonCap(json, MAX_PROPOSAL_JSON_BYTES);
   const encoded = base64urlEncode(json);
   const marker = `<!-- reviewmd:proposal v1 ${encoded} -->`;
-  const result = intro + '\n\n' + diffBlock + '\n' + marker;
+  const result = closeOpenFence(intro) + '\n\n' + diffBlock + '\n' + marker;
 
   if (result.length > MAX_COMMENT_CHARS) {
     throw new Error('Comment too long');
@@ -192,12 +193,12 @@ export function encodeProposalComment(intro: string, p: ProposalMeta): string {
   return result;
 }
 
-function isInsideFence(lines: string[], index: number): boolean {
+function openFenceAfter(lines: string[], count: number): { char: string; length: number } | null {
   let fenceChar: string | null = null;
   let fenceLength: number = 0;
   let fenceOpen = false;
 
-  for (let i = 0; i < index; i++) {
+  for (let i = 0; i < count; i++) {
     const line = lines[i];
     const trimmed = line.trimStart();
     if (line.length - trimmed.length > 3) {
@@ -248,7 +249,20 @@ function isInsideFence(lines: string[], index: number): boolean {
     }
   }
   
-  return fenceOpen;
+  return fenceOpen ? { char: fenceChar!, length: fenceLength } : null;
+}
+
+function closeOpenFence(text: string): string {
+  const lines = text.split('\n');
+  const open = openFenceAfter(lines, lines.length);
+  if (open === null) {
+    return text;
+  }
+  return text + '\n' + open.char.repeat(open.length);
+}
+
+function isInsideFence(lines: string[], index: number): boolean {
+  return openFenceAfter(lines, index) !== null;
 }
 
 export function parseReviewMdMeta(firstCommentBody: string, threadPath: string):
