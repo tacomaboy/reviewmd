@@ -11,6 +11,8 @@ You need Node 24 or newer.
 ```bash
 npm ci
 cp .dev.vars.example .dev.vars   # fill in only if you want "Sign in with GitHub"
+# or let the script create the GitHub App and fill .dev.vars for you (opens your browser):
+node scripts/setup-github-app.mjs --dev --url http://localhost:5173
 npm run dev                      # the app, at http://localhost:5173
 npm run dev:vault                # the vault, at http://localhost:5174 (second terminal)
 ```

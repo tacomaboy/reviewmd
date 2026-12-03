@@ -1,0 +1,64 @@
+import { describe, expect, test } from 'vitest';
+import { buildManifest, checklist, parseArgs, renderDevVars } from './setup-github-app.mjs';
+
+describe('parseArgs', () => {
+  test('dev with a url', () => {
+    expect(parseArgs(['--dev', '--url', 'http://localhost:5173/'])).toEqual({
+      mode: 'dev',
+      origin: 'http://localhost:5173',
+      name: 'ReviewMD',
+    });
+  });
+  test('prod needs https; custom name', () => {
+    expect(parseArgs(['--prod', '--url', 'https://r.example', '--name', 'RMD2']).name).toBe('RMD2');
+    expect(() => parseArgs(['--prod', '--url', 'http://r.example'])).toThrow(/https/);
+  });
+  test('rejects missing or conflicting arguments', () => {
+    expect(() => parseArgs(['--url', 'https://x.example'])).toThrow(/--dev or --prod/);
+    expect(() => parseArgs(['--dev'])).toThrow(/--url/);
+    expect(() => parseArgs(['--dev', '--prod', '--url', 'https://x.example'])).toThrow();
+    expect(() => parseArgs(['--dev', '--url', 'nope'])).toThrow();
+    expect(() => parseArgs(['--bogus'])).toThrow(/Unknown/);
+  });
+});
+
+describe('buildManifest', () => {
+  const base = { origin: 'https://r.example', redirectUrl: 'http://127.0.0.1:9/done' };
+  test('public app, minimal permissions, no events, webhook off', () => {
+    const m = buildManifest({ mode: 'prod', ...base });
+    expect(m.public).toBe(true);
+    expect(m.default_permissions).toEqual({ contents: 'write', pull_requests: 'write', metadata: 'read' });
+    expect(m.default_events).toEqual([]);
+    expect(m.hook_attributes.active).toBe(false);
+    expect(m.request_oauth_on_install).toBe(false);
+    expect(m.callback_urls).toEqual(['https://r.example/api/auth/callback']);
+    expect(m.redirect_url).toBe(base.redirectUrl);
+  });
+  test('dev adds the localhost callback once', () => {
+    expect(buildManifest({ mode: 'dev', ...base }).callback_urls).toEqual([
+      'https://r.example/api/auth/callback',
+      'http://localhost:5173/api/auth/callback',
+    ]);
+    expect(buildManifest({ mode: 'dev', origin: 'http://localhost:5173', redirectUrl: 'x' }).callback_urls).toEqual([
+      'http://localhost:5173/api/auth/callback',
+    ]);
+  });
+});
+
+describe('renderDevVars', () => {
+  test('creates a file', () => {
+    expect(renderDevVars('', { A: '1', B: '2' })).toBe('A=1\nB=2\n');
+  });
+  test('replaces known keys, keeps comments and unrelated lines, appends new ones', () => {
+    const existing = '# note\nA=old\nOTHER=keep\nB=\r\n';
+    expect(renderDevVars(existing, { A: 'new', B: 'b', C: 'c' })).toBe('# note\nA=new\nOTHER=keep\nB=b\nC=c\n');
+  });
+});
+
+describe('checklist', () => {
+  test('mentions device flow only for dev', () => {
+    expect(checklist('dev')).toMatch(/Device Flow/);
+    expect(checklist('prod')).not.toMatch(/Device Flow/);
+    expect(checklist('prod')).toMatch(/Expiring user authorization tokens/);
+  });
+});
