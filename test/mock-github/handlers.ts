@@ -2,7 +2,7 @@
 // operation name AND the exact stored query text. Anything else is a 404, so a request outside the catalog fails loudly.
 // Never imported by src/, worker/, vault/ or shared/, and never part of a build.
 import * as Q from '../../shared/gateway/queries.ts';
-import { BASE_OID, HEAD_OID, IMAGE_BASE64, IMAGE_SHA, INSTALLED_OWNERS, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
+import { BASE_OID, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_SHA, INSTALLED_OWNERS, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
 import { MOCK_APP, MOCK_VIEWER } from './app.ts';
 
 export type RecordedRequest = { method: string; path: string; op: string | null; status: number };
@@ -130,7 +130,7 @@ export function createMockGitHub(): MockGitHub {
         const body = String(v['body']);
         const c: FixtureComment = {
           id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
-          bodyHTML: `<p>${body}</p>`, createdAt: at, updatedAt: at, state: 'PENDING', editor: null,
+          bodyHTML: `<p>${escapeHtml(body)}</p>`, createdAt: at, updatedAt: at, state: 'PENDING', editor: null,
         };
         const file = v['subjectType'] === 'FILE';
         const line = typeof v['line'] === 'number' ? v['line'] : null;
@@ -149,7 +149,7 @@ export function createMockGitHub(): MockGitHub {
         const body = String(v['body']);
         const c: FixtureComment = {
           id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
-          bodyHTML: `<p>${body}</p>`, createdAt: at, updatedAt: at, state: hit.p.pendingReview ? 'PENDING' : 'SUBMITTED', editor: null,
+          bodyHTML: `<p>${escapeHtml(body)}</p>`, createdAt: at, updatedAt: at, state: hit.p.pendingReview ? 'PENDING' : 'SUBMITTED', editor: null,
         };
         hit.t.comments.push(c);
         return { data: { addPullRequestReviewThreadReply: { comment: { id: c.id, state: c.state } } } };
@@ -158,7 +158,7 @@ export function createMockGitHub(): MockGitHub {
         const hit = allComments().find(({ c }) => c.id === v['commentId']);
         if (!hit || hit.c.state !== 'PENDING') return gqlNotFound('PullRequestReviewComment');
         hit.c.body = String(v['body']);
-        hit.c.bodyHTML = `<p>${hit.c.body}</p>`;
+        hit.c.bodyHTML = `<p>${escapeHtml(hit.c.body)}</p>`;
         hit.c.updatedAt = new Date().toISOString();
         return { data: { updatePullRequestReviewComment: { pullRequestReviewComment: { id: hit.c.id } } } };
       }
@@ -438,7 +438,3 @@ export function createMockGitHub(): MockGitHub {
   };
 }
 
-
-/** One shared mock for callers that only need `handleMockGitHub(req)`. */
-export const mockGitHub = createMockGitHub();
-export const handleMockGitHub = (req: Request): Promise<Response> => mockGitHub.handle(req);

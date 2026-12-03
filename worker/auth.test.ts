@@ -218,6 +218,20 @@ describe('rate limit and availability', () => {
     expect(calls).toEqual([]);
   });
 
+  test('refused GitHub origins answer like the not-configured path and never fetch (C1)', async () => {
+    const { deps, calls } = stub([]);
+    const env = makeEnv({ GITHUB_API_ORIGIN: 'http://api.github.com', GITHUB_WEB_ORIGIN: 'http://github.com' });
+    const nav = await handleAuth(guarded('/api/auth/login'), env, deps);
+    expect(nav.status).toBe(303);
+    expect(nav.headers.get('location')).toBe(`${APP}/?signin=unavailable`);
+    const post = await handleAuth(guarded('/api/auth/refresh', { method: 'POST' }), env, deps);
+    expect(post.status).toBe(503);
+    expect((await post.json()) as { code: string }).toMatchObject({ code: 'app_unavailable' });
+    const probe = await handleAuth(guarded('/api/session'), env, deps);
+    expect(probe.status).toBe(401);
+    expect(calls).toEqual([]);
+  });
+
   test('without app secrets POST routes return 503 app_unavailable and GET navigations redirect to /?signin=unavailable', async () => {
     const { deps } = stub([]);
     for (const env of [

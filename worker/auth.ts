@@ -1,4 +1,4 @@
-import type { Env } from './config';
+import { githubOriginsOk, type Env } from './config';
 import {
   COOKIE_OAUTH,
   COOKIE_REFRESH,
@@ -362,7 +362,7 @@ export async function handleAuth(
   }
 
   const ring = await loadKeyRing(env);
-  if (!ring || !env.GITHUB_APP_CLIENT_ID || !env.GITHUB_APP_CLIENT_SECRET) {
+  if (!ring || !env.GITHUB_APP_CLIENT_ID || !env.GITHUB_APP_CLIENT_SECRET || !githubOriginsOk(env)) {
     if (isNav) return signinRedirect(env, 'unavailable');
     // Without the App nobody can be signed in, so the session probe answers like any signed-out visitor.
     if (pathname === '/api/session') return err(401, 'signed_out', 'You are not signed in.');

@@ -145,4 +145,66 @@ describe('PrPage', () => {
     await show(gw(), { file: 'docs/guide.md' });
     expect(host.querySelector('[data-role="open-file"]')!.textContent).toContain('docs/guide.md');
   });
+
+  test('moving to another PR: the old PR is never shown under the new heading and a failing PR is never reported as loaded', async () => {
+    const other: PrRef = { owner: 'secret', repo: 'private-docs', number: 1 };
+    const gateway: Gateway = {
+      async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+        if (req.pr.owner === 'secret') return fail('not_installed') as OpResult<N>;
+        return gw().call(req);
+      },
+    };
+    const onLoaded = vi.fn();
+    const props: PrPageProps = { gateway, mode: 'worker', pr: PR, vault: null, appSlug: 'reviewmd-e2e', onOpenKeys: vi.fn(), onLoaded };
+    await act(async () => { root.render(<PrPage {...props} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(onLoaded).toHaveBeenCalledTimes(1);
+    // The commit right after the address changes, before anything has loaded.
+    act(() => { root.render(<PrPage {...props} pr={other} />); });
+    expect(host.querySelector('h1')!.textContent).toBe('secret/private-docs#1');
+    expect(host.querySelector('ul')).toBeNull();
+    expect(onLoaded).toHaveBeenCalledTimes(1);
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(text()).toContain('must be installed on secret');
+    expect(onLoaded).toHaveBeenCalledTimes(1);
+    expect(onLoaded).not.toHaveBeenCalledWith(other);
+  });
+
+  test('a vault event that changes nothing about access does not reload the PR', async () => {
+    let opens = 0;
+    const counting: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { if (req.op === 'getPullRequest') opens++; return gw().call(req); } };
+    const v1: VaultStatus = { locked: false, configured: true, owners: [{ owner: 'outsider', login: 'octo', kind: 'fine-grained' }] };
+    const props: PrPageProps = { gateway: counting, mode: 'vault', pr: PR, vault: v1, appSlug: null, onOpenKeys: vi.fn() };
+    await act(async () => { root.render(<PrPage {...props} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(1);
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ ...v1.owners[0]!, login: 'renamed' }, { owner: 'acme', login: 'x', kind: 'classic' }] }} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(1);
+    expect(host.querySelector('h1')!.textContent).toContain('Rewrite');
+    // Locking does change what the PR can read.
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, locked: true }} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(2);
+  });
+
+  test('worker mode, not found on an owner the app is installed on: "check the link", not the install message', async () => {
+    const p = await show(gw({ getPullRequest: fail('not_found'), getWriteAccess: fail('not_found', { owner: 'outsider' }) }));
+    expect(text()).toContain('This pull request could not be found. Check the link.');
+    expect(text()).not.toContain('must be installed');
+    expect(link(/^Install/)).toBeUndefined();
+    expect(p.onLoaded).not.toHaveBeenCalled();
+  });
+
+  test('rate limiting says how long to wait', async () => {
+    await show(gw({ getPullRequest: fail('rate_limited', { retryAfterSec: 30 }) }));
+    expect(text()).toContain('Try again in 30 seconds');
+  });
+
+  test('your own key that has expired offers to add a new key for the owner', async () => {
+    const vault: VaultStatus = { locked: false, configured: true, owners: [{ owner: 'outsider', login: 'octo', kind: 'fine-grained' }] };
+    await show(gw({ getPullRequest: fail('token_expired') }), { mode: 'vault', vault });
+    expect(text()).toContain("didn't accept your key for outsider");
+    expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Add your own key for outsider')).toBe(true);
+  });
 });

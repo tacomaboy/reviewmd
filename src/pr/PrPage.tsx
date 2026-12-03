@@ -28,6 +28,14 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
   const { owner } = p.pr;
   const keysButton = (label: string) => <button type="button" className="primary" onClick={() => p.onOpenKeys({ owner, pr: p.pr })}>{label}</button>;
 
+  if (p.mode === 'worker' && error.code === 'not_found' && error.owner !== undefined) {
+    // The app is installed on this owner, so the link is the likely problem. Nothing is said about whether the repository exists.
+    return (
+      <div className="panel" role="alert">
+        <p>This pull request could not be found. Check the link.</p>
+      </div>
+    );
+  }
   if (p.mode === 'worker' && (error.code === 'not_installed' || error.code === 'not_found')) {
     // GitHub answers the same way for a private repository the app cannot see and one that is not there, so say neither.
     return (
@@ -46,7 +54,7 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
       </div>
     );
   }
-  if (p.mode === 'vault' && error.code === 'unauthorized') {
+  if (p.mode === 'vault' && (error.code === 'unauthorized' || error.code === 'token_expired')) {
     return (
       <div className="panel" role="alert">
         <p>GitHub didn't accept your key for {owner}. It may have expired or been revoked.</p>
@@ -63,7 +71,8 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
     );
   }
   const copy =
-    error.code === 'rate_limited' ? 'GitHub asked ReviewMD to slow down. Try again in a moment.'
+    error.code === 'rate_limited'
+      ? `GitHub asked ReviewMD to slow down. Try again in ${error.retryAfterSec !== undefined && error.retryAfterSec > 0 ? `${Math.ceil(error.retryAfterSec)} seconds` : 'a moment'}.`
     : error.code === 'upstream' ? "GitHub didn't answer as expected. Try again in a moment."
     : "ReviewMD couldn't open this pull request.";
   return (
@@ -93,7 +102,9 @@ function OpenFile({ pr, file, data }: { pr: PrRef; file: string; data: PrData })
 
 export function PrPage(p: PrPageProps) {
   const { pr, gateway, onLoaded } = p;
-  const { load, reload } = usePullRequest(gateway, pr, p.vault);
+  // Only what changes who can read the PR reloads it: the keys locking or unlocking, or a key for this owner coming or going.
+  const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
+  const { load, reload } = usePullRequest(gateway, pr, `${p.vault?.locked ?? 'none'}:${hasKey}`, p.mode === 'worker');
   const loaded = load.status === 'ready';
   useEffect(() => {
     if (loaded) onLoaded?.({ owner: pr.owner, repo: pr.repo, number: pr.number });

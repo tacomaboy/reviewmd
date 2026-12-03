@@ -776,6 +776,28 @@ describe('getWriteAccess', () => {
   });
 });
 
+describe('getWriteAccess on a missing pull request (app mode)', () => {
+  const missing = () => gql({ repository: { viewerPermission: 'WRITE', pullRequest: null } });
+
+  test('an installed owner: not_found carries the owner, so the page can say "check the link"', async () => {
+    const { x } = executor({ RMD_getWriteAccess: missing, 'GET /user/installations': () => json({ total_count: 1, installations: [{ account: { login: 'ACME' } }] }) }, { appMode: true });
+    expect(await x.call(R('getWriteAccess', {}))).toMatchObject({ ok: false, error: { code: 'not_found', owner: 'acme' } });
+  });
+
+  test('an owner that is not installed: plain not_found, no owner', async () => {
+    const { x } = executor({ RMD_getWriteAccess: missing, 'GET /user/installations': () => json({ total_count: 1, installations: [{ account: { login: 'other' } }] }) }, { appMode: true });
+    const r = await x.call(R('getWriteAccess', {}));
+    expect(r).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(!r.ok && r.error.owner).toBeUndefined();
+  });
+
+  test('token mode makes no installations call', async () => {
+    const { x, calls } = executor({ RMD_getWriteAccess: missing });
+    expect(await x.call(R('getWriteAccess', {}))).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe('prepare and decode are the pure halves', () => {
   test('prepare builds the request without any I/O and applies every sync rule', () => {
     const { x, calls } = executor({});

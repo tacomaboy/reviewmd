@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import worker from './index';
-import { handleConfig, type Env } from './config';
+import { githubOriginsOk, handleConfig, type Env } from './config';
 
 const limiter = { limit: async () => ({ success: true }) };
 
@@ -35,6 +35,33 @@ describe('config', () => {
       appSlug: 'reviewmd-dev',
       vaultOrigin: 'http://localhost:5174',
     });
+  });
+});
+
+describe('GitHub origins (C1)', () => {
+  const lo = { GITHUB_API_ORIGIN: 'http://localhost:5199', GITHUB_WEB_ORIGIN: 'http://localhost:5199' };
+  test('https is fine', () => {
+    expect(githubOriginsOk(baseEnv)).toBe(true);
+    expect(githubOriginsOk({ ...baseEnv, APP_ORIGIN: 'https://x.workers.dev' })).toBe(true);
+  });
+  test('http loopback is fine only when APP_ORIGIN is loopback', () => {
+    expect(githubOriginsOk({ ...baseEnv, ...lo })).toBe(true);
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_API_ORIGIN: 'http://127.0.0.1:1', GITHUB_WEB_ORIGIN: 'http://[::1]:2' })).toBe(true);
+    expect(githubOriginsOk({ ...baseEnv, ...lo, APP_ORIGIN: 'https://x.workers.dev' })).toBe(false);
+  });
+  test('http to a non-loopback host is refused', () => {
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_API_ORIGIN: 'http://api.github.com' })).toBe(false);
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_WEB_ORIGIN: 'http://github.com' })).toBe(false);
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_API_ORIGIN: 'http://api.github.com', GITHUB_WEB_ORIGIN: 'http://github.com', APP_ORIGIN: 'http://localhost:5173' })).toBe(false);
+  });
+  test('an unparsable origin is refused', () => {
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_API_ORIGIN: 'not a url' })).toBe(false);
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_WEB_ORIGIN: '' })).toBe(false);
+    expect(githubOriginsOk({ ...baseEnv, GITHUB_WEB_ORIGIN: 'ftp://github.com' })).toBe(false);
+  });
+  test('/api/config reports githubApp false when the origins are refused', async () => {
+    const res = handleConfig({ ...baseEnv, GITHUB_API_ORIGIN: 'http://api.github.com' });
+    expect(await res.json()).toEqual({ githubApp: false, appSlug: null, vaultOrigin: 'http://localhost:5174' });
   });
 });
 

@@ -19,10 +19,11 @@ export type PrData = {
 
 export type PrLoad = { status: 'loading' } | { status: 'error'; error: GatewayError } | { status: 'ready'; data: PrData };
 
-async function readFiles(gw: Gateway, pr: PrRef): Promise<{ files: PrFile[]; incomplete: boolean } | GatewayError> {
+async function readFiles(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<{ files: PrFile[]; incomplete: boolean } | GatewayError> {
   const files: PrFile[] = [];
   let page = 1;
   for (let i = 0; i < MAX_FILE_PAGES; i++) {
+    if (signal?.aborted) return { files, incomplete: true };
     const r = await gw.call({ op: 'listPrFiles', pr, vars: { page } });
     if (!r.ok) return i === 0 ? r.error : { files, incomplete: true };
     files.push(...r.data.files);
@@ -34,10 +35,11 @@ async function readFiles(gw: Gateway, pr: PrRef): Promise<{ files: PrFile[]; inc
   return { files, incomplete: true };
 }
 
-async function readCounts(gw: Gateway, pr: PrRef): Promise<Record<string, number> | null> {
+async function readCounts(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<Record<string, number> | null> {
   const counts: Record<string, number> = Object.create(null) as Record<string, number>;
   let after: string | null = null;
   for (let i = 0; i < MAX_THREAD_PAGES; i++) {
+    if (signal?.aborted) return null;
     const r: OpResult<'listThreads'> = await gw.call({ op: 'listThreads', pr, vars: { after } });
     if (!r.ok) return null;
     for (const t of r.data.threads as Thread[]) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
@@ -48,15 +50,26 @@ async function readCounts(gw: Gateway, pr: PrRef): Promise<Record<string, number
   return null;
 }
 
-/** Everything the PR page needs. `cancelled` means the caller stopped waiting: the result is not to be used. */
-export async function loadPullRequest(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<Exclude<PrLoad, { status: 'loading' }> | { status: 'cancelled' }> {
+/**
+ * Everything the PR page needs. `cancelled` means the caller stopped waiting: the result is not to be used.
+ * The gateway takes no abort signal, so a cancelled load simply stops asking for more pages.
+ * `installCheck` (the signed-in site only): when the PR is not found, also ask whether the app is installed on its owner; the error's `owner` is set if so.
+ */
+export async function loadPullRequest(gw: Gateway, pr: PrRef, signal?: AbortSignal, installCheck = false): Promise<Exclude<PrLoad, { status: 'loading' }> | { status: 'cancelled' }> {
   const first = await gw.call({ op: 'getPullRequest', pr, vars: {} });
   if (signal?.aborted) return { status: 'cancelled' };
-  if (!first.ok) return { status: 'error', error: first.error };
+  if (!first.ok) {
+    if (installCheck && first.error.code === 'not_found') {
+      const w = await gw.call({ op: 'getWriteAccess', pr, vars: {} });
+      if (signal?.aborted) return { status: 'cancelled' };
+      if (!w.ok && w.error.code === 'not_found' && w.error.owner !== undefined) return { status: 'error', error: { ...first.error, owner: w.error.owner } };
+    }
+    return { status: 'error', error: first.error };
+  }
   const [access, files, counts] = await Promise.all([
     gw.call({ op: 'getWriteAccess', pr, vars: {} }),
-    readFiles(gw, pr),
-    readCounts(gw, pr),
+    readFiles(gw, pr, signal),
+    readCounts(gw, pr, signal),
   ]);
   if (signal?.aborted) return { status: 'cancelled' };
   if ('code' in files) return { status: 'error', error: files };
@@ -66,22 +79,26 @@ export async function loadPullRequest(gw: Gateway, pr: PrRef, signal?: AbortSign
   };
 }
 
-/** Loads the PR whenever the gateway, the PR or `refreshKey` changes (a vault event, for example), or `reload` is called. */
-export function usePullRequest(gateway: Gateway | null, pr: PrRef, refreshKey?: unknown): { load: PrLoad; reload(): void } {
-  const [load, setLoad] = useState<PrLoad>({ status: 'loading' });
+/**
+ * Loads the PR whenever the gateway, the PR or `reloadKey` changes, or `reload` is called.
+ * The result is kept with the PR it belongs to, so a different PR reads as loading on the very first render (never the last PR's data).
+ */
+export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false): { load: PrLoad; reload(): void } {
+  const [done, setDone] = useState<{ id: string; gateway: Gateway; result: Exclude<PrLoad, { status: 'loading' }> } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const { owner, repo, number } = pr;
+  const id = `${owner}/${repo}#${number}`.toLowerCase();
 
   useEffect(() => {
     if (!gateway) return;
     const ctl = new AbortController();
-    setLoad({ status: 'loading' });
-    void loadPullRequest(gateway, { owner, repo, number }, ctl.signal).then((r) => {
-      if (r.status !== 'cancelled') setLoad(r);
+    void loadPullRequest(gateway, { owner, repo, number }, ctl.signal, installCheck).then((r) => {
+      if (r.status !== 'cancelled') setDone({ id, gateway, result: r });
     });
     return () => ctl.abort();
-  }, [gateway, owner, repo, number, refreshKey, attempt]);
+  }, [gateway, owner, repo, number, id, reloadKey, attempt, installCheck]);
 
-  const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  const reload = useCallback(() => { setDone(null); setAttempt((n) => n + 1); }, []);
+  const load: PrLoad = done !== null && done.id === id && done.gateway === gateway ? done.result : { status: 'loading' };
   return { load, reload };
 }

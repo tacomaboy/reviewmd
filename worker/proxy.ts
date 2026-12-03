@@ -3,7 +3,7 @@ import { gwError } from '../shared/gateway/errors';
 import { createExecutor } from '../shared/gateway/execute';
 import { WriteLimiter } from '../shared/gateway/limiter';
 import type { GatewayError, OpRequest } from '../shared/gateway/types';
-import type { Env } from './config';
+import { githubOriginsOk, type Env } from './config';
 import { COOKIE_SESSION, readCookies, type SessionPayload } from './cookies';
 import { checkApiRequest } from './guards';
 import { apiError, withApiHeaders } from './headers';
@@ -96,6 +96,9 @@ export async function handleProxy(
   if (spec.write && !(await env.WRITE_LIMITER.limit({ key: access.sid })).success) {
     return fault(429, gwError('write_cap', { retryAfterSec: RETRY_AFTER_SEC }), requestId);
   }
+
+  // The token only ever goes to an https GitHub (or a loopback one in local dev).
+  if (!githubOriginsOk(env)) return fault(200, gwError('upstream'), requestId);
 
   // One executor per request: the Worker keeps no state between requests.
   const exec = createExecutor({

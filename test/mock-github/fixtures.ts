@@ -104,7 +104,7 @@ const appFile = (): FixtureFile => ({ filename: 'src/app.ts', status: 'modified'
 
 // ---------- threads ----------
 
-const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const person = (login: string) => ({ login, avatarUrl: `https://example.invalid/${login}.png` });
 
 let commentSeq = 0;
@@ -188,6 +188,11 @@ export function fixturePrs(): FixturePr[] {
     base({ owner: 'acme', repo: 'locked', number: 1, title: 'Locked discussion', locked: true, viewerPermission: 'READ', viewerCanEditFiles: false, files: [guideFile()] }),
     // Public, and the app is not installed on its owner.
     base({ owner: 'outsider', repo: 'public-docs', number: 1, title: 'A public change', isPrivate: false, viewerPermission: 'READ', viewerCanEditFiles: false, files: [guideFile(), appFile()] }),
+    // More than one page of files (the mock pages by 100).
+    base({
+      owner: 'acme', repo: 'big', number: 1, title: 'A very large change',
+      files: Array.from({ length: 101 }, (_, i): FixtureFile => ({ filename: `docs/part-${String(i + 1).padStart(3, '0')}.md`, status: 'added', sha: (i + 1).toString(16).padStart(40, '0'), additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+x' })),
+    }),
     // Private, and the app is not installed on its owner.
     base({ owner: 'secret', repo: 'private-docs', number: 1, title: 'A private change', files: [guideFile()] }),
   ]);

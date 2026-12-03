@@ -291,6 +291,11 @@ export function createExecutor(o: ExecutorOptions): Executor {
     const exchange = async (): Promise<OpResult> => {
       const res = await send(up, req.op === 'renderMarkdown');
       const r = decode(req.op, res, { pr: req.pr, vars: req.vars });
+      if (req.op === 'getWriteAccess' && o.appMode && !r.ok && r.error.code === 'not_found') {
+        // A pull request that is not there, on an owner the app is installed on: say so (the owner field), so the page can say "check the link".
+        const inst = await appInstalled(req.pr, token);
+        return inst === true ? { ok: false, error: gwError('not_found', { owner: req.pr.owner }) } : r;
+      }
       if (!r.ok || !(req.op === 'getWriteAccess' && o.appMode)) return r;
       const inst = await appInstalled(req.pr, token);
       if (typeof inst !== 'boolean') return inst;

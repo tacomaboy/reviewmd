@@ -128,7 +128,7 @@ describe('loadPullRequest', () => {
   });
 
   test('getPullRequest failing is an error carrying the gateway error, and nothing else is asked', async () => {
-    for (const code of ['not_found', 'not_installed', 'locked', 'unauthorized'] as const) {
+    for (const code of ['not_installed', 'locked', 'unauthorized'] as const) {
       const { gw, calls } = gateway({ getPullRequest: () => err(code) });
       const r = await loadPullRequest(gw, PR);
       expect(r).toMatchObject({ status: 'error', error: { code } });
@@ -158,5 +158,38 @@ describe('loadPullRequest', () => {
     const { gw } = gateway(base);
     ctl.abort();
     expect(await loadPullRequest(gw, PR, ctl.signal)).toEqual({ status: 'cancelled' });
+  });
+
+  test('not_found with the install check on: an installed owner is reported on the error (and nothing else is asked)', async () => {
+    const { gw, calls } = gateway({
+      getPullRequest: () => err('not_found'),
+      getWriteAccess: () => ({ ok: false, error: { code: 'not_found', message: 'x', owner: 'acme' } }),
+    });
+    expect(await loadPullRequest(gw, PR, undefined, true)).toMatchObject({ status: 'error', error: { code: 'not_found', owner: 'acme' } });
+    expect(calls.map((c) => c.op)).toEqual(['getPullRequest', 'getWriteAccess']);
+  });
+
+  test('not_found with the install check on but the owner not installed: the plain error', async () => {
+    const { gw } = gateway({ getPullRequest: () => err('not_found'), getWriteAccess: () => err('not_found') });
+    const r = await loadPullRequest(gw, PR, undefined, true);
+    expect(r).toMatchObject({ status: 'error', error: { code: 'not_found' } });
+    expect(r.status === 'error' && r.error.owner).toBeUndefined();
+  });
+
+  test('not_found without the install check asks nothing more', async () => {
+    const { gw, calls } = gateway({ getPullRequest: () => err('not_found') });
+    await loadPullRequest(gw, PR);
+    expect(calls.map((c) => c.op)).toEqual(['getPullRequest']);
+  });
+
+  test('a load that is aborted while reading stops asking for more pages', async () => {
+    const ctl = new AbortController();
+    const pages: number[] = [];
+    const { gw } = gateway({
+      ...base,
+      listPrFiles: (req) => { pages.push(req.vars.page); if (req.vars.page === 2) ctl.abort(); return ok<'listPrFiles'>({ files: [f(`d/${req.vars.page}.md`)], nextPage: req.vars.page + 1 }); },
+    });
+    expect(await loadPullRequest(gw, PR, ctl.signal)).toEqual({ status: 'cancelled' });
+    expect(pages).toEqual([1, 2]);
   });
 });

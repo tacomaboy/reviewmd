@@ -102,6 +102,8 @@ test.describe('your own key', () => {
 // Mode 2 goes through the real Worker, which is pointed at the mock server (see wrangler.jsonc env `e2e`).
 test.describe('Sign in with GitHub', () => {
   async function signIn(page: Page): Promise<void> {
+    // No request escapes to the real GitHub, in any of these tests.
+    await page.context().route(/github(usercontent)?\.com/, (route) => route.abort());
     await page.goto('/');
     await page.getByRole('link', { name: 'Sign in with GitHub' }).click();
     // The mock's authorize page redirects straight back; the Worker finishes the sign-in and returns to the app.
@@ -110,7 +112,6 @@ test.describe('Sign in with GitHub', () => {
   }
 
   test('sign in → paste a PR link → file list → sign out', async ({ page }) => {
-    await page.context().route(/github(usercontent)?\.com/, (route) => route.abort());
     await signIn(page);
     await pastePr(page, 'acme/docs#1');
     await expect(page.getByRole('heading', { level: 1 })).toContainText('Rewrite the contributor guide');

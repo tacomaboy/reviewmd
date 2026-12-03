@@ -154,6 +154,15 @@ describe('what reaches GitHub', () => {
   });
 });
 
+describe('refused GitHub origins (C1)', () => {
+  test('an http GitHub origin gets the generic upstream error and no fetch, so no token leaves', async () => {
+    const { deps, calls } = stub(() => new Response('[]', { status: 200 }));
+    const res = await handleProxy(await post(FILES), makeEnv({ GITHUB_API_ORIGIN: 'http://api.github.com', GITHUB_WEB_ORIGIN: 'http://github.com' }), RID, deps);
+    expect(calls).toHaveLength(0);
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'upstream' }, requestId: RID });
+  });
+});
+
 describe('responses', () => {
   test('a stream op returns the upstream body unread, with X-RMD-Raw: 1 and rebuilt headers', async () => {
     let upstreamBody: ReadableStream<Uint8Array> | null = null;

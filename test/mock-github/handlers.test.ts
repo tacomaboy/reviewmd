@@ -251,4 +251,30 @@ describe('the mock is test-only', () => {
     const offenders = ROOTS.flatMap((r) => walk(r)).filter((f) => /test\/mock-github|mock-github\//.test(readFileSync(f, 'utf8')) && !/\.test\.tsx?$/.test(f));
     expect(offenders).toEqual([]);
   });
+
+  test('listPrFiles follows the Link header across pages (101 files: 100, then 1)', async () => {
+    const { call } = setup();
+    const big = { owner: 'acme', repo: 'big', number: 1 };
+    const first = await call('listPrFiles', { page: 1 }, big);
+    if (!first.ok) throw new Error('page 1');
+    expect(first.data.files).toHaveLength(100);
+    expect(first.data.nextPage).toBe(2);
+    const second = await call('listPrFiles', { page: 2 }, big);
+    if (!second.ok) throw new Error('page 2');
+    expect(second.data.files).toHaveLength(1);
+    expect(second.data.nextPage).toBeNull();
+  });
+
+  test('comments written through the mock come back HTML-escaped, like GitHub', async () => {
+    const { call } = setup();
+    const created = await call('createPendingReview', { commitOid: HEAD_OID });
+    const reviewId = created.ok ? created.data.reviewId : (await call('getPendingReview', {}) as { ok: true; data: { reviewId: string } }).data.reviewId;
+    const draft = await call('addDraftThread', { reviewId, path: 'docs/guide.md', body: 'a <b>&</b> c', subjectType: 'LINE', line: 2 });
+    if (!draft.ok) throw new Error('draft');
+    await call('updateDraft', { commentId: draft.data.commentId, body: 'x <i>y</i>' });
+    const threads = await call('listThreads', { after: null });
+    if (!threads.ok) throw new Error('threads');
+    const html = threads.data.threads.flatMap((t) => t.comments).find((c) => c.id === draft.data.commentId)!.bodyHtml;
+    expect(html).toBe('<p>x &lt;i&gt;y&lt;/i&gt;</p>');
+  });
 });
