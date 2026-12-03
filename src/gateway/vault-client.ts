@@ -1,6 +1,7 @@
 // The app's side of the key vault. The app never sees a token: it sends { op, pr, vars } over a private MessageChannel
 // port to the hidden vault frame, which runs the gateway executor with the stored key.
-import type { Gateway, GatewayError, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
+import { validatePr } from '../../shared/gateway/catalog';
+import type { Gateway, GatewayError, PrRef, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
 import {
   PORT_MESSAGE_VERSION, isOpResult, isValidOwner, isVaultEvent, isVaultResponse, isVaultStatus,
   type VaultEventName, type VaultStatus,
@@ -24,10 +25,26 @@ export interface VaultGateway extends Gateway {
   /** Rejects with `VaultUnavailableError` when the vault does not answer. */
   status(): Promise<VaultStatus>;
   /** Opens the vault's key page in a popup. Call it from a click. Returns nothing: the popup holds no link back to the app. */
-  openKeys(owner?: string): void;
+  openKeys(o?: KeysWindowOptions): void;
   onEvent(cb: (e: VaultClientEvent) => void): () => void;
   /** Removes the frame and fails anything still waiting. */
   dispose(): void;
+}
+
+/** Which owner's key is wanted and which PR is open. Invalid parts are left out. */
+export type KeysWindowOptions = { owner?: string; pr?: PrRef };
+
+/**
+ * Opens the vault's key page in a popup. It needs no gateway, so a click can open it before the vault frame has loaded.
+ * Call it from a click handler: a popup opened from a user gesture can close itself afterwards.
+ */
+export function openKeysWindow(vaultOrigin: string, o: KeysWindowOptions = {}): void {
+  let hash = 'from=app';
+  if (isValidOwner(o.owner)) hash += `&owner=${encodeURIComponent(o.owner)}`;
+  const pr = o.pr === undefined ? null : validatePr(o.pr);
+  if (pr && isValidOwner(pr.owner)) hash += `&pr=${pr.owner}/${pr.repo}/${pr.number}`;
+  // noopener: neither window keeps a handle to the other. The keys page learns it came from the app via #from=app.
+  window.open(`${vaultOrigin.replace(/\/+$/, '')}/keys.html#${hash}`, 'rmd-keys', 'popup,width=520,height=680,noopener,noreferrer');
 }
 
 export type VaultGatewayOptions = {
@@ -132,10 +149,8 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
       if (!s) throw new VaultUnavailableError();
       return s;
     },
-    openKeys(owner) {
-      const hash = `from=app${isValidOwner(owner) ? `&owner=${encodeURIComponent(owner)}` : ''}`;
-      // noopener: neither window keeps a handle to the other. The keys page learns it came from the app via #from=app.
-      window.open(`${vaultOrigin}/keys.html#${hash}`, 'rmd-keys', 'popup,width=520,height=680,noopener,noreferrer');
+    openKeys(o) {
+      openKeysWindow(vaultOrigin, o);
     },
     onEvent(cb) {
       listeners.add(cb);

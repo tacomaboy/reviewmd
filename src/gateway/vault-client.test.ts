@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { VaultUnavailableError, createVaultGateway, type VaultGateway } from './vault-client';
+import { VaultUnavailableError, createVaultGateway, openKeysWindow, type VaultGateway } from './vault-client';
 
 const VAULT = 'https://vault.example';
 const APP = 'https://app.example';
@@ -196,23 +196,44 @@ describe('vault client', () => {
 
   describe('openKeys', () => {
     const open = () => vi.spyOn(window, 'open').mockImplementation(() => null);
+    const FEATURES = 'popup,width=520,height=680,noopener,noreferrer';
 
     test('opens the keys page with from=app, noopener and the owner', async () => {
       const { gw } = await start();
       const spy = open();
-      expect(gw.openKeys('Acme-Corp')).toBeUndefined();
-      expect(spy).toHaveBeenCalledWith(`${VAULT}/keys.html#from=app&owner=Acme-Corp`, 'rmd-keys', 'popup,width=520,height=680,noopener,noreferrer');
+      expect(gw.openKeys({ owner: 'Acme-Corp' })).toBeUndefined();
+      expect(spy).toHaveBeenCalledWith(`${VAULT}/keys.html#from=app&owner=Acme-Corp`, 'rmd-keys', FEATURES);
     });
 
-    test('without an owner, or with an invalid one, the owner is left out', async () => {
+    test('adds the PR the user is reviewing', async () => {
+      const { gw } = await start();
+      const spy = open();
+      gw.openKeys({ owner: 'acme', pr: { owner: 'acme', repo: 'my.docs_1', number: 12 } });
+      expect(spy).toHaveBeenCalledWith(`${VAULT}/keys.html#from=app&owner=acme&pr=acme/my.docs_1/12`, 'rmd-keys', FEATURES);
+      gw.openKeys({ pr: { owner: 'acme', repo: 'docs', number: 3 } });
+      expect(spy.mock.calls.at(-1)![0]).toBe(`${VAULT}/keys.html#from=app&pr=acme/docs/3`);
+    });
+
+    test('without options, or with invalid parts, those parts are left out', async () => {
       const { gw } = await start();
       const spy = open();
       gw.openKeys();
-      for (const bad of ['-a', 'a-', 'a--b', '', 'a'.repeat(40), 'a b', 'a&owner=x', '../x']) gw.openKeys(bad);
+      gw.openKeys({});
+      for (const bad of ['-a', 'a-', 'a--b', '', 'a'.repeat(40), 'a b', 'a&owner=x', '../x']) gw.openKeys({ owner: bad });
       for (const call of spy.mock.calls) expect(call[0]).toBe(`${VAULT}/keys.html#from=app`);
-      expect(spy).toHaveBeenCalledTimes(9);
-      gw.openKeys('a'.repeat(39));
+      expect(spy).toHaveBeenCalledTimes(10);
+      gw.openKeys({ owner: 'a'.repeat(39) });
       expect(spy.mock.calls.at(-1)![0]).toBe(`${VAULT}/keys.html#from=app&owner=${'a'.repeat(39)}`);
+      for (const pr of [{ owner: 'a', repo: '..', number: 1 }, { owner: 'a', repo: 'b', number: 0 }, { owner: 'a/b', repo: 'c', number: 1 }, { owner: 'a', repo: 'b&x=1', number: 1 }, { owner: 'a', repo: 'b', number: 1.5 }]) {
+        gw.openKeys({ owner: 'acme', pr });
+        expect(spy.mock.calls.at(-1)![0]).toBe(`${VAULT}/keys.html#from=app&owner=acme`);
+      }
+    });
+
+    test('openKeysWindow works without a gateway, so a click can open it before the vault has loaded', () => {
+      const spy = open();
+      openKeysWindow(`${VAULT}/`, { owner: 'acme' });
+      expect(spy).toHaveBeenCalledWith(`${VAULT}/keys.html#from=app&owner=acme`, 'rmd-keys', FEATURES);
     });
   });
 });

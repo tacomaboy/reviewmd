@@ -17,9 +17,11 @@ npm run dev                      # the app, at http://localhost:5173
 npm run dev:vault                # the vault, at http://localhost:5174 (second terminal)
 ```
 
+Start the vault too if you want to try "Your own key": the sign-in page opens the key window at the vault's address, and the app is built to know that address (see below). "Sign in with GitHub" only shows up when `.dev.vars` is filled in.
+
 Other commands: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. `npm run test:contract` runs live checks against a GitHub test org and does nothing unless you set it up; see `contract/README.md`.
 
-Without `REVIEWMD_APP_ORIGIN` and `REVIEWMD_VAULT_ORIGIN` set, builds and dev servers use the local addresses above. `npm run deploy` refuses to run unless both are set to real `https://` addresses (not `localhost`).
+Without `REVIEWMD_APP_ORIGIN` and `REVIEWMD_VAULT_ORIGIN` set, builds and dev servers use the local addresses above. Both addresses are baked into the app at build time (the app needs the vault's, the vault needs the app's), so set them the same way for `npm run dev`, `npm run build` and `npm run deploy`. `npm run test:e2e` starts both on their own ports (5273 and 5274) and sets them for you. `npm run deploy` refuses to run unless both are set to real `https://` addresses (not `localhost`).
 
 Installs run with `ignore-scripts=true` (see `.npmrc`). No package needs an install script right now; if one ever does, it will be listed here.
 

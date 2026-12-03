@@ -1,3 +1,207 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import type { PrRef } from '../shared/gateway/types';
+import { SignIn } from './auth/SignIn';
+import { signinNotice, stripSigninParam } from './auth/session';
+import { VAULT_ORIGIN } from './config';
+import { AUTHORIZATIONS_URL, TAKEN_OVER_MESSAGE } from './gateway/worker-gateway';
+import { openKeysWindow } from './gateway/vault-client';
+import { useGateway, type Notice } from './gateway/use-gateway';
+import { hashForPr, parsePrInput, routeFromHash, type Route } from './routes';
+import { RecentPrs } from './storage/recent-prs';
+import { applyTheme, loadTheme, saveTheme, type Theme } from './theme/theme';
+
+const vaultHost = (() => {
+  try { return new URL(VAULT_ORIGIN).host; } catch { return VAULT_ORIGIN; }
+})();
+
+const hhmm = (ms: number) => {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+
+function NoticeText({ notice }: { notice: Notice }) {
+  switch (notice) {
+    case 'taken-over': {
+      // TAKEN_OVER_MESSAGE ends with the address; show that part as a real link.
+      const text = TAKEN_OVER_MESSAGE.slice(0, TAKEN_OVER_MESSAGE.indexOf(AUTHORIZATIONS_URL));
+      return <>{text}<a href={AUTHORIZATIONS_URL} target="_blank" rel="noopener noreferrer">{AUTHORIZATIONS_URL}</a></>;
+    }
+    case 'expired': return <>Your GitHub sign-in ended. Please sign in again.</>;
+    case 'vault-keys-remain': return <>To erase the keys saved on this device, confirm Sign out in the Keys window.</>;
+    case 'server-unreachable': return <>You're signed out here, but ReviewMD couldn't reach the server to end the sign-in. Try signing out again later.</>;
+  }
+}
+
 export function App() {
-  return <h1>ReviewMD</h1>;
+  const gw = useGateway();
+  const [route, setRoute] = useState<Route>(() => routeFromHash(location.hash));
+  const [theme, setTheme] = useState<Theme>(() => loadTheme());
+  const [signinCode] = useState(() => signinNotice(stripSigninParam()));
+  const [prText, setPrText] = useState('');
+  const [prError, setPrError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const on = () => setRoute(routeFromHash(location.hash));
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+
+  const openPr = route.kind === 'pr' ? route.pr : null;
+  const { phase, userKey } = gw;
+  useEffect(() => {
+    if (phase === 'ready' && userKey && openPr) RecentPrs.add(userKey, openPr);
+  }, [phase, userKey, openPr]);
+
+  const pickTheme = (t: Theme) => { setTheme(t); saveTheme(t); applyTheme(t); };
+  const keysFor = () => (openPr ? { owner: openPr.owner, pr: openPr } : {});
+  const returnTo = openPr ? `/${hashForPr(openPr)}` : '/';
+
+  function submitPr(e: FormEvent) {
+    e.preventDefault();
+    const pr = parsePrInput(prText);
+    if (!pr) { setPrError('That doesn\u2019t look like a pull request link. Try https://github.com/owner/repo/pull/12 or owner/repo#12.'); return; }
+    setPrError(null);
+    setPrText('');
+    location.hash = hashForPr(pr);
+  }
+
+  const vaultSignedIn = !!gw.vault && gw.vault.configured && !gw.vault.locked && gw.vault.owners.length > 0;
+  const notice = gw.notice ? <p className="notice" role="alert"><NoticeText notice={gw.notice} /></p> : null;
+
+  let body;
+  if (phase === 'checking') body = <p className="muted" role="status">Checking your sign-in…</p>;
+  else if (phase === 'check-failed') {
+    body = (
+      <div className="panel">
+        <p role="alert">Couldn't check your sign-in. Your saved data is untouched.</p>
+        <button type="button" onClick={gw.retry}>Try again</button>
+      </div>
+    );
+  } else if (phase === 'vault-unavailable') {
+    body = (
+      <div className="panel">
+        <p role="alert">The key vault isn't responding.</p>
+        <button type="button" onClick={gw.retry}>Try again</button>
+      </div>
+    );
+  } else if (phase === 'signed-out') {
+    body = (
+      <>
+        {notice}
+        <SignIn
+          vaultHost={vaultHost}
+          returnTo={returnTo}
+          notice={signinCode}
+          onOwnKey={() => { openKeysWindow(VAULT_ORIGIN, keysFor()); gw.chooseVault(); }}
+        />
+      </>
+    );
+  } else {
+    body = (
+      <>
+        {notice}
+        {gw.mode === 'vault' && !vaultSignedIn ? (
+          <div className="panel">
+            <p>{gw.vault?.locked ? 'Your keys are locked.' : 'Add a key to start reviewing.'}</p>
+            <button type="button" className="primary" onClick={() => openKeysWindow(VAULT_ORIGIN, keysFor())}>
+              {gw.vault?.locked ? 'Unlock your keys' : 'Add a key'}
+            </button>
+          </div>
+        ) : null}
+        {route.kind === 'pr' ? <PrPlaceholder pr={route.pr} /> : (
+          <Home
+            recent={userKey ? RecentPrs.list(userKey) : []}
+            text={prText}
+            error={prError}
+            onText={setPrText}
+            onSubmit={submitPr}
+          />
+        )}
+      </>
+    );
+  }
+
+  const signedIn = phase === 'ready' && (gw.mode === 'worker' || vaultSignedIn);
+  return (
+    <div className="app">
+      <header className="app-header">
+        <a className="brand" href="#/">ReviewMD</a>
+        <div className="spacer" />
+        {signedIn ? (
+          <span className="who" data-role="who">
+            {gw.mode === 'worker' ? <>Signed in as {gw.login}</> : <>Signed in with your own key{gw.vault && gw.vault.owners.length ? ` (${gw.vault.owners.map((o) => o.login).join(', ')})` : ''}</>}
+          </span>
+        ) : null}
+        <label className="theme">
+          <span>Theme</span>
+          <select value={theme} onChange={(e) => pickTheme(e.target.value as Theme)}>
+            <option value="system">Match my device</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+        {phase === 'ready' && gw.mode === 'vault' ? (
+          <button type="button" onClick={() => openKeysWindow(VAULT_ORIGIN, keysFor())}>Keys</button>
+        ) : null}
+        {phase === 'ready' ? (
+          <button
+            type="button"
+            onClick={() => {
+              // Opened here, in the click, so the Keys window is a popup from a user action. The app cannot erase vault keys itself.
+              if (gw.mode === 'vault') openKeysWindow(VAULT_ORIGIN);
+              void gw.signOut();
+            }}
+          >Sign out</button>
+        ) : null}
+        {phase === 'ready' && gw.mode === 'worker' ? (
+          <button type="button" title="Removes ReviewMD's access on GitHub for every device you used" onClick={() => void gw.signOutEverywhere()}>Sign out everywhere</button>
+        ) : null}
+      </header>
+      {gw.slowDownUntil !== null ? (
+        <p className="banner" role="status">GitHub asked ReviewMD to slow down; retrying at {hhmm(gw.slowDownUntil)}</p>
+      ) : null}
+      <main>{body}</main>
+      {phase === 'ready' && gw.mode === 'worker' ? (
+        <footer className="app-footer">
+          "Sign out everywhere" also removes ReviewMD's access to your GitHub account on every device. You can sign in again any time.
+        </footer>
+      ) : null}
+    </div>
+  );
+}
+
+function Home(p: { recent: PrRef[]; text: string; error: string | null; onText(s: string): void; onSubmit(e: FormEvent): void }) {
+  return (
+    <section className="home">
+      <h1>Open a pull request</h1>
+      <form onSubmit={p.onSubmit}>
+        <label htmlFor="pr-input">Paste a pull request link</label>
+        <div className="row">
+          <input id="pr-input" type="text" value={p.text} onChange={(e) => p.onText(e.target.value)} placeholder="https://github.com/owner/repo/pull/12" autoComplete="off" spellCheck={false} />
+          <button type="submit" className="primary">Open</button>
+        </div>
+        {p.error ? <p className="notice" role="alert">{p.error}</p> : null}
+      </form>
+      {p.recent.length ? (
+        <>
+          <h2>Recent</h2>
+          <ul className="recent">
+            {p.recent.map((r) => (
+              <li key={`${r.owner}/${r.repo}#${r.number}`}><a href={hashForPr(r)}>{r.owner}/{r.repo}#{r.number}</a></li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function PrPlaceholder({ pr }: { pr: PrRef }) {
+  return (
+    <section className="home">
+      <h1>{pr.owner}/{pr.repo}#{pr.number}</h1>
+      <p className="muted">Opening this pull request…</p>
+      <p><a href="#/">Back to start</a></p>
+    </section>
+  );
 }

@@ -1,0 +1,105 @@
+import { describe, expect, test } from 'vitest';
+import type { Gateway, GatewayError, OpRequest, OpResult } from '../../shared/gateway/types';
+import { withWriteQueue } from './write-queue';
+
+type Fake = { call(r: OpRequest): Promise<OpResult> };
+const queue = (fake: Fake, o: Parameters<typeof withWriteQueue>[1]) => withWriteQueue(fake as Gateway, o);
+const PR = { owner: 'a', repo: 'b', number: 1 };
+const write = (n: number): OpRequest => ({ op: 'replyToThread', pr: PR, vars: { threadId: `T${n}`, body: `body ${n}` } });
+const read: OpRequest = { op: 'getViewer', pr: PR, vars: {} };
+const rl = (retryAfterSec?: number): OpResult => ({ ok: false, error: { code: 'rate_limited', message: 'slow', ...(retryAfterSec === undefined ? {} : { retryAfterSec }) } as GatewayError });
+const good: OpResult = { ok: true, data: { commentId: 'C', state: 'PENDING' } } as OpResult;
+
+/** A fake clock: `sleep` advances it, so nothing really waits. */
+function clock() {
+  let t = 1_000_000;
+  const sleeps: number[] = [];
+  return { now: () => t, sleep: async (ms: number) => { sleeps.push(ms); t += ms; }, sleeps, advance: (ms: number) => { t += ms; } };
+}
+
+describe('withWriteQueue', () => {
+  test('writes are sent one at a time at least 1000ms apart (three writes)', async () => {
+    const c = clock();
+    const starts: number[] = [];
+    let inFlight = 0, maxInFlight = 0;
+    const inner = {
+      async call() {
+        starts.push(c.now()); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+        await Promise.resolve(); c.advance(10); inFlight--;
+        return good;
+      },
+    };
+    const gw = queue(inner, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    await Promise.all([gw.call(write(1)), gw.call(write(2)), gw.call(write(3))]);
+    expect(maxInFlight).toBe(1);
+    expect(starts).toHaveLength(3);
+    expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(1000);
+    expect(starts[2]! - starts[1]!).toBeGreaterThanOrEqual(1000);
+  });
+
+  test('reads pass straight through, unqueued and unspaced', async () => {
+    const c = clock();
+    let n = 0;
+    const gw = queue({ async call() { n++; return good; } }, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    await Promise.all([gw.call(read), gw.call(read), gw.call(read)]);
+    expect(n).toBe(3);
+    expect(c.sleeps).toEqual([]);
+  });
+
+  test('a write hitting rate_limited stays queued, is retried after retryAfterSec, and onSlowDown gets the retry time', async () => {
+    const c = clock();
+    const slow: Array<number | null> = [];
+    const answers = [rl(30), good, good];
+    const seen: string[] = [];
+    const inner = { async call(r: OpRequest) { seen.push((r.vars as { threadId: string }).threadId); return answers.shift()!; } };
+    const gw = queue(inner, { onSlowDown: (u) => slow.push(u), now: c.now, sleep: c.sleep });
+    const t0 = c.now();
+    const [a, b] = await Promise.all([gw.call(write(1)), gw.call(write(2))]);
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
+    expect(c.sleeps).toContain(30_000);
+    expect(slow[0]).toBe(t0 + 30_000);
+    expect(slow.at(-1)).toBeNull(); // banner cleared afterwards
+    // the first write is retried before the second is allowed to start
+    expect(seen).toEqual(['T1', 'T1', 'T2']);
+  });
+
+  test('retryAfterSec defaults to 60 when absent', async () => {
+    const c = clock();
+    const slow: Array<number | null> = [];
+    const answers = [rl(), good];
+    const gw = queue({ async call() { return answers.shift()!; } }, { onSlowDown: (u) => slow.push(u), now: c.now, sleep: c.sleep });
+    const t0 = c.now();
+    await gw.call(write(1));
+    expect(slow[0]).toBe(t0 + 60_000);
+    expect(c.sleeps).toContain(60_000);
+  });
+
+  test('after 3 tries the error is returned (the composer keeps its text)', async () => {
+    const c = clock();
+    let calls = 0;
+    const slow: Array<number | null> = [];
+    const gw = queue({ async call() { calls++; return rl(5); } }, { onSlowDown: (u) => slow.push(u), now: c.now, sleep: c.sleep });
+    const r = await gw.call(write(1));
+    expect(calls).toBe(3);
+    expect(r).toMatchObject({ ok: false, error: { code: 'rate_limited' } });
+    expect(slow.at(-1)).toBeNull();
+  });
+
+  test('other errors are returned at once, without retrying', async () => {
+    const c = clock();
+    let calls = 0;
+    const gw = queue({ async call() { calls++; return { ok: false, error: { code: 'conflict', message: 'm' } } as OpResult; } }, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    expect(await gw.call(write(1))).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    expect(calls).toBe(1);
+  });
+
+  test('the client cap (20 per minute) answers write_cap instead of queueing without bound', async () => {
+    const c = clock();
+    const gw = queue({ async call() { return good; } }, { onSlowDown() {}, now: c.now, sleep: async (ms) => { c.advance(0); void ms; } });
+    const results: OpResult[] = [];
+    for (let i = 0; i < 21; i++) results.push(await gw.call(write(i)));
+    expect(results.slice(0, 20).every((r) => r.ok)).toBe(true);
+    expect(results[20]).toMatchObject({ ok: false, error: { code: 'write_cap' } });
+  });
+});

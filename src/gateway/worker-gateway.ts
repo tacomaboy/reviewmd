@@ -1,0 +1,196 @@
+// Mode 1 (GitHub sign-in): the page sends { op, pr, vars } to the Worker, which holds the token in a cookie the
+// page can never read. The Worker answers 401 when the access token has run out; this gateway then refreshes it.
+import { gwError } from '../../shared/gateway/errors';
+import type { Gateway, GatewayError, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
+import { isOpResult } from '../../shared/vault-protocol';
+import { postJson, readSession, type Session } from '../auth/session';
+
+export const LOCK_NAME = 'rmd-token';
+export const REFRESH_AHEAD_MS = 5 * 60_000;
+export const TAKEN_OVER_MESSAGE =
+  "Your session may have been taken over. Sign in again, and check ReviewMD's access at https://github.com/settings/apps/authorizations";
+export const AUTHORIZATIONS_URL = 'https://github.com/settings/apps/authorizations';
+
+export type LockLike = { request<T>(name: string, options: { mode: 'shared' | 'exclusive' }, cb: () => Promise<T>): Promise<T> };
+
+/** Same shared/exclusive rules as the browser's Web Locks, inside one page. Used where `navigator.locks` is missing. */
+export function createMemoryLocks(): LockLike {
+  type Waiter = { mode: 'shared' | 'exclusive'; grant: () => void };
+  const names = new Map<string, { readers: number; writer: boolean; queue: Waiter[] }>();
+  const stateOf = (n: string) => {
+    let s = names.get(n);
+    if (!s) names.set(n, (s = { readers: 0, writer: false, queue: [] }));
+    return s;
+  };
+  function pump(s: { readers: number; writer: boolean; queue: Waiter[] }): void {
+    for (;;) {
+      const head = s.queue[0];
+      if (!head) return;
+      if (head.mode === 'exclusive') {
+        if (s.readers > 0 || s.writer) return;
+        s.writer = true;
+      } else {
+        if (s.writer) return;
+        s.readers++;
+      }
+      s.queue.shift();
+      head.grant();
+    }
+  }
+  return {
+    async request<T>(name: string, o: { mode: 'shared' | 'exclusive' }, cb: () => Promise<T>): Promise<T> {
+      const s = stateOf(name);
+      await new Promise<void>((grant) => { s.queue.push({ mode: o.mode, grant }); pump(s); });
+      try {
+        return await cb();
+      } finally {
+        if (o.mode === 'exclusive') s.writer = false;
+        else s.readers--;
+        pump(s);
+      }
+    },
+  };
+}
+
+export type AuthLostReason = 'expired' | 'taken_over';
+export type RestoreResult = { kind: 'in'; session: Session } | { kind: 'out'; takenOver?: true } | { kind: 'error' };
+export interface WorkerGateway extends Gateway {
+  /**
+   * Page load: reads the sign-in. With `tryRefresh` (this device has signed in with GitHub before) a signed-out answer gets
+   * one refresh attempt, since the access cookie may have lapsed while the refresh one is still good. Only a failed
+   * read is "could not check"; a refresh that does not work just means signed out.
+   */
+  restore(o?: { tryRefresh?: boolean }): Promise<RestoreResult>;
+  /** Fired when the sign-in is over for good (never for a network or GitHub hiccup). */
+  onAuthLost(cb: (why: AuthLostReason) => void): () => void;
+}
+
+export type WorkerGatewayOptions = { fetch?: typeof fetch; locks?: LockLike; now?: () => number };
+
+type Refresh = 'ok' | 'signed_out' | 'taken_over' | 'error';
+type Posted = { kind: 'result'; result: OpResult } | { kind: 'auth' };
+
+const upstream = (): OpResult => ({ ok: false, error: gwError('upstream') });
+const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+
+export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway {
+  const f: typeof fetch = o.fetch ?? ((u, i) => globalThis.fetch(u, i));
+  const now = o.now ?? (() => Date.now());
+  const locks: LockLike = o.locks ?? (typeof navigator !== 'undefined' && navigator.locks ? (navigator.locks as unknown as LockLike) : createMemoryLocks());
+  const listeners = new Set<(why: AuthLostReason) => void>();
+  let known: Session | null = null;
+  let knownLoad: Promise<void> | null = null;
+
+  const lost = (why: AuthLostReason) => { known = null; for (const cb of [...listeners]) cb(why); };
+
+  /** The first read of the sign-in, shared by calls that start together. A failed read is retried by the next call. */
+  function ensureKnown(): Promise<void> {
+    if (known) return Promise.resolve();
+    knownLoad ??= readSession(f).then((s) => {
+      if (s.kind === 'in') known = s.session;
+      if (s.kind !== 'error') return;
+      knownLoad = null;
+    });
+    return knownLoad;
+  }
+
+  /** Exclusive: waits for every call in flight, and holds new ones back until the new token is in place. */
+  function refresh(seenGen: number | undefined): Promise<Refresh> {
+    return locks.request(LOCK_NAME, { mode: 'exclusive' }, async (): Promise<Refresh> => {
+      const s = await readSession(f);
+      if (s.kind === 'error') return 'error';
+      // Another tab may have refreshed while this one waited: then the new token is already in the cookie.
+      if (s.kind === 'in' && seenGen !== undefined && s.session.gen !== seenGen) { known = s.session; return 'ok'; }
+      let res: Response;
+      try {
+        res = await postJson(f, '/api/auth/refresh');
+      } catch {
+        return 'error';
+      }
+      if (res.status === 409) { lost('taken_over'); return 'taken_over'; }
+      if (res.status === 401) { lost('expired'); return 'signed_out'; }
+      if (res.status !== 200) return 'error';
+      try {
+        const b: unknown = await res.json();
+        if (isRecord(b) && typeof b['exp'] === 'number' && typeof b['gen'] === 'number' && s.kind === 'in') {
+          known = { ...s.session, exp: b['exp'], gen: b['gen'] };
+        } else {
+          known = null; // re-read on the next call
+          knownLoad = null;
+        }
+        return 'ok';
+      } catch {
+        return 'error';
+      }
+    });
+  }
+
+  async function post(req: OpRequest): Promise<Posted> {
+    let res: Response;
+    try {
+      res = await postJson(f, '/api/gh/op', JSON.stringify({ op: req.op, pr: req.pr, vars: req.vars }));
+    } catch {
+      return { kind: 'result', result: upstream() };
+    }
+    // Stream answers (X-RMD-Raw) are decoded by the document code, not here.
+    if (res.headers.has('X-RMD-Raw')) { void res.body?.cancel().catch(() => {}); return { kind: 'result', result: upstream() }; }
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      return { kind: 'result', result: upstream() };
+    }
+    if (res.status === 401 && isRecord(body) && isRecord(body['error']) && (body['error']['code'] === 'token_expired' || body['error']['code'] === 'signed_out')) {
+      return { kind: 'auth' };
+    }
+    if (isOpResult(body)) {
+      if (body.ok) return res.status === 200 ? { kind: 'result', result: { ok: true, data: body.data } } : { kind: 'result', result: upstream() };
+      return { kind: 'result', result: { ok: false, error: body.error as GatewayError } };
+    }
+    return { kind: 'result', result: upstream() };
+  }
+
+  /** Every call holds the lock shared, so a refresh (exclusive) never runs under a request in flight. */
+  const attempt = (req: OpRequest): Promise<Posted> => locks.request(LOCK_NAME, { mode: 'shared' }, () => post(req));
+
+  const signedOut = (why: AuthLostReason): OpResult => ({ ok: false, error: why === 'taken_over' ? { code: 'signed_out', message: TAKEN_OVER_MESSAGE } : gwError('signed_out') });
+  const refreshFailure = (r: Exclude<Refresh, 'ok'>): OpResult => (r === 'taken_over' ? signedOut('taken_over') : r === 'signed_out' ? signedOut('expired') : upstream());
+
+  return {
+    async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+      const result = await run(req as OpRequest);
+      return result as OpResult<N>;
+    },
+    async restore(opts) {
+      let s = await readSession(f);
+      if (s.kind === 'out' && opts?.tryRefresh) {
+        const r = await refresh(undefined);
+        if (r === 'taken_over') return { kind: 'out', takenOver: true };
+        if (r === 'ok') s = await readSession(f);
+      }
+      if (s.kind === 'in') known = s.session;
+      return s;
+    },
+    onAuthLost(cb) {
+      listeners.add(cb);
+      return () => { listeners.delete(cb); };
+    },
+  };
+
+  async function run(req: OpRequest): Promise<OpResult> {
+    await ensureKnown();
+    if (known && known.exp - now() < REFRESH_AHEAD_MS) {
+      const r = await refresh(known.gen);
+      // A failed refresh-ahead (GitHub hiccup) must not block the call: the token may still be good.
+      if (r === 'signed_out' || r === 'taken_over') return refreshFailure(r);
+    }
+    let r = await attempt(req);
+    if (r.kind === 'result') return r.result;
+    const out = await refresh(known?.gen);
+    if (out !== 'ok') return refreshFailure(out);
+    r = await attempt(req);
+    if (r.kind === 'result') return r.result;
+    lost('expired'); // a fresh token was refused too: stop here, never loop
+    return signedOut('expired');
+  }
+}

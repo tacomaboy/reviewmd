@@ -1,0 +1,110 @@
+// @vitest-environment happy-dom
+import { beforeEach, describe, expect, test } from 'vitest';
+import { RecentPrs } from '../storage/recent-prs';
+import { getPrefs, setPrefs } from '../storage/prefs';
+import { clearUserData, readConfig, readSession, sendSignOut, signinNotice, stripSigninParam, userKeyFor } from './session';
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+beforeEach(() => localStorage.clear());
+
+describe('readSession', () => {
+  test('200 with a well-formed body is signed in', async () => {
+    const f = async () => json(200, { login: 'octo', uid: 7, exp: 5, gen: 2 });
+    expect(await readSession(f as typeof fetch)).toEqual({ kind: 'in', session: { login: 'octo', uid: 7, exp: 5, gen: 2 } });
+  });
+  test('401 is signed out', async () => {
+    expect(await readSession((async () => json(401, { code: 'signed_out' })) as typeof fetch)).toEqual({ kind: 'out' });
+  });
+  test.each([[500, {}], [503, {}], [403, {}], [404, {}], [200, { login: 1 }], [200, 'x'], [200, { login: 'o', uid: 1, exp: 1 }]])(
+    'status %i body %j is "could not check", not signed out',
+    async (status, body) => expect(await readSession((async () => json(status, body)) as typeof fetch)).toEqual({ kind: 'error' }),
+  );
+  test('a network error and an unparsable body are "could not check"', async () => {
+    expect(await readSession((async () => { throw new TypeError('offline'); }) as typeof fetch)).toEqual({ kind: 'error' });
+    expect(await readSession((async () => new Response('<html>', { status: 200 })) as typeof fetch)).toEqual({ kind: 'error' });
+  });
+  test('sends X-ReviewMD and same-origin credentials', async () => {
+    let seen: RequestInit | undefined;
+    await readSession((async (_u: unknown, init?: RequestInit) => { seen = init; return json(401, {}); }) as typeof fetch);
+    expect(new Headers(seen?.headers).get('x-reviewmd')).toBe('1');
+    expect(seen?.credentials).toBe('same-origin');
+  });
+});
+
+describe('readConfig', () => {
+  test('githubApp true only when the answer says exactly true', async () => {
+    expect(await readConfig((async () => json(200, { githubApp: true, appSlug: 's', vaultOrigin: 'v' })) as typeof fetch)).toEqual({ githubApp: true });
+    expect(await readConfig((async () => json(200, { githubApp: false })) as typeof fetch)).toEqual({ githubApp: false });
+    expect(await readConfig((async () => json(200, { githubApp: 'yes' })) as typeof fetch)).toEqual({ githubApp: false });
+  });
+  test('a failing request, bad status or bad body hides it', async () => {
+    expect(await readConfig((async () => { throw new TypeError('offline'); }) as typeof fetch)).toEqual({ githubApp: false });
+    expect(await readConfig((async () => json(500, { githubApp: true })) as typeof fetch)).toEqual({ githubApp: false });
+    expect(await readConfig((async () => new Response('x')) as typeof fetch)).toEqual({ githubApp: false });
+  });
+});
+
+describe('sign-in notices', () => {
+  test.each(['cancelled', 'expired', 'failed', 'unavailable', 'busy'])('%s has a plain sentence', (code) => {
+    const m = signinNotice(code)!;
+    expect(m).toMatch(/\w/);
+    expect(m).not.toMatch(/PAT|OAuth|hunk/);
+  });
+  test('unknown values are ignored', () => {
+    for (const v of ['', 'CANCELLED', 'x', '<script>', null, 'constructor', '__proto__']) expect(signinNotice(v)).toBeNull();
+  });
+  test('the param is removed, keeping path and hash', () => {
+    history.replaceState(null, '', '/?signin=failed#/a/b/pull/1');
+    expect(stripSigninParam()).toBe('failed');
+    expect(location.search).toBe('');
+    expect(location.pathname).toBe('/');
+    expect(location.hash).toBe('#/a/b/pull/1');
+    history.replaceState(null, '', '/?x=1&signin=busy#h');
+    stripSigninParam();
+    expect(location.search).toBe('?x=1');
+    expect(location.hash).toBe('#h');
+    history.replaceState(null, '', '/');
+    expect(stripSigninParam()).toBeNull();
+  });
+  test('an unknown value is still removed from the address', () => {
+    history.replaceState(null, '', '/?signin=weird#h');
+    expect(signinNotice(stripSigninParam())).toBeNull();
+    expect(location.search).toBe('');
+  });
+});
+
+describe('sign out', () => {
+  test('user keys: gh:<uid> in worker mode, vault in vault mode', () => {
+    expect(userKeyFor('worker', 42)).toBe('gh:42');
+    expect(userKeyFor('vault')).toBe('vault');
+  });
+
+  test('clearing removes that user\'s recent PRs and prefs only', () => {
+    RecentPrs.add('gh:1', { owner: 'a', repo: 'b', number: 1 });
+    RecentPrs.add('gh:2', { owner: 'a', repo: 'b', number: 2 });
+    setPrefs('gh:1', { showResolved: true });
+    setPrefs('gh:2', { showResolved: true });
+    localStorage.setItem('rmd:theme', 'dark');
+    clearUserData('gh:1');
+    expect(RecentPrs.list('gh:1')).toEqual([]);
+    expect(localStorage.getItem('rmd:prefs:gh:1')).toBeNull();
+    expect(getPrefs('gh:1')).toEqual({ showResolved: false });
+    expect(RecentPrs.list('gh:2')).toHaveLength(1);
+    expect(localStorage.getItem('rmd:prefs:gh:2')).not.toBeNull();
+    expect(localStorage.getItem('rmd:theme')).toBe('dark'); // device-level: survives sign-out
+  });
+
+  test('worker sign out POSTs the logout route with X-ReviewMD; everywhere uses its own route', async () => {
+    const seen: Array<{ url: string; method?: string; h: Headers }> = [];
+    const f = (async (u: string, init?: RequestInit) => { seen.push({ url: u, method: init?.method, h: new Headers(init?.headers) }); return new Response(null, { status: 204 }); }) as typeof fetch;
+    expect(await sendSignOut('logout', f)).toBe(true);
+    expect(await sendSignOut('logout-everywhere', f)).toBe(true);
+    expect(seen.map((s) => [s.url, s.method])).toEqual([['/api/auth/logout', 'POST'], ['/api/auth/logout-everywhere', 'POST']]);
+    expect(seen[0]!.h.get('x-reviewmd')).toBe('1');
+  });
+
+  test('a failed request reports false (the caller still clears local data)', async () => {
+    expect(await sendSignOut('logout', (async () => { throw new TypeError('x'); }) as typeof fetch)).toBe(false);
+    expect(await sendSignOut('logout', (async () => new Response(null, { status: 500 })) as typeof fetch)).toBe(false);
+  });
+});

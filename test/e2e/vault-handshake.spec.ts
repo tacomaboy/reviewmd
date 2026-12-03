@@ -47,7 +47,7 @@ test('openKeys opens the vault keys page with from=app', async ({ page }) => {
     const b = document.createElement('button');
     b.id = 'k';
     b.textContent = 'keys';
-    b.onclick = () => (window as unknown as { gw: { openKeys(o?: string): void } }).gw.openKeys('acme');
+    b.onclick = () => (window as unknown as { gw: { openKeys(o?: { owner?: string }): void } }).gw.openKeys({ owner: 'acme' });
     document.body.append(b);
   });
   await page.click('#k');
