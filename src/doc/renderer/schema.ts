@@ -1,7 +1,9 @@
 // The document schema: Milkdown's commonmark + gfm presets plus ReviewMD's source-preserving block nodes.
 // Headless on purpose: no editor view, no node views, no DOM. The renderer (Task 16) adds those.
-import { Clock, Container, Ctx, type MilkdownPlugin } from '@milkdown/kit/ctx';
-import { commands, config, init, keymap, parser, parserCtx, pasteRule, remarkPluginsCtx, schema, schemaCtx, type Editor } from '@milkdown/kit/core';
+import { Clock, Container, createTimer, Ctx, type MilkdownPlugin } from '@milkdown/kit/ctx';
+import {
+  commands, config, init, InitReady, keymap, marksCtx, nodesCtx, parser, parserCtx, pasteRule, remarkPluginsCtx, schema, schemaCtx, schemaTimerCtx, type Editor,
+} from '@milkdown/kit/core';
 import {
   commonmark, hardbreakClearMarkPlugin, hardbreakFilterPlugin, headingSchema, imageSchema, inlineNodesCursorPlugin, inputRules as commonmarkInputRules,
   keymap as commonmarkKeymap, linkSchema, markInputRules as commonmarkMarkInputRules, syncHeadingIdPlugin, syncListOrderPlugin,
@@ -11,11 +13,12 @@ import {
   markInputRules as gfmMarkInputRules, pasteRules as gfmPasteRules, tableEditingPlugin,
 } from '@milkdown/kit/preset/gfm';
 import type { Schema } from '@milkdown/kit/prose/model';
-import { $nodeSchema } from '@milkdown/kit/utils';
+import { $markSchema, $nodeSchema } from '@milkdown/kit/utils';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkMath from 'remark-math';
 import type { Root } from 'mdast';
+import { HLJS_CLASS } from '../guard-protocol';
 import { EXTERNAL_REL } from '../links';
 import { REMARK_MATH_OPTIONS } from '../source';
 import { isAllowedUrl } from '../url';
@@ -202,14 +205,60 @@ export const safeImageSchema = imageSchema.extendSchema((prev) => (ctx) => {
 });
 
 // Milkdown's heading writes an id made from the heading's text (and syncHeadingIdPlugin keeps it so). Document text must
-// not set ids in the app's page (sweep S4/S13): the read-only editor gives headings `user-content-<slug>` ids itself.
+// not set ids in the app's page (sweep S4/S13): the read-only editor sets each heading's `id` attribute to its GitHub slug
+// while it builds the document (R101, renderer/build.ts), and the page shows it as `user-content-<slug>`.
 export const reviewHeadingSchema = headingSchema.extendSchema((prev) => (ctx) => {
   const base = prev(ctx);
   return {
     ...base,
-    toDOM: (node) => [`h${Math.min(6, Math.max(1, Math.trunc(Number(node.attrs.level)) || 1))}`, 0],
+    toDOM: (node) => {
+      const tag = `h${Math.min(6, Math.max(1, Math.trunc(Number(node.attrs.level)) || 1))}`;
+      const id = node.attrs.id;
+      return typeof id === 'string' && id !== '' ? [tag, { id: `user-content-${id}` }, 0] : [tag, 0];
+    },
   };
 });
+
+/**
+ * Code highlighting (R101): a mark with one hljs-* class, put on code block text only by renderer/build.ts from the parse
+ * Worker's checked plan. Nothing parses it in: no parseDOM, and no Markdown matches it. A mark does not change positions,
+ * so DOM selections and the source map inside code are unaffected.
+ */
+export const hljsMarkSchema = $markSchema('hljs', () => ({
+  inclusive: false,
+  attrs: {
+    class: {
+      validate: (value: unknown) => {
+        if (typeof value !== 'string' || !HLJS_CLASS.test(value)) throw new RangeError('Refused highlight class');
+      },
+    },
+  },
+  parseDOM: [],
+  toDOM: (mark) => ['span', { class: String(mark.attrs.class) }],
+  parseMarkdown: { match: () => false, runner: () => {} },
+  toMarkdown: { match: (mark) => mark.type.name === 'hljs', runner: () => {} },
+}));
+
+const HljsPlaced = createTimer('ReviewMdHljsPlaced');
+/**
+ * Allows the hljs mark inside code blocks and nowhere else: a code block takes only it, and every other node with inline
+ * content takes every mark but it. Runs before the schema is built (it holds the schema back until it is done).
+ */
+export const hljsOnlyInCode: MilkdownPlugin = (ctx) => {
+  ctx.record(HljsPlaced);
+  ctx.update(schemaTimerCtx, (timers) => [...timers, HljsPlaced]);
+  return async () => {
+    await ctx.wait(InitReady);
+    const others = ctx.get(marksCtx).map(([id]) => id).filter((id) => id !== 'hljs').join(' ');
+    ctx.update(nodesCtx, (nodes) => nodes.map(([id, spec]) => {
+      if (id === 'code_block') return [id, { ...spec, marks: 'hljs' }];
+      if (spec.marks === undefined && /\b(inline|text)\b/.test(spec.content ?? '')) return [id, { ...spec, marks: others }];
+      return [id, spec];
+    }));
+    ctx.done(HljsPlaced);
+    return () => { ctx.clearTimer(HljsPlaced); };
+  };
+};
 
 const replaced = new Set<unknown>([...linkSchema, ...imageSchema, ...headingSchema]);
 /** Milkdown's commonmark preset with its link, image and heading swapped for the ones above. */

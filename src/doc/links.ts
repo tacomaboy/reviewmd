@@ -60,15 +60,35 @@ export function githubBlobUrl(ctx: LinkContext, rel: string): string | null {
   return `https://github.com/${encodeURIComponent(ctx.owner)}/${encodeURIComponent(ctx.repo)}/blob/${encodeURIComponent(ctx.headOid)}/${path}${fragment}`;
 }
 
-/** GitHub's heading anchors: lower case, punctuation dropped, spaces to hyphens; repeats get -1, -2, ... */
-export function headingSlugs(headings: string[]): string[] {
+/** GitHub's slug for one heading's text: lower case, punctuation dropped, spaces to hyphens. */
+function slugOf(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}\p{M}\- _]/gu, '').replace(/ /g, '-');
+}
+
+/**
+ * GitHub's heading anchors, one heading at a time in document order, numbered exactly as github-slugger does: a repeat
+ * takes the next free `slug-N`, and every slug handed out (suffixed ones included) counts as taken, so no two headings
+ * ever share one. Linear overall: a base's counter only goes up, and each taken slug is stepped over at most once.
+ */
+export function createSlugger(): (text: string) => string {
   const seen = new Map<string, number>();
-  return headings.map((h) => {
-    const base = h.toLowerCase().replace(/[^\p{L}\p{N}\p{M}\- _]/gu, '').replace(/ /g, '-');
-    const n = seen.get(base) ?? 0;
-    seen.set(base, n + 1);
-    return n === 0 ? base : `${base}-${n}`;
-  });
+  return (text) => {
+    const base = slugOf(text);
+    let slug = base;
+    while (seen.has(slug)) {
+      const n = seen.get(base)! + 1;
+      seen.set(base, n);
+      slug = `${base}-${n}`;
+    }
+    seen.set(slug, 0);
+    return slug;
+  };
+}
+
+/** GitHub's heading anchors for a list of headings in document order (see createSlugger). */
+export function headingSlugs(headings: string[]): string[] {
+  const slug = createSlugger();
+  return headings.map(slug);
 }
 
 /** GitHub's page for a file at the PR's head commit. */

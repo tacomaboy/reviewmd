@@ -3,7 +3,8 @@
 //
 //   worker → { type: 'ready' }                    once its parser is built (the page may have sent the text already)
 //   page   → { text }
-//   worker → { type: 'parsed', ok }               ok: false = the parser threw, or would have dropped content (R98)
+//   worker → { type: 'parsed', ok, nodes }        ok: false = the parser threw, or would have dropped content (R98);
+//                                                 nodes = how many nodes the page will draw (R102)
 //   worker → { type: 'extras', highlight, sourceSyntax }
 //
 // Timers on the page: load 15,000 ms until 'ready'; parse 2,000 ms from 'ready' until 'parsed'; extras 2,000 ms from 'parsed'.
@@ -13,10 +14,14 @@ export const LOAD_TIMEOUT_MS = 15_000;
 export const PARSE_TIMEOUT_MS = 2000;
 export const EXTRAS_TIMEOUT_MS = 2000;
 
-/** Highlighting limits: per block (length, longest line) and per document, in characters. */
+/** R102: a document whose drawing would take more nodes than this (text nodes included) is "too complicated". */
+export const NODE_BUDGET = 60_000;
+
+/** Highlighting limits: per block (length, longest line) and per document, in characters; and ranges per document (R101). */
 export const HIGHLIGHT_BLOCK_CHARS = 20_000;
 export const HIGHLIGHT_LINE_CHARS = 1_000;
 export const HIGHLIGHT_DOC_CHARS = 200_000;
+export const HIGHLIGHT_MAX_RANGES = 30_000;
 /** The Source view gets Markdown syntax only if the Worker's run of the same parser took at most this long. */
 export const SOURCE_SYNTAX_BUDGET_MS = 500;
 
@@ -32,7 +37,7 @@ export type HighlightPlan = {
 export type GuardRequest = { text: string };
 export type WorkerMessage =
   | { type: 'ready' }
-  | { type: 'parsed'; ok: boolean }
+  | { type: 'parsed'; ok: boolean; nodes: number }
   | { type: 'extras'; highlight: HighlightPlan | null; sourceSyntax: boolean };
 
 export const HLJS_CLASS = /^hljs-[a-z0-9_-]{1,40}$/;
@@ -42,30 +47,44 @@ const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'obj
 const isIndex = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
 const own = (o: Record<string, unknown>, k: string): unknown => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
 
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+/** True when offset `i` of `s` falls between the two halves of a surrogate pair. */
+export const splitsPair = (s: string, i: number): boolean => i > 0 && i < s.length && isHigh(s.charCodeAt(i - 1)) && isLow(s.charCodeAt(i));
+
 /**
- * True when `x` is a well-formed plan: hljs-* class names only, ranges in bounds, sorted, non-overlapping, class indexes
- * that exist. With `lens` (the code blocks' text lengths in the page's own document) it must also fit that document
- * exactly: same number of blocks, same lengths. Linear in the size of the plan.
+ * True when `x` is a well-formed plan within every cap: hljs-* class names only; ranges in bounds, sorted, non-overlapping,
+ * with class indexes that exist; no highlighted block over 20,000 characters, at most 200,000 highlighted characters and
+ * 30,000 ranges in the document (R101). With `texts` (the code blocks' text in the page's own document) it must also fit
+ * that document exactly (same number of blocks, same lengths) and no range boundary may split a surrogate pair. Linear.
  */
-export function checkHighlightPlan(x: unknown, lens?: readonly number[]): x is HighlightPlan {
+export function checkHighlightPlan(x: unknown, texts?: readonly string[]): x is HighlightPlan {
   if (!isRecord(x)) return false;
   const classes = own(x, 'classes');
   const blocks = own(x, 'blocks');
   if (!Array.isArray(classes) || !Array.isArray(blocks) || classes.length > MAX_CLASSES) return false;
   for (const c of classes) if (typeof c !== 'string' || !HLJS_CLASS.test(c)) return false;
-  if (lens !== undefined && blocks.length !== lens.length) return false;
+  if (texts !== undefined && blocks.length !== texts.length) return false;
+  let chars = 0;
+  let count = 0;
   for (let i = 0; i < blocks.length; i++) {
     const b: unknown = blocks[i];
     if (b === null) continue;
     if (!isRecord(b)) return false;
     const len = own(b, 'len');
     const ranges = own(b, 'ranges');
-    if (!isIndex(len) || !Array.isArray(ranges) || (lens !== undefined && len !== lens[i])) return false;
+    if (!isIndex(len) || !Array.isArray(ranges) || len > HIGHLIGHT_BLOCK_CHARS) return false;
+    const text = texts?.[i];
+    if (texts !== undefined && len !== text!.length) return false;
+    chars += len;
+    count += ranges.length;
+    if (chars > HIGHLIGHT_DOC_CHARS || count > HIGHLIGHT_MAX_RANGES) return false;
     let at = 0;
     for (const r of ranges) {
       if (!Array.isArray(r) || r.length !== 3) return false;
       const [from, to, c] = r as unknown[];
       if (!isIndex(from) || !isIndex(to) || !isIndex(c) || from < at || to <= from || to > len || c >= classes.length) return false;
+      if (text !== undefined && (splitsPair(text, from) || splitsPair(text, to))) return false;
       at = to;
     }
   }
@@ -79,7 +98,8 @@ export function readWorkerMessage(x: unknown): WorkerMessage | null {
   if (type === 'ready') return { type };
   if (type === 'parsed') {
     const ok = own(x, 'ok');
-    return typeof ok === 'boolean' ? { type, ok } : null;
+    const nodes = own(x, 'nodes');
+    return typeof ok === 'boolean' && isIndex(nodes) ? { type, ok, nodes } : null;
   }
   if (type === 'extras') {
     const highlight = own(x, 'highlight');

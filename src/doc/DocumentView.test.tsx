@@ -66,6 +66,7 @@ describe('DocumentView', () => {
     ['too_large', 'too large'],
     ['timeout', 'too complicated'],
     ['failed', 'too complicated'],
+    ['too_complex', 'too complicated'], // R102: over the node budget
   ] as const)('%s: a plain message with a link to the file on GitHub, and no editor', async (verdict, words) => {
     const createEditor = vi.fn();
     await show(gateway(fileOk('x')).gw, { guard: async () => ({ status: verdict }), createEditor });

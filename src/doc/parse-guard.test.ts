@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { EXTRAS_TIMEOUT_MS, LOAD_TIMEOUT_MS, type HighlightPlan } from './guard-protocol';
+import { EXTRAS_TIMEOUT_MS, LOAD_TIMEOUT_MS, NODE_BUDGET, type HighlightPlan } from './guard-protocol';
 import { guardParse, MAX_DOC_BYTES, PARSE_TIMEOUT_MS, type GuardResult, type GuardWorker } from './parse-guard';
 
 // A stand-in for the module Worker: the test decides what it says, and when.
@@ -19,7 +19,7 @@ class FakeWorker implements GuardWorker {
 const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [{ len: 5, ranges: [[0, 5, 0]] }, null] };
 /** A worker that does everything right, straight away. */
 const happy = (extras: unknown = { type: 'extras', highlight: PLAN, sourceSyntax: true }) => new FakeWorker((_m, w) => {
-  queueMicrotask(() => { w.say({ type: 'ready' }); w.say({ type: 'parsed', ok: true }); w.say(extras); });
+  queueMicrotask(() => { w.say({ type: 'ready' }); w.say({ type: 'parsed', ok: true, nodes: 3 }); w.say(extras); });
 });
 
 beforeEach(() => vi.useFakeTimers());
@@ -79,7 +79,7 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     w.say({ type: 'ready' });
     await vi.advanceTimersByTimeAsync(1_900);
     expect(now()).toBe('pending');
-    w.say({ type: 'parsed', ok: true });
+    w.say({ type: 'parsed', ok: true, nodes: 3 });
     w.say({ type: 'extras', highlight: null, sourceSyntax: false });
     expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, sourceSyntax: false });
   });
@@ -125,7 +125,7 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: false });
+    w.say({ type: 'parsed', ok: false, nodes: 0 });
     expect(await p).toEqual({ status: 'failed' });
     expect(w.terminated).toBe(true);
   });
@@ -143,7 +143,7 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     const w = new FakeWorker();
     const { p, now } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: true });
+    w.say({ type: 'parsed', ok: true, nodes: 3 });
     await vi.advanceTimersByTimeAsync(1_999);
     expect(now()).toBe('pending');
     expect(w.terminated).toBe(false);
@@ -156,7 +156,7 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: true });
+    w.say({ type: 'parsed', ok: true, nodes: 3 });
     w.crash();
     expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, sourceSyntax: false });
     expect(w.terminated).toBe(true);
@@ -165,7 +165,7 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
   test('messages out of turn, of the wrong shape, or unknown are ignored (the timers decide)', async () => {
     const w = new FakeWorker();
     const { p, now } = start('x', w);
-    for (const junk of [null, 'ready', 42, [], {}, { type: 'parsed', ok: true }, { type: 'extras', highlight: null, sourceSyntax: true }, { type: 'READY' }, { type: 'ready ' }]) w.say(junk);
+    for (const junk of [null, 'ready', 42, [], {}, { type: 'parsed', ok: true, nodes: 3 }, { type: 'extras', highlight: null, sourceSyntax: true }, { type: 'READY' }, { type: 'ready ' }]) w.say(junk);
     expect(now()).toBe('pending');
     w.say({ type: 'ready' });
     for (const junk of [{ type: 'parsed', ok: 'yes' }, { type: 'parsed' }, { type: 'ready' }, { type: 'extras', highlight: null, sourceSyntax: true }]) w.say(junk);
@@ -192,12 +192,33 @@ describe('guardParse: the protocol (ready → parsed → extras)', () => {
     }
   });
 
+  test('R102: more than 60,000 drawn nodes → too_complex, terminated; exactly 60,000 goes on; a parsed without a count is ignored', async () => {
+    const over = new FakeWorker();
+    const a = start('x', over);
+    over.say({ type: 'ready' });
+    over.say({ type: 'parsed', ok: true, nodes: NODE_BUDGET + 1 });
+    expect(await a.p).toEqual({ status: 'too_complex' });
+    expect(over.terminated).toBe(true);
+    const at = new FakeWorker();
+    const b = start('x', at);
+    at.say({ type: 'ready' });
+    at.say({ type: 'parsed', ok: true, nodes: NODE_BUDGET });
+    await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
+    expect((await b.p).status).toBe('ok');
+    const bare = new FakeWorker();
+    const c = start('x', bare);
+    bare.say({ type: 'ready' });
+    for (const junk of [{ type: 'parsed', ok: true }, { type: 'parsed', ok: true, nodes: -1 }, { type: 'parsed', ok: true, nodes: 1.5 }, { type: 'parsed', ok: true, nodes: '3' }]) bare.say(junk);
+    await vi.advanceTimersByTimeAsync(2_001);
+    expect(await c.p).toEqual({ status: 'timeout' });
+  });
+
   test('late answers after the guard has settled change nothing and throw nothing', async () => {
     const w = new FakeWorker();
     const { p } = start('x', w);
     await vi.advanceTimersByTimeAsync(LOAD_TIMEOUT_MS + 1);
     expect(await p).toEqual({ status: 'load_failed' });
-    expect(() => { w.onmessage?.({ data: { type: 'ready' } }); w.onmessage?.({ data: { type: 'parsed', ok: true } }); w.onerror?.({}); }).not.toThrow();
+    expect(() => { w.onmessage?.({ data: { type: 'ready' } }); w.onmessage?.({ data: { type: 'parsed', ok: true, nodes: 3 } }); w.onerror?.({}); }).not.toThrow();
     expect(await p).toEqual({ status: 'load_failed' });
   });
 });

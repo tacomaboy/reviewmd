@@ -1,7 +1,7 @@
 import { NodeType } from '@milkdown/kit/prose/model';
 import { describe, expect, test, vi } from 'vitest';
-import { checkHighlightPlan, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan } from './guard-protocol';
-import { buildHighlightPlan, extrasFor, parseChecked, sourceSyntaxCleared } from './guard-work';
+import { checkHighlightPlan, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, NODE_BUDGET, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan } from './guard-protocol';
+import { buildHighlightPlan, countNodes, extrasFor, parseChecked, sourceSyntaxCleared } from './guard-work';
 import { createDocParser } from './renderer/schema';
 
 const fence = (lang: string, body: string) => '```' + lang + '\n' + body + '\n```\n';
@@ -29,7 +29,7 @@ describe('the Worker side of the parse guard', () => {
     expect(blockText(plan, 0, 'const x = 1; // hi')).toEqual([['const', 'hljs-keyword'], ['1', 'hljs-number'], ['// hi', 'hljs-comment']]);
     expect(plan.blocks[2]!.ranges.length).toBeGreaterThan(0);
     for (const c of plan.classes) expect(c).toMatch(/^hljs-[a-z0-9_-]{1,40}$/);
-    expect(checkHighlightPlan(plan, [18, 5, 16])).toBe(true);
+    expect(checkHighlightPlan(plan, ['const x = 1; // hi', 'plain', 'a { color: red }'])).toBe(true);
   });
 
   test('hostile language names are never highlighted and never reach a class name', async () => {
@@ -46,7 +46,8 @@ describe('the Worker side of the parse guard', () => {
   });
 
   test('a document stops highlighting after 200,000 characters; the rest are left plain', async () => {
-    const body = ('let a = 1;\n').repeat(1727).slice(0, 19_000);
+    // one comment range per 1,000-character line, so the 30,000-range cap (R101) is not what stops it
+    const body = ('// ' + 'x'.repeat(996) + '\n').repeat(19).slice(0, 19_000);
     const plan = buildHighlightPlan(await parse(Array.from({ length: 12 }, () => fence('js', body)).join('\n')));
     expect(plan.blocks.map((b) => b !== null)).toEqual([...Array(10).fill(true), false, false]);
   });
@@ -80,5 +81,54 @@ describe('the Worker side of the parse guard', () => {
       quiet.mockRestore();
     }
     expect(parseChecked(() => { throw new RangeError('Maximum call stack size exceeded'); }, 'x').ok).toBe(false);
+  });
+});
+
+// R101/R102: what the page will draw is bounded. The Worker counts the nodes (text nodes included, plus the extra text
+// nodes highlight marks split code into) and stops highlighting before 30,000 ranges or 60,000 drawn nodes.
+describe('node and range budgets (R101, R102)', () => {
+  const splitsPair = (s: string, i: number) => i > 0 && i < s.length && /[\uD800-\uDBFF]/.test(s[i - 1]!) && /[\uDC00-\uDFFF]/.test(s[i]!);
+  const ranges = (plan: HighlightPlan) => plan.blocks.reduce((n, b) => n + (b?.ranges.length ?? 0), 0);
+
+  test('the budgets are the agreed ones', () => {
+    expect(NODE_BUDGET).toBe(60_000);
+    expect(HIGHLIGHT_MAX_RANGES).toBe(30_000);
+  });
+
+  test('countNodes counts every node the page draws, text nodes included', async () => {
+    // doc, heading, "a", paragraph, "para ", "em", hr
+    expect(countNodes(await parse('# a\n\npara *em*\n\n---\n'))).toBe(7);
+  });
+
+  test('parseChecked reports the node count', async () => {
+    const r = parseChecked(await createDocParser(), '# a\n\nb\n');
+    expect(r.ok && r.nodes).toBe(5);
+  });
+
+  test('a range boundary never falls inside a surrogate pair (perl and an emoji)', async () => {
+    const code = 'my $😀 = 1;\nmy $x😀y = 2;';
+    const plan = buildHighlightPlan(await parse(fence('perl', code)));
+    expect(plan.blocks[0]!.ranges.length).toBeGreaterThan(0);
+    for (const [f, t] of plan.blocks[0]!.ranges) {
+      expect(splitsPair(code, f), `from ${f}`).toBe(false);
+      expect(splitsPair(code, t), `to ${t}`).toBe(false);
+    }
+    expect(checkHighlightPlan(plan, [code])).toBe(true);
+  });
+
+  test('highlighting stops before the document passes 30,000 ranges', async () => {
+    const body = ('1,'.repeat(499) + '1\n').repeat(20).slice(0, 19_999);
+    const plan = buildHighlightPlan(await parse(Array.from({ length: 5 }, () => fence('json', body)).join('\n')));
+    expect(plan.blocks[0]).not.toBeNull();
+    expect(ranges(plan)).toBeLessThanOrEqual(30_000);
+    expect(plan.blocks[4]).toBeNull();
+  });
+
+  test('highlighting stops before the drawn nodes would pass 60,000', async () => {
+    const small = await parse('a\n\n'.repeat(10) + fence('json', '1,1,1,1,1,1,1,1,1,1'));
+    expect(buildHighlightPlan(small).blocks[0]).not.toBeNull();
+    const near = await parse('a\n\n'.repeat(29_995) + fence('json', '1,1,1,1,1,1,1,1,1,1'));
+    expect(countNodes(near)).toBe(1 + 29_995 * 2 + 2); // doc, paragraphs and their text, the code block and its text
+    expect(buildHighlightPlan(near).blocks[0]).toBeNull();
   });
 });

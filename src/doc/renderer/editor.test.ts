@@ -239,7 +239,7 @@ describe('heading ids', () => {
     const keys = ed.view.state.plugins.map((p) => String((p as unknown as { key: string }).key));
     const editingOnly = /MILKDOWN_(HEADING_ID|KEEP_LIST_ORDER|KEEP_TABLE_ALIGN_PLUGIN|INLINE_NODES_CURSOR|HARDBREAK_MARKS|HARDBREAK_FILTER)|selectingCells|tableColumnResizing/;
     expect(keys.filter((k) => editingOnly.test(k))).toEqual([]);
-    expect(ed.doc.child(0).attrs.id).toBe('');
+    expect(ed.doc.child(0).attrs.id).toBe('a'); // R101: set while the document is built, not by Milkdown's plugin
   });
 });
 

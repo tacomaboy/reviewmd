@@ -4,7 +4,7 @@
 import workerUrl from './parse-worker.ts?worker&url';
 import { workerScriptUrl } from './trusted';
 import {
-  EXTRAS_TIMEOUT_MS, LOAD_TIMEOUT_MS, MAX_DOC_BYTES, PARSE_TIMEOUT_MS, readWorkerMessage, type GuardRequest, type HighlightPlan,
+  EXTRAS_TIMEOUT_MS, LOAD_TIMEOUT_MS, MAX_DOC_BYTES, NODE_BUDGET, PARSE_TIMEOUT_MS, readWorkerMessage, type GuardRequest, type HighlightPlan,
 } from './guard-protocol';
 
 export { MAX_DOC_BYTES, PARSE_TIMEOUT_MS };
@@ -18,7 +18,7 @@ export type GuardedText = string & { readonly [guarded]: true };
 
 export type GuardResult =
   | { status: 'ok'; doc: GuardedText; highlight: HighlightPlan | null; sourceSyntax: boolean }
-  | { status: 'too_large' | 'timeout' | 'failed' | 'load_failed' };
+  | { status: 'too_large' | 'timeout' | 'failed' | 'too_complex' | 'load_failed' };
 
 /** The part of a Worker this module uses (so tests can stand in for one). */
 export type GuardWorker = {
@@ -38,7 +38,8 @@ const byteLength = (s: string) => new TextEncoder().encode(s).length;
 
 /**
  * 'too_large' above 1,048,576 bytes (checked before any parsing). Otherwise the Worker loads (15 s, else 'load_failed'),
- * parses (2 s from 'ready', else 'timeout'; a parser that throws or would drop content is 'failed'), then works out the
+ * parses (2 s from 'ready', else 'timeout'; a parser that throws or would drop content is 'failed'; a document of more
+ * than 60,000 drawn nodes is 'too_complex'), then works out the
  * extras (2 s, else the document still renders, with no highlighting and a plain Source view). The Worker is terminated
  * on every path, and anything it says out of turn, in the wrong shape, or late is ignored.
  */
@@ -80,6 +81,8 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
         arm(PARSE_TIMEOUT_MS, () => ({ status: 'timeout' }));
       } else if (stage === 'parsing' && m.type === 'parsed') {
         if (!m.ok) { finish({ status: 'failed' }); return; }
+        // R102: drawing it would take more nodes than the page can draw in time.
+        if (m.nodes > NODE_BUDGET) { finish({ status: 'too_complex' }); return; }
         stage = 'extras';
         arm(EXTRAS_TIMEOUT_MS, () => ok(null, false));
       } else if (stage === 'extras' && m.type === 'extras') {

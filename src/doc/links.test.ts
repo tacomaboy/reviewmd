@@ -56,6 +56,13 @@ describe('classifyHref', () => {
 });
 
 describe('headingSlugs', () => {
+  test('repeats are numbered exactly as GitHub (github-slugger) does: a later heading never reuses an earlier suffixed slug', () => {
+    expect(headingSlugs(['a', 'a', 'a-1'])).toEqual(['a', 'a-1', 'a-1-1']);
+    expect(headingSlugs(['a-1', 'a', 'a'])).toEqual(['a-1', 'a', 'a-2']);
+    expect(headingSlugs(['a', 'a-1', 'a', 'a', 'a-2'])).toEqual(['a', 'a-1', 'a-2', 'a-3', 'a-2-1']);
+    const many = headingSlugs([...Array.from({ length: 50 }, (_, i) => 'x-' + (i + 1)), ...Array(60).fill('x')]);
+    expect(new Set(many).size).toBe(many.length);
+  });
   test('GitHub-style: lower case, punctuation dropped, spaces to hyphens, repeats numbered', () => {
     expect(headingSlugs(['Hello, World!', 'Hello, World!', 'A  B', '日本語', 'What is `code`?'])).toEqual(['hello-world', 'hello-world-1', 'a--b', '日本語', 'what-is-code']);
   });

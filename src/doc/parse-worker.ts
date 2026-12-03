@@ -3,7 +3,7 @@
 // editor's own pipeline finish without throwing or dropping content) and 'extras' (the highlighting plan, and whether the
 // Source view may use Markdown syntax). Its answers carry no document content. Everything slow happens here, where the
 // page's timers can terminate it.
-import type { GuardRequest, WorkerMessage } from './guard-protocol';
+import { NODE_BUDGET, type GuardRequest, type WorkerMessage } from './guard-protocol';
 import { extrasFor, parseChecked } from './guard-work';
 import { createDocParser } from './renderer/schema';
 
@@ -25,8 +25,8 @@ self.onmessage = async (e: MessageEvent<GuardRequest>) => {
   const parse = await parser;
   const text = typeof e.data?.text === 'string' ? e.data.text : '';
   const r = parseChecked(parse, text);
-  post({ type: 'parsed', ok: r.ok });
-  if (!r.ok) return;
+  post({ type: 'parsed', ok: r.ok, nodes: r.ok ? r.nodes : 0 });
+  if (!r.ok || r.nodes > NODE_BUDGET) return;
   const { highlight, sourceSyntax } = extrasFor(r.doc, r.text);
   post({ type: 'extras', highlight, sourceSyntax });
 };
