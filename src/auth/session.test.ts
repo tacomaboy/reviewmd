@@ -33,14 +33,14 @@ describe('readSession', () => {
 
 describe('readConfig', () => {
   test('githubApp true only when the answer says exactly true', async () => {
-    expect(await readConfig((async () => json(200, { githubApp: true, appSlug: 's', vaultOrigin: 'v' })) as typeof fetch)).toEqual({ githubApp: true });
-    expect(await readConfig((async () => json(200, { githubApp: false })) as typeof fetch)).toEqual({ githubApp: false });
-    expect(await readConfig((async () => json(200, { githubApp: 'yes' })) as typeof fetch)).toEqual({ githubApp: false });
+    expect(await readConfig((async () => json(200, { githubApp: true, appSlug: 's', vaultOrigin: 'v' })) as typeof fetch)).toEqual({ githubApp: true, appSlug: 's' });
+    expect(await readConfig((async () => json(200, { githubApp: false })) as typeof fetch)).toEqual({ githubApp: false, appSlug: null });
+    expect(await readConfig((async () => json(200, { githubApp: 'yes' })) as typeof fetch)).toEqual({ githubApp: false, appSlug: null });
   });
   test('a failing request, bad status or bad body hides it', async () => {
-    expect(await readConfig((async () => { throw new TypeError('offline'); }) as typeof fetch)).toEqual({ githubApp: false });
-    expect(await readConfig((async () => json(500, { githubApp: true })) as typeof fetch)).toEqual({ githubApp: false });
-    expect(await readConfig((async () => new Response('x')) as typeof fetch)).toEqual({ githubApp: false });
+    expect(await readConfig((async () => { throw new TypeError('offline'); }) as typeof fetch)).toEqual({ githubApp: false, appSlug: null });
+    expect(await readConfig((async () => json(500, { githubApp: true })) as typeof fetch)).toEqual({ githubApp: false, appSlug: null });
+    expect(await readConfig((async () => new Response('x')) as typeof fetch)).toEqual({ githubApp: false, appSlug: null });
   });
 });
 

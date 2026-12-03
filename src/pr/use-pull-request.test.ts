@@ -1,0 +1,162 @@
+import { describe, expect, test } from 'vitest';
+import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
+import { loadPullRequest, MAX_FILE_PAGES } from './use-pull-request';
+
+const PR: PrRef = { owner: 'acme', repo: 'docs', number: 1 };
+const info: PullRequestInfo = {
+  nodeId: 'PR_1', title: 'A change', state: 'OPEN', isDraft: false, locked: false, repoArchived: false, headRefDeleted: false,
+  isCrossRepository: false, author: 'octo', viewerDidAuthor: false, headOid: 'a'.repeat(40), baseOid: 'b'.repeat(40), participants: [],
+};
+const access: WriteAccess = { viewerCanEditFiles: true, viewerCanPush: true, appInstalled: true, viewerPermission: 'WRITE' };
+const f = (path: string): PrFile => ({ path, previousPath: null, status: 'modified', patch: '', blobSha: 'c'.repeat(40), binary: false });
+const thread = (id: string, path: string, comments: number): Thread => ({
+  id, path, subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
+  viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
+  comments: Array.from({ length: comments }, (_, i) => ({
+    id: `${id}-${i}`, author: null, association: 'NONE', body: '', bodyHtml: '', createdAt: '', updatedAt: '', state: 'SUBMITTED' as const, editor: null,
+  })),
+});
+const err = (code: GatewayErrorCode): OpResult<never> => ({ ok: false, error: { code, message: 'x' } });
+
+type Handlers = { [N in OpName]?: (req: OpRequest<N>) => OpResult<N> };
+function gateway(h: Handlers): { gw: Gateway; calls: OpRequest[] } {
+  const calls: OpRequest[] = [];
+  const gw: Gateway = {
+    async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+      calls.push(req);
+      const fn = h[req.op] as ((r: OpRequest<N>) => OpResult<N>) | undefined;
+      if (!fn) throw new Error(`unexpected ${req.op}`);
+      return fn(req);
+    },
+  };
+  return { gw, calls };
+}
+const ok = <N extends OpName>(data: OpData[N]): OpResult<N> => ({ ok: true, data });
+
+const base: Handlers = {
+  getPullRequest: () => ok<'getPullRequest'>(info),
+  getWriteAccess: () => ok<'getWriteAccess'>(access),
+  listPrFiles: () => ok<'listPrFiles'>({ files: [f('docs/a.md')], nextPage: null }),
+  listThreads: () => ok<'listThreads'>({ threads: [], endCursor: null, hasNextPage: false }),
+};
+
+describe('loadPullRequest', () => {
+  test('loads the PR, access, files and per-path comment counts (every thread on the path, resolved or not)', async () => {
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => ok<'listThreads'>({
+        threads: [thread('t1', 'docs/a.md', 2), { ...thread('t2', 'docs/a.md', 1), isResolved: true, isOutdated: true }, thread('t3', 'docs/b.md', 4)],
+        endCursor: null, hasNextPage: false,
+      }),
+    });
+    const r = await loadPullRequest(gw, PR);
+    expect(r.status).toBe('ready');
+    if (r.status !== 'ready') return;
+    expect(r.data.info).toEqual(info);
+    expect(r.data.access).toEqual(access);
+    expect(r.data.files.map((x) => x.path)).toEqual(['docs/a.md']);
+    expect(r.data.counts).toEqual({ 'docs/a.md': 3, 'docs/b.md': 4 });
+    expect(r.data.incomplete).toBe(false);
+  });
+
+  test('follows listPrFiles nextPage to the end and listThreads cursors', async () => {
+    const pages: number[] = [];
+    const afters: Array<string | null> = [];
+    const { gw } = gateway({
+      ...base,
+      listPrFiles: (req) => {
+        pages.push(req.vars.page);
+        return ok<'listPrFiles'>({ files: [f(`docs/p${req.vars.page}.md`)], nextPage: req.vars.page < 3 ? req.vars.page + 1 : null });
+      },
+      listThreads: (req) => {
+        afters.push(req.vars.after);
+        return req.vars.after === null
+          ? ok<'listThreads'>({ threads: [thread('t1', 'docs/p1.md', 1)], endCursor: 'CUR1', hasNextPage: true })
+          : ok<'listThreads'>({ threads: [thread('t2', 'docs/p1.md', 1)], endCursor: null, hasNextPage: false });
+      },
+    });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error('not ready');
+    expect(pages).toEqual([1, 2, 3]);
+    expect(r.data.files.map((x) => x.path)).toEqual(['docs/p1.md', 'docs/p2.md', 'docs/p3.md']);
+    expect(afters).toEqual([null, 'CUR1']);
+    expect(r.data.counts).toEqual({ 'docs/p1.md': 2 });
+    expect(r.data.incomplete).toBe(false);
+  });
+
+  test('stops at the page cap and says the list may be incomplete', async () => {
+    let n = 0;
+    const { gw } = gateway({
+      ...base,
+      listPrFiles: (req) => { n++; return ok<'listPrFiles'>({ files: [f(`d/${req.vars.page}.md`)], nextPage: req.vars.page + 1 }); },
+    });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error('not ready');
+    expect(MAX_FILE_PAGES).toBe(30);
+    expect(n).toBe(30);
+    expect(r.data.files).toHaveLength(30);
+    expect(r.data.incomplete).toBe(true);
+  });
+
+  test('a later file page that fails leaves the pages already read, marked incomplete', async () => {
+    const { gw } = gateway({
+      ...base,
+      listPrFiles: (req) => (req.vars.page === 1 ? ok<'listPrFiles'>({ files: [f('docs/a.md')], nextPage: 2 }) : err('upstream')),
+    });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error('not ready');
+    expect(r.data.files.map((x) => x.path)).toEqual(['docs/a.md']);
+    expect(r.data.incomplete).toBe(true);
+  });
+
+  test('a failed thread load still shows the list, with counts null', async () => {
+    const { gw } = gateway({ ...base, listThreads: () => err('upstream') });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error('not ready');
+    expect(r.data.counts).toBeNull();
+    expect(r.data.files).toHaveLength(1);
+  });
+
+  test('a thread page that fails after the first leaves counts null (never a partial count)', async () => {
+    const { gw } = gateway({
+      ...base,
+      listThreads: (req) => (req.vars.after === null ? ok<'listThreads'>({ threads: [thread('t1', 'docs/a.md', 1)], endCursor: 'C', hasNextPage: true }) : err('upstream')),
+    });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error('not ready');
+    expect(r.data.counts).toBeNull();
+  });
+
+  test('getPullRequest failing is an error carrying the gateway error, and nothing else is asked', async () => {
+    for (const code of ['not_found', 'not_installed', 'locked', 'unauthorized'] as const) {
+      const { gw, calls } = gateway({ getPullRequest: () => err(code) });
+      const r = await loadPullRequest(gw, PR);
+      expect(r).toMatchObject({ status: 'error', error: { code } });
+      expect(calls.map((c) => c.op)).toEqual(['getPullRequest']);
+    }
+  });
+
+  test('the first file page failing is an error', async () => {
+    const { gw } = gateway({ ...base, listPrFiles: () => err('not_found') });
+    expect(await loadPullRequest(gw, PR)).toMatchObject({ status: 'error', error: { code: 'not_found' } });
+  });
+
+  test('write access that cannot be read (for any reason) leaves access null and the PR still opens', async () => {
+    const a = await loadPullRequest(gateway({ ...base, getWriteAccess: () => err('upstream') }).gw, PR);
+    expect(a).toMatchObject({ status: 'ready', data: { access: null } });
+    const b = await loadPullRequest(gateway({ ...base, getWriteAccess: () => err('not_installed') }).gw, PR);
+    expect(b).toMatchObject({ status: 'ready', data: { access: null } });
+  });
+
+  test('rate limiting on the PR itself is an error with the wait kept', async () => {
+    const { gw } = gateway({ getPullRequest: () => ({ ok: false, error: { code: 'rate_limited', message: 'x', retryAfterSec: 30 } }) });
+    expect(await loadPullRequest(gw, PR)).toMatchObject({ status: 'error', error: { code: 'rate_limited', retryAfterSec: 30 } });
+  });
+
+  test('a cancelled load says so instead of returning stale data', async () => {
+    const ctl = new AbortController();
+    const { gw } = gateway(base);
+    ctl.abort();
+    expect(await loadPullRequest(gw, PR, ctl.signal)).toEqual({ status: 'cancelled' });
+  });
+});

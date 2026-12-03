@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
+import { MOCK_GITHUB_ORIGIN } from './test/mock-github/app';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './test/e2e/origins';
 
 const env = { REVIEWMD_APP_ORIGIN: E2E_APP_ORIGIN, REVIEWMD_VAULT_ORIGIN: E2E_VAULT_ORIGIN };
@@ -22,7 +23,15 @@ export default defineConfig({
   // Dedicated ports: never reuse a server already running on them, since it may belong to another project.
   webServer: [
     {
-      command: 'npm run dev:e2e',
+      // The mock GitHub the e2e Worker talks to (wrangler.jsonc env `e2e`): fake values, nothing real.
+      command: 'node test/mock-github/server.ts',
+      url: `${MOCK_GITHUB_ORIGIN}/__health`,
+      reuseExistingServer: false,
+      timeout: 30_000,
+    },
+    {
+      // Writes .dev.vars.e2e first (fake App values the mock accepts, a fresh SESSION_KEY), then starts the app.
+      command: 'node scripts/write-e2e-vars.mjs && npm run dev:e2e',
       url: E2E_APP_ORIGIN,
       reuseExistingServer: false,
       timeout: 120_000,

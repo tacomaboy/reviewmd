@@ -1,0 +1,135 @@
+import { useEffect } from 'react';
+import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
+import type { VaultStatus } from '../../shared/vault-protocol';
+import { hashForPr } from '../routes';
+import { FileList } from './FileList';
+import { InstallBanner, InstallLinks } from './InstallBanner';
+import { StateBanner } from './StateBanner';
+import { markdownFiles, prStates, type TokenKind } from './states';
+import { usePullRequest, type PrData } from './use-pull-request';
+
+export type PrPageProps = {
+  gateway: Gateway;
+  mode: 'worker' | 'vault';
+  pr: PrRef;
+  /** The file named in the address, if any. Only used if it is one of the PR's openable Markdown files. */
+  file?: string;
+  /** Your own key only: what the vault last said about the saved keys. */
+  vault: VaultStatus | null;
+  /** The GitHub App's name for its install page; null when unknown. */
+  appSlug: string | null;
+  /** Called from the click, so the Keys window opens as a popup from a user action. */
+  onOpenKeys(o: { owner: string; pr: PrRef }): void;
+  /** Called once each time the PR has loaded, including read-only opens. */
+  onLoaded?(pr: PrRef): void;
+};
+
+function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; retry(): void }) {
+  const { owner } = p.pr;
+  const keysButton = (label: string) => <button type="button" className="primary" onClick={() => p.onOpenKeys({ owner, pr: p.pr })}>{label}</button>;
+
+  if (p.mode === 'worker' && (error.code === 'not_installed' || error.code === 'not_found')) {
+    // GitHub answers the same way for a private repository the app cannot see and one that is not there, so say neither.
+    return (
+      <div className="panel" role="alert">
+        <p>ReviewMD must be installed on {owner} before this pull request can open.</p>
+        <p className="muted">If the repository is public, check the link. If it is private, an owner of {owner} needs to install ReviewMD first.</p>
+        <InstallLinks appSlug={p.appSlug} />
+      </div>
+    );
+  }
+  if (p.mode === 'vault' && error.code === 'locked') {
+    return (
+      <div className="panel" role="alert">
+        <p>{p.vault?.locked ? 'Your keys are locked.' : `ReviewMD has no key for ${owner} yet.`}</p>
+        {keysButton(p.vault?.locked ? 'Unlock your keys' : `Add your own key for ${owner}`)}
+      </div>
+    );
+  }
+  if (p.mode === 'vault' && error.code === 'unauthorized') {
+    return (
+      <div className="panel" role="alert">
+        <p>GitHub didn't accept your key for {owner}. It may have expired or been revoked.</p>
+        {keysButton(`Add your own key for ${owner}`)}
+      </div>
+    );
+  }
+  if (p.mode === 'vault' && (error.code === 'not_found' || error.code === 'not_installed' || error.code === 'forbidden')) {
+    return (
+      <div className="panel" role="alert">
+        <p>{owner}'s key can't see this pull request. Check the link, or add a key that can read this repository.</p>
+        {keysButton(`Add your own key for ${owner}`)}
+      </div>
+    );
+  }
+  const copy =
+    error.code === 'rate_limited' ? 'GitHub asked ReviewMD to slow down. Try again in a moment.'
+    : error.code === 'upstream' ? "GitHub didn't answer as expected. Try again in a moment."
+    : "ReviewMD couldn't open this pull request.";
+  return (
+    <div className="panel" role="alert">
+      <p>{copy}</p>
+      <button type="button" onClick={retry}>Try again</button>
+    </div>
+  );
+}
+
+function OpenFile({ pr, file, data }: { pr: PrRef; file: string; data: PrData }) {
+  const ok = markdownFiles(data.files).openable.some((f) => f.path === file);
+  return (
+    <section data-role="open-file">
+      {ok ? (
+        <>
+          <h2>{file}</h2>
+          <p className="muted">The document view isn't available yet.</p>
+        </>
+      ) : (
+        <p>{file} isn't one of this pull request's Markdown files.</p>
+      )}
+      <p><a href={hashForPr(pr)}>Back to the file list</a></p>
+    </section>
+  );
+}
+
+export function PrPage(p: PrPageProps) {
+  const { pr, gateway, onLoaded } = p;
+  const { load, reload } = usePullRequest(gateway, pr, p.vault);
+  const loaded = load.status === 'ready';
+  useEffect(() => {
+    if (loaded) onLoaded?.({ owner: pr.owner, repo: pr.repo, number: pr.number });
+  }, [loaded, onLoaded, pr.owner, pr.repo, pr.number]);
+
+  const title = `${pr.owner}/${pr.repo}#${pr.number}`;
+  if (load.status === 'loading') {
+    return <section className="pr"><h1>{title}</h1><p className="muted" role="status">Opening this pull request…</p></section>;
+  }
+  if (load.status === 'error') {
+    return (
+      <section className="pr">
+        <h1>{title}</h1>
+        <ErrorPanel error={load.error} p={p} retry={reload} />
+        <p><a href="#/">Back to start</a></p>
+      </section>
+    );
+  }
+
+  const { data } = load;
+  const tokenKind: TokenKind | null = p.mode === 'vault' ? (p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.kind ?? null) : null;
+  const states = prStates(data.info, data.access, { mode: p.mode, tokenKind });
+  return (
+    <section className="pr">
+      <h1>{data.info.title}</h1>
+      <p className="muted">
+        {title}{data.info.author ? ` · by ${data.info.author}` : ''}{data.info.isDraft ? ' · Draft' : ''}
+      </p>
+      {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
+      <StateBanner reasons={states.reasons} />
+      {p.file !== undefined ? (
+        <OpenFile pr={pr} file={p.file} data={data} />
+      ) : (
+        <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />
+      )}
+      <p><a href="#/">Back to start</a></p>
+    </section>
+  );
+}

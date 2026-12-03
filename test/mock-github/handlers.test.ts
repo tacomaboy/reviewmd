@@ -1,0 +1,254 @@
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { createExecutor } from '../../shared/gateway/execute.ts';
+import { WriteLimiter } from '../../shared/gateway/limiter.ts';
+import * as Q from '../../shared/gateway/queries.ts';
+import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
+import { MOCK_APP } from './app.ts';
+import { FIXTURE_COUNTS, HEAD_OID, MAIN_PR } from './fixtures.ts';
+import { createMockGitHub } from './handlers.ts';
+
+const API = 'https://api.github.com';
+const WEB = 'https://github.com';
+const b64u = (b: Buffer) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+function setup(token: string | null = 'github_pat_mock', appMode = false) {
+  const mock = createMockGitHub();
+  const exec = createExecutor({
+    fetch: (u, i) => mock.handle(new Request(u as string, i)),
+    getToken: async () => token,
+    apiOrigin: API, userAgent: 'ReviewMD/test', limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 100 }), appMode,
+  });
+  const call = <N extends OpName>(op: N, vars: OpRequest<N>['vars'], pr: PrRef = MAIN_PR) => exec.call({ op, pr, vars } as OpRequest<N>);
+  return { mock, exec, call };
+}
+
+describe('mock GitHub: answers what the catalog sends', () => {
+  test('reads decode through the real executor', async () => {
+    const { call } = setup();
+    expect(await call('getViewer', {})).toMatchObject({ ok: true, data: { login: 'octo-e2e' } });
+    const pr = await call('getPullRequest', {});
+    expect(pr).toMatchObject({ ok: true, data: { state: 'OPEN', headOid: HEAD_OID, isDraft: false } });
+    const files = await call('listPrFiles', { page: 1 });
+    if (!files.ok) throw new Error('files');
+    expect(files.data.files.map((f) => [f.path, f.status])).toEqual([
+      ['docs/guide.md', 'modified'], ['docs/spec.md', 'added'], ['docs/old.md', 'removed'], ['src/app.ts', 'modified'],
+    ]);
+    expect(files.data.nextPage).toBeNull();
+    expect(await call('getWriteAccess', {})).toMatchObject({ ok: true, data: { viewerCanEditFiles: true, viewerPermission: 'WRITE', appInstalled: null } });
+    expect(await call('getPendingReview', {})).toMatchObject({ ok: true, data: { draftCount: 1 } });
+    expect(await call('pollPr', {})).toMatchObject({ ok: true, data: { headOid: HEAD_OID } });
+    expect(await call('searchMentionable', { query: 'rev' })).toMatchObject({ ok: true, data: { users: [{ login: 'reviewer-a' }] } });
+    expect(await call('renderMarkdown', { text: '<b>x</b>' })).toMatchObject({ ok: true, data: { html: expect.stringContaining('&lt;b&gt;') } });
+    expect(await call('resolvePath', { path: 'docs/spec.md' })).toMatchObject({ ok: true, data: { kind: 'file' } });
+    expect(await call('resolvePath', { path: 'docs/nope.md' })).toMatchObject({ ok: true, data: { kind: 'missing' } });
+    expect(await call('getImageBlob', { sha: '9'.repeat(40) })).toMatchObject({ ok: true });
+  });
+
+  test('file text keeps CRLF in docs/guide.md, and is LF in spec.md', async () => {
+    const { call } = setup();
+    const guide = await call('getFileText', { ref: HEAD_OID, path: 'docs/guide.md' });
+    if (!guide.ok) throw new Error('guide');
+    expect(guide.data.text).toContain('\r\n');
+    expect(guide.data.text.replace(/\r\n/g, '')).not.toMatch(/[\r\n]/);
+    const spec = await call('getFileText', { ref: HEAD_OID, path: 'docs/spec.md' });
+    if (!spec.ok) throw new Error('spec');
+    expect(spec.data.text.startsWith('---\n')).toBe(true);
+    expect(spec.data.text).toContain('```mermaid');
+    expect(spec.data.text).toContain('> [!NOTE]');
+    expect(spec.data.text).toMatch(/<div[^>]*>/);
+    expect(spec.data.text.split('\n').some((l) => l.length > 400)).toBe(true);
+    expect(await call('getFileText', { ref: HEAD_OID, path: 'docs/missing.md' })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+  });
+
+  test('threads cover every placement kind, and comment counts per path are known', async () => {
+    const { call } = setup();
+    const r = await call('listThreads', { after: null });
+    if (!r.ok) throw new Error('threads');
+    const t = r.data.threads;
+    expect(r.data.hasNextPage).toBe(false);
+    const by = (id: string) => t.find((x) => x.id === id)!;
+    expect(by('PRRT_line')).toMatchObject({ subjectType: 'LINE', line: 3, startLine: null });
+    expect(by('PRRT_multi')).toMatchObject({ subjectType: 'LINE', startLine: 5, line: 7 });
+    expect(by('PRRT_anchor').comments[0]!.body).toContain('reviewmd:anchor v1');
+    expect(by('PRRT_file_anchor')).toMatchObject({ subjectType: 'FILE', line: null });
+    expect(by('PRRT_file_anchor').comments[0]!.body).toContain('reviewmd:anchor v1');
+    expect(by('PRRT_file_plain')).toMatchObject({ subjectType: 'FILE' });
+    expect(by('PRRT_file_plain').comments[0]!.body).not.toContain('reviewmd:');
+    expect(by('PRRT_outdated')).toMatchObject({ isOutdated: true, line: null });
+    expect(by('PRRT_resolved')).toMatchObject({ isResolved: true });
+    expect(by('PRRT_draft').comments[0]).toMatchObject({ state: 'PENDING' });
+    expect(by('PRRT_proposal_ok').comments[0]!.body).toContain('reviewmd:proposal v1');
+    expect(by('PRRT_proposal_bad').comments[0]!.body).toContain('reviewmd:proposal v1');
+    // inconsistent: same metadata, but the visible diff differs from what the metadata would regenerate
+    const diff = (b: string) => /```diff[\s\S]*?```/.exec(b)![0];
+    expect(diff(by('PRRT_proposal_bad').comments[0]!.body)).not.toBe(diff(by('PRRT_proposal_ok').comments[0]!.body));
+    expect(by('PRRT_first_timer').comments[0]!.association).toBe('FIRST_TIME_CONTRIBUTOR');
+    const counts: Record<string, number> = {};
+    for (const x of t) counts[x.path] = (counts[x.path] ?? 0) + x.comments.length;
+    expect(counts).toEqual(FIXTURE_COUNTS);
+  });
+
+  test('writes work against in-memory state: draft, reply, resolve, submit', async () => {
+    const { call } = setup();
+    // the viewer already has a pending review (it holds the fixture's draft), so a second one is refused
+    expect(await call('createPendingReview', { commitOid: HEAD_OID })).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    const pending = await call('getPendingReview', {});
+    if (!pending.ok || !pending.data) throw new Error('pending');
+    const created = { data: { reviewId: pending.data.reviewId } };
+    const draft = await call('addDraftThread', { reviewId: created.data.reviewId, path: 'docs/guide.md', body: 'New', subjectType: 'LINE', line: 2 });
+    if (!draft.ok) throw new Error(`draft ${JSON.stringify(draft)}`);
+    const list = await call('listThreads', { after: null });
+    if (!list.ok) throw new Error('list');
+    expect(list.data.threads.find((x) => x.id === draft.data.threadId)!.comments[0]).toMatchObject({ body: 'New', state: 'PENDING' });
+    expect(await call('updateDraft', { commentId: draft.data.commentId, body: 'Edited' })).toMatchObject({ ok: true });
+    expect(await call('resolveThread', { threadId: 'PRRT_line' })).toMatchObject({ ok: true, data: { isResolved: true } });
+    expect(await call('unresolveThread', { threadId: 'PRRT_line' })).toMatchObject({ ok: true, data: { isResolved: false } });
+    expect(await call('replyToThread', { threadId: 'PRRT_line', body: 'Reply' })).toMatchObject({ ok: true });
+    expect(await call('submitReview', { reviewId: created.data.reviewId, event: 'COMMENT', body: '', expectedHeadOid: HEAD_OID })).toMatchObject({ ok: true });
+    const after = await call('listThreads', { after: null });
+    if (!after.ok) throw new Error('after');
+    expect(after.data.threads.find((x) => x.id === draft.data.threadId)!.comments[0]).toMatchObject({ body: 'Edited', state: 'SUBMITTED' });
+  });
+
+  test('anything the catalog would not send is a 404, and every request is recorded', async () => {
+    const mock = createMockGitHub();
+    const h = { authorization: 'Bearer github_pat_mock', 'content-type': 'application/json' };
+    const get = (path: string) => mock.handle(new Request(`${API}${path}`, { headers: h }));
+    expect((await get('/repos/acme/docs')).status).toBe(404);
+    expect((await get('/search/code?q=x')).status).toBe(404);
+    const gql = (body: unknown) => mock.handle(new Request(`${API}/graphql`, { method: 'POST', headers: h, body: JSON.stringify(body) }));
+    expect((await gql({ query: 'query RmdSomethingElse { viewer { login } }', variables: {} })).status).toBe(404);
+    expect((await gql({ query: 'query { viewer { login } }', variables: {} })).status).toBe(404);
+    // right name, but not the text the app sends
+    expect((await gql({ query: 'query RmdGetViewer { viewer { login databaseId avatarUrl email } }', variables: {} })).status).toBe(404);
+    expect((await gql({ query: Q.RMD_getViewer, variables: {} })).status).toBe(200);
+    expect(mock.requests.map((r) => [r.method, r.path, r.op])).toEqual([
+      ['GET', '/repos/acme/docs', null], ['GET', '/search/code', null], ['POST', '/graphql', null], ['POST', '/graphql', null],
+      ['POST', '/graphql', null], ['POST', '/graphql', 'getViewer'],
+    ]);
+    mock.reset();
+    expect(mock.requests).toEqual([]);
+  });
+
+  test('a missing or rejected token is 401 Bad credentials', async () => {
+    const mock = createMockGitHub();
+    expect((await mock.handle(new Request(`${API}/user`))).status).toBe(401);
+    expect((await mock.handle(new Request(`${API}/user`, { headers: { authorization: 'Bearer bad-token' } }))).status).toBe(401);
+    const { call } = setup('bad-token');
+    expect(await call('getViewer', {})).toMatchObject({ ok: false, error: { code: 'unauthorized' } });
+  });
+});
+
+describe('mock GitHub: who can see what', () => {
+  const OUTSIDER: PrRef = { owner: 'outsider', repo: 'public-docs', number: 1 };
+  const PRIVATE: PrRef = { owner: 'secret', repo: 'private-docs', number: 1 };
+
+  test('GitHub sign-in: installed owner is appInstalled true, an owner without the app is false but public stays readable', async () => {
+    const { call } = setup('ghu_mocktoken', true);
+    expect(await call('getWriteAccess', {})).toMatchObject({ ok: true, data: { appInstalled: true } });
+    expect(await call('getWriteAccess', {}, OUTSIDER)).toMatchObject({ ok: true, data: { appInstalled: false, viewerPermission: 'READ', viewerCanEditFiles: false } });
+    expect(await call('getPullRequest', {}, OUTSIDER)).toMatchObject({ ok: true });
+  });
+
+  test('a private repo is not found for a sign-in whose app is not installed there', async () => {
+    const { call } = setup('ghu_mocktoken', true);
+    expect(await call('getPullRequest', {}, PRIVATE)).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(await call('listPrFiles', { page: 1 }, PRIVATE)).toMatchObject({ ok: false, error: { code: 'not_found' } });
+  });
+
+  test('your own key can read the private repo; scenario PRs exist for the states', async () => {
+    const { call } = setup('github_pat_mock');
+    expect(await call('getPullRequest', {}, PRIVATE)).toMatchObject({ ok: true });
+    expect(await call('getPullRequest', {}, { owner: 'acme', repo: 'docs', number: 3 })).toMatchObject({ ok: true, data: { state: 'MERGED' } });
+    expect(await call('getPullRequest', {}, { owner: 'acme', repo: 'locked', number: 1 })).toMatchObject({ ok: true, data: { locked: true } });
+    const none = await call('listPrFiles', { page: 1 }, { owner: 'acme', repo: 'docs', number: 2 });
+    if (!none.ok) throw new Error('none');
+    expect(none.data.files.map((f) => f.path)).toEqual(['src/app.ts', 'docs/old.md']);
+    expect(await call('getPullRequest', {}, { owner: 'acme', repo: 'docs', number: 99 })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+  });
+});
+
+describe('mock GitHub: sign-in pages', () => {
+  const authorize = (state: string, challenge: string, over: Record<string, string> = {}) => {
+    const u = new URL(`${WEB}/login/oauth/authorize`);
+    const p = { client_id: MOCK_APP.clientId, redirect_uri: 'http://localhost:5273/api/auth/callback', state, code_challenge: challenge, code_challenge_method: 'S256', ...over };
+    for (const [k, v] of Object.entries(p)) u.searchParams.set(k, v);
+    return u.toString();
+  };
+  const exchange = (mock: ReturnType<typeof createMockGitHub>, params: Record<string, string>) =>
+    mock.handle(new Request(`${WEB}/login/oauth/access_token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(params),
+    }));
+
+  test('authorize redirects back with the state it was given; the token exchange checks the PKCE verifier', async () => {
+    const mock = createMockGitHub();
+    const verifier = 'v'.repeat(43);
+    const challenge = b64u(createHash('sha256').update(verifier).digest());
+    const res = await mock.handle(new Request(authorize('state-123', challenge), { redirect: 'manual' }));
+    expect(res.status).toBe(302);
+    const loc = new URL(res.headers.get('location')!);
+    expect(`${loc.origin}${loc.pathname}`).toBe('http://localhost:5273/api/auth/callback');
+    expect(loc.searchParams.get('state')).toBe('state-123');
+    const code = loc.searchParams.get('code')!;
+    const base = { client_id: MOCK_APP.clientId, client_secret: MOCK_APP.clientSecret, redirect_uri: 'http://localhost:5273/api/auth/callback' };
+
+    const wrong = await exchange(mock, { ...base, code, code_verifier: 'x'.repeat(43) });
+    expect(await wrong.json()).toMatchObject({ error: 'bad_verification_code' });
+    // a code is spent by any attempt
+    const again = await exchange(mock, { ...base, code, code_verifier: verifier });
+    expect(await again.json()).toMatchObject({ error: 'bad_verification_code' });
+
+    const res2 = await mock.handle(new Request(authorize('s2', challenge), { redirect: 'manual' }));
+    const code2 = new URL(res2.headers.get('location')!).searchParams.get('code')!;
+    const good = await (await exchange(mock, { ...base, code: code2, code_verifier: verifier })).json() as Record<string, unknown>;
+    expect(good).toMatchObject({ token_type: 'bearer', expires_in: 28800 });
+    expect(String(good['access_token'])).toMatch(/^ghu_/);
+    const user = await mock.handle(new Request(`${API}/user`, { headers: { authorization: `Bearer ${String(good['access_token'])}` } }));
+    expect(await user.json()).toMatchObject({ login: 'octo-e2e', id: 4242 });
+
+    // the refresh token works once
+    const refresh = await (await exchange(mock, { client_id: MOCK_APP.clientId, client_secret: MOCK_APP.clientSecret, grant_type: 'refresh_token', refresh_token: String(good['refresh_token']) })).json();
+    expect(refresh).toMatchObject({ token_type: 'bearer' });
+    const reused = await (await exchange(mock, { client_id: MOCK_APP.clientId, client_secret: MOCK_APP.clientSecret, grant_type: 'refresh_token', refresh_token: String(good['refresh_token']) })).json();
+    expect(reused).toMatchObject({ error: 'bad_refresh_token' });
+  });
+
+  test('a wrong client id, a wrong secret or an unknown redirect is refused', async () => {
+    const mock = createMockGitHub();
+    expect((await mock.handle(new Request(authorize('s', 'c', { client_id: 'other' }), { redirect: 'manual' }))).status).toBe(404);
+    expect((await mock.handle(new Request(authorize('s', 'c', { redirect_uri: 'https://evil.example/cb' }), { redirect: 'manual' }))).status).toBe(404);
+    const bad = await exchange(mock, { client_id: MOCK_APP.clientId, client_secret: 'nope', code: 'x', code_verifier: 'y' });
+    expect(await bad.json()).toMatchObject({ error: 'incorrect_client_credentials' });
+  });
+
+  test('revoking a token or grant is accepted; revoked tokens stop working', async () => {
+    const mock = createMockGitHub();
+    const del = await mock.handle(new Request(`${API}/applications/${MOCK_APP.clientId}/token`, {
+      method: 'DELETE', headers: { authorization: `Basic ${btoa(`${MOCK_APP.clientId}:${MOCK_APP.clientSecret}`)}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ access_token: 'ghu_whatever' }),
+    }));
+    expect(del.status).toBe(204);
+    const unauth = await mock.handle(new Request(`${API}/applications/${MOCK_APP.clientId}/grant`, { method: 'DELETE', body: '{}' }));
+    expect(unauth.status).toBe(401);
+  });
+});
+
+describe('the mock is test-only', () => {
+  const ROOTS = ['src', 'worker', 'vault', 'shared'];
+  function walk(dir: string, out: string[] = []): string[] {
+    for (const name of readdirSync(dir)) {
+      if (name === 'node_modules' || name === 'dist') continue;
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p, out);
+      else if (/\.(ts|tsx|mjs|js)$/.test(name)) out.push(p);
+    }
+    return out;
+  }
+  test('nothing the app, Worker, vault or shared code ships imports test/mock-github', () => {
+    const offenders = ROOTS.flatMap((r) => walk(r)).filter((f) => /test\/mock-github|mock-github\//.test(readFileSync(f, 'utf8')) && !/\.test\.tsx?$/.test(f));
+    expect(offenders).toEqual([]);
+  });
+});

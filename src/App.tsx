@@ -1,11 +1,12 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { PrRef } from '../shared/gateway/types';
 import { SignIn } from './auth/SignIn';
-import { signinNotice, stripSigninParam } from './auth/session';
+import { readConfig, signinNotice, stripSigninParam } from './auth/session';
 import { VAULT_ORIGIN } from './config';
 import { AUTHORIZATIONS_URL, TAKEN_OVER_MESSAGE } from './gateway/worker-gateway';
 import { openKeysWindow } from './gateway/vault-client';
 import { useGateway, type Notice } from './gateway/use-gateway';
+import { PrPage } from './pr/PrPage';
 import { hashForPr, parsePrInput, routeFromHash, type Route } from './routes';
 import { RecentPrs } from './storage/recent-prs';
 import { applyTheme, loadTheme, saveTheme, type Theme } from './theme/theme';
@@ -48,9 +49,17 @@ export function App() {
 
   const openPr = route.kind === 'pr' ? route.pr : null;
   const { phase, userKey } = gw;
+  // A PR is remembered once it has loaded, not merely because its address was visited.
+  const remember = useCallback((pr: PrRef) => { if (userKey) RecentPrs.add(userKey, pr); }, [userKey]);
+  // The GitHub App's name, for the install page. Only the GitHub sign-in needs it.
+  const [appSlug, setAppSlug] = useState<string | null>(null);
+  const signedInWithGithub = phase === 'ready' && gw.mode === 'worker';
   useEffect(() => {
-    if (phase === 'ready' && userKey && openPr) RecentPrs.add(userKey, openPr);
-  }, [phase, userKey, openPr]);
+    if (!signedInWithGithub) return;
+    let live = true;
+    void readConfig().then((c) => { if (live) setAppSlug(c.appSlug); });
+    return () => { live = false; };
+  }, [signedInWithGithub]);
 
   const pickTheme = (t: Theme) => { setTheme(t); saveTheme(t); applyTheme(t); };
   const keysFor = () => (openPr ? { owner: openPr.owner, pr: openPr } : {});
@@ -108,7 +117,18 @@ export function App() {
             </button>
           </div>
         ) : null}
-        {route.kind === 'pr' ? <PrPlaceholder pr={route.pr} /> : (
+        {route.kind === 'pr' && gw.gateway && gw.mode && (gw.mode === 'worker' || vaultSignedIn) ? (
+          <PrPage
+            gateway={gw.gateway}
+            mode={gw.mode}
+            pr={route.pr}
+            file={route.file}
+            vault={gw.vault}
+            appSlug={appSlug}
+            onOpenKeys={(o) => openKeysWindow(VAULT_ORIGIN, o)}
+            onLoaded={remember}
+          />
+        ) : route.kind === 'pr' ? null : (
           <Home
             recent={userKey ? RecentPrs.list(userKey) : []}
             text={prText}
@@ -196,12 +216,3 @@ function Home(p: { recent: PrRef[]; text: string; error: string | null; onText(s
   );
 }
 
-function PrPlaceholder({ pr }: { pr: PrRef }) {
-  return (
-    <section className="home">
-      <h1>{pr.owner}/{pr.repo}#{pr.number}</h1>
-      <p className="muted">Opening this pull request…</p>
-      <p><a href="#/">Back to start</a></p>
-    </section>
-  );
-}

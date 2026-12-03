@@ -1,0 +1,444 @@
+// Test-only mock of GitHub. Answers exactly what the gateway catalog sends: the REST paths, and GraphQL matched by the
+// operation name AND the exact stored query text. Anything else is a 404, so a request outside the catalog fails loudly.
+// Never imported by src/, worker/, vault/ or shared/, and never part of a build.
+import * as Q from '../../shared/gateway/queries.ts';
+import { BASE_OID, HEAD_OID, IMAGE_BASE64, IMAGE_SHA, INSTALLED_OWNERS, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
+import { MOCK_APP, MOCK_VIEWER } from './app.ts';
+
+export type RecordedRequest = { method: string; path: string; op: string | null; status: number };
+
+export type MockGitHub = {
+  handle(req: Request): Promise<Response>;
+  /** Every request seen, in order. Tokens, bodies and query strings are not kept. */
+  requests: RecordedRequest[];
+  reset(): void;
+};
+
+const PAGE_SIZE = 100;
+const THREAD_PAGE = 50;
+const NOT_FOUND_MESSAGE = 'Not Found';
+
+// GraphQL: operation name -> the one query text the app sends for it.
+const QUERIES = new Map<string, string>();
+for (const value of Object.values(Q)) {
+  if (typeof value !== 'string') continue;
+  const m = /^(?:query|mutation)\s+(Rmd\w+)/.exec(value);
+  if (m) QUERIES.set(m[1]!, value);
+}
+const opNameOf = (rmd: string) => rmd.slice(3, 4).toLowerCase() + rmd.slice(4); // RmdGetViewer -> getViewer
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', ...headers } });
+const notFound = () => json(404, { message: NOT_FOUND_MESSAGE });
+const badCredentials = () => json(401, { message: 'Bad credentials' });
+
+const b64u = (bytes: Uint8Array) => {
+  let s = '';
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+const random = (n: number) => b64u(crypto.getRandomValues(new Uint8Array(n)));
+const sha256b64u = async (s: string) => b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))));
+const toBase64 = (text: string) => {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+};
+
+type Rec = Record<string, unknown>;
+const isRec = (x: unknown): x is Rec => typeof x === 'object' && x !== null && !Array.isArray(x);
+type GqlResult = { data?: unknown; errors?: Array<{ type: string; message: string }> };
+const gqlNotFound = (what: string): GqlResult => ({ data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: `Could not resolve to a ${what}.` }] });
+const gqlUnprocessable = (message: string): GqlResult => ({ data: null, errors: [{ type: 'UNPROCESSABLE', message }] });
+
+export function createMockGitHub(): MockGitHub {
+  const prs: FixturePr[] = fixturePrs();
+  const requests: RecordedRequest[] = [];
+  const codes = new Map<string, { challenge: string; redirectUri: string }>();
+  const refreshTokens = new Set<string>();
+  const revoked = new Set<string>();
+  let seq = 0;
+  const nextId = (prefix: string) => `${prefix}_new_${++seq}`;
+
+  // ---------- who sees what ----------
+
+  const isAppToken = (token: string) => token.startsWith('ghu_');
+  const installed = (owner: string) => INSTALLED_OWNERS.includes(owner.toLowerCase());
+  const findPr = (owner: unknown, repo: unknown, number?: unknown): FixturePr | undefined =>
+    prs.find((p) => p.owner.toLowerCase() === String(owner).toLowerCase() && p.repo.toLowerCase() === String(repo).toLowerCase() && (number === undefined || p.number === number));
+  /** A sign-in sees private repos only where the app is installed; your own key (any other token) sees what the fixture says. */
+  const visible = (p: FixturePr, token: string) => !(isAppToken(token) && p.isPrivate && !installed(p.owner));
+  const permission = (p: FixturePr, token: string): Pick<FixturePr, 'viewerPermission' | 'viewerCanEditFiles'> =>
+    isAppToken(token) && !installed(p.owner) ? { viewerPermission: 'READ', viewerCanEditFiles: false } : p;
+
+  // ---------- GraphQL ----------
+
+  const threadNode = (t: FixtureThread) => ({ ...t, comments: { nodes: t.comments } });
+  const allThreads = () => prs.flatMap((p) => p.threads.map((t) => ({ p, t })));
+  const allComments = () => allThreads().flatMap(({ p, t }) => t.comments.map((c) => ({ p, t, c })));
+
+  function handleGql(op: string, v: Rec, token: string): GqlResult {
+    switch (op) {
+      case 'RmdGetViewer': return { data: { viewer: { login: MOCK_VIEWER.login, databaseId: MOCK_VIEWER.id, avatarUrl: MOCK_VIEWER.avatarUrl } } };
+      case 'RmdSearchMentionable': {
+        const p = findPr(v['owner'], v['repo']);
+        if (!p || !visible(p, token)) return gqlNotFound('Repository');
+        const q = String(v['query'] ?? '').toLowerCase();
+        const users = [['reviewer-a', 'Reviewer A'], ['writer-a', 'Writer A'], [MOCK_VIEWER.login, null]] as const;
+        return { data: { repository: { assignableUsers: { nodes: users.filter(([l]) => l.includes(q)).map(([login, name]) => ({ login, name, avatarUrl: `https://example.invalid/${login}.png` })) } } } };
+      }
+      case 'RmdResolvePath': {
+        const p = findPr(v['owner'], v['repo']);
+        if (!p || !visible(p, token)) return gqlNotFound('Repository');
+        const parent = String(v['expression']).split(':').slice(1).join(':');
+        const prefix = parent === '' ? '' : `${parent}/`;
+        const entries = new Map<string, Rec>();
+        for (const f of p.files) {
+          if (!f.filename.startsWith(prefix) || f.status === 'removed') continue;
+          const rest = f.filename.slice(prefix.length);
+          const slash = rest.indexOf('/');
+          if (slash === -1) entries.set(rest, { name: rest, mode: 0o100644, type: 'blob', oid: f.sha, object: { byteSize: (f.content ?? '').length } });
+          else entries.set(rest.slice(0, slash), { name: rest.slice(0, slash), mode: 0o040000, type: 'tree', oid: '0'.repeat(40), object: null });
+        }
+        return { data: { repository: { object: entries.size ? { __typename: 'Tree', entries: [...entries.values()] } : null } } };
+      }
+      case 'RmdNode': {
+        const p = findPr(v['owner'], v['repo'], v['number']);
+        const id = String(v['id']);
+        let node: Rec | null = null;
+        if (p) {
+          const t = p.threads.find((x) => x.id === id);
+          const c = p.threads.flatMap((x) => x.comments).find((x) => x.id === id);
+          if (t) node = { __typename: 'PullRequestReviewThread', pullRequest: { id: prId(p) } };
+          else if (c) node = { __typename: 'PullRequestReviewComment', viewerDidAuthor: c.author?.login === MOCK_VIEWER.login, state: c.state, pullRequest: { id: prId(p) } };
+          else if (p.pendingReview?.id === id) node = { __typename: 'PullRequestReview', viewerDidAuthor: true, state: 'PENDING', pullRequest: { id: prId(p) } };
+        }
+        return { data: { repository: { pullRequest: p ? { id: prId(p) } : null }, node } };
+      }
+      case 'RmdCreatePendingReview': {
+        const p = prs.find((x) => prId(x) === v['prId']);
+        if (!p) return gqlNotFound('PullRequest');
+        if (p.pendingReview) return gqlUnprocessable('User can only have one pending review per pull request');
+        p.pendingReview = { id: nextId('PRR'), commitOid: String(v['commitOid']) };
+        return { data: { addPullRequestReview: { pullRequestReview: { id: p.pendingReview.id } } } };
+      }
+      case 'RmdAddDraftThread': {
+        const p = prs.find((x) => x.pendingReview?.id === v['reviewId']);
+        if (!p) return gqlNotFound('PullRequestReview');
+        const at = new Date().toISOString();
+        const body = String(v['body']);
+        const c: FixtureComment = {
+          id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
+          bodyHTML: `<p>${body}</p>`, createdAt: at, updatedAt: at, state: 'PENDING', editor: null,
+        };
+        const file = v['subjectType'] === 'FILE';
+        const line = typeof v['line'] === 'number' ? v['line'] : null;
+        const t: FixtureThread = {
+          id: nextId('PRRT'), path: String(v['path']), subjectType: file ? 'FILE' : 'LINE', line: file ? null : line,
+          startLine: typeof v['startLine'] === 'number' ? v['startLine'] : null, originalLine: file ? null : line,
+          isResolved: false, isOutdated: false, viewerCanResolve: true, viewerCanUnresolve: true, viewerCanReply: true, comments: [c],
+        };
+        p.threads.push(t);
+        return { data: { addPullRequestReviewThread: { thread: { id: t.id, comments: { nodes: [{ id: c.id }] } } } } };
+      }
+      case 'RmdReplyToThread': {
+        const hit = allThreads().find(({ t }) => t.id === v['threadId']);
+        if (!hit) return gqlNotFound('PullRequestReviewThread');
+        const at = new Date().toISOString();
+        const body = String(v['body']);
+        const c: FixtureComment = {
+          id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
+          bodyHTML: `<p>${body}</p>`, createdAt: at, updatedAt: at, state: hit.p.pendingReview ? 'PENDING' : 'SUBMITTED', editor: null,
+        };
+        hit.t.comments.push(c);
+        return { data: { addPullRequestReviewThreadReply: { comment: { id: c.id, state: c.state } } } };
+      }
+      case 'RmdUpdateDraft': {
+        const hit = allComments().find(({ c }) => c.id === v['commentId']);
+        if (!hit || hit.c.state !== 'PENDING') return gqlNotFound('PullRequestReviewComment');
+        hit.c.body = String(v['body']);
+        hit.c.bodyHTML = `<p>${hit.c.body}</p>`;
+        hit.c.updatedAt = new Date().toISOString();
+        return { data: { updatePullRequestReviewComment: { pullRequestReviewComment: { id: hit.c.id } } } };
+      }
+      case 'RmdDeleteDraft': {
+        const hit = allComments().find(({ c }) => c.id === v['commentId']);
+        if (!hit || hit.c.state !== 'PENDING') return gqlNotFound('PullRequestReviewComment');
+        hit.t.comments = hit.t.comments.filter((c) => c.id !== hit.c.id);
+        if (hit.t.comments.length === 0) hit.p.threads = hit.p.threads.filter((t) => t.id !== hit.t.id);
+        return { data: { deletePullRequestReviewComment: { clientMutationId: null } } };
+      }
+      case 'RmdSubmitReview': {
+        const p = prs.find((x) => x.pendingReview?.id === v['reviewId']);
+        if (!p) return gqlNotFound('PullRequestReview');
+        for (const t of p.threads) for (const c of t.comments) if (c.state === 'PENDING') c.state = 'SUBMITTED';
+        p.pendingReview = null;
+        const state = v['event'] === 'APPROVE' ? 'APPROVED' : v['event'] === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED';
+        return { data: { submitPullRequestReview: { pullRequestReview: { state } } } };
+      }
+      case 'RmdDiscardReview': {
+        const p = prs.find((x) => x.pendingReview?.id === v['reviewId']);
+        if (!p) return gqlNotFound('PullRequestReview');
+        for (const t of p.threads) t.comments = t.comments.filter((c) => c.state !== 'PENDING');
+        p.threads = p.threads.filter((t) => t.comments.length > 0);
+        const id = p.pendingReview!.id;
+        p.pendingReview = null;
+        return { data: { deletePullRequestReview: { pullRequestReview: { id } } } };
+      }
+      case 'RmdResolveThread': case 'RmdUnresolveThread': {
+        const hit = allThreads().find(({ t }) => t.id === v['threadId']);
+        if (!hit) return gqlNotFound('PullRequestReviewThread');
+        hit.t.isResolved = op === 'RmdResolveThread';
+        const key = op === 'RmdResolveThread' ? 'resolveReviewThread' : 'unresolveReviewThread';
+        return { data: { [key]: { thread: { isResolved: hit.t.isResolved } } } };
+      }
+    }
+
+    // Everything left reads one repository and one PR.
+    const p = findPr(v['owner'], v['repo']);
+    if (!p || !visible(p, token)) return gqlNotFound('Repository');
+    const pr = findPr(v['owner'], v['repo'], v['number']);
+    if (!pr) return { data: { repository: { isArchived: p.isArchived, viewerPermission: p.viewerPermission, pullRequest: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a PullRequest.' }] };
+    switch (op) {
+      case 'RmdGetPullRequest':
+        return {
+          data: {
+            repository: {
+              isArchived: pr.isArchived,
+              pullRequest: {
+                id: prId(pr), title: pr.title, state: pr.state, isDraft: pr.isDraft, locked: pr.locked, isCrossRepository: pr.isCrossRepository,
+                viewerDidAuthor: pr.viewerDidAuthor, headRefName: 'topic', headRefOid: headOf(pr), baseRefOid: baseOf(pr),
+                headRef: pr.headRefDeleted ? null : { id: `REF_${pr.number}` }, headRepository: { name: pr.repo, owner: { login: pr.owner } },
+                author: { login: pr.author },
+                reviews: { nodes: [{ author: { login: 'reviewer-a' } }] }, reviewRequests: { nodes: [] }, comments: { nodes: [] }, assignees: { nodes: [] },
+              },
+            },
+          },
+        };
+      case 'RmdGetWriteAccess': {
+        const perm = permission(pr, token);
+        return {
+          data: {
+            repository: {
+              viewerPermission: perm.viewerPermission,
+              pullRequest: { viewerCanEditFiles: perm.viewerCanEditFiles, headRef: { refUpdateRule: { viewerCanPush: perm.viewerCanEditFiles } } },
+            },
+          },
+        };
+      }
+      case 'RmdListThreads': {
+        const after = typeof v['after'] === 'string' ? /^c_(\d+)$/.exec(v['after']) : null;
+        const start = after ? Number(after[1]) : 0;
+        const page = pr.threads.slice(start, start + THREAD_PAGE);
+        const end = start + page.length;
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: { pageInfo: { endCursor: end < pr.threads.length ? `c_${end}` : null, hasNextPage: end < pr.threads.length }, nodes: page.map(threadNode) },
+              },
+            },
+          },
+        };
+      }
+      case 'RmdPollPr':
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: headOf(pr), updatedAt: '2026-12-01T12:00:00Z',
+                reviewThreads: {
+                  nodes: pr.threads.map((t) => ({
+                    id: t.id, isResolved: t.isResolved, commentCount: { totalCount: t.comments.length },
+                    lastComment: { nodes: t.comments.slice(-1).map((c) => ({ updatedAt: c.updatedAt })) },
+                  })),
+                },
+              },
+            },
+          },
+        };
+      case 'RmdGetPendingReview': {
+        const pending = pr.pendingReview;
+        const count = pr.threads.reduce((n, t) => n + t.comments.filter((c) => c.state === 'PENDING').length, 0);
+        return { data: { repository: { pullRequest: { reviews: { nodes: pending ? [{ id: pending.id, viewerDidAuthor: true, commit: { oid: pending.commitOid }, comments: { totalCount: count } }] : [] } } } } };
+      }
+    }
+    return { errors: [{ type: 'INTERNAL', message: 'unhandled' }] };
+  }
+
+  const prId = (p: FixturePr) => `PR_${p.owner}_${p.repo}_${p.number}`;
+  const headOf = (_p: FixturePr) => HEAD_OID;
+  const baseOf = (_p: FixturePr) => BASE_OID;
+
+  // ---------- REST ----------
+
+  const link = (url: URL, page: number) => { const u = new URL(url); u.searchParams.set('page', String(page)); return `<${u.toString()}>; rel="next"`; };
+
+  function handleRest(req: Request, url: URL, token: string): Response | null {
+    const path = url.pathname;
+    const method = req.method;
+    if (method === 'GET' && path === '/user') return json(200, { id: MOCK_VIEWER.id, login: MOCK_VIEWER.login, avatar_url: MOCK_VIEWER.avatarUrl });
+    if (method === 'GET' && path === '/user/installations') {
+      return json(200, { total_count: INSTALLED_OWNERS.length, installations: INSTALLED_OWNERS.map((login, i) => ({ id: i + 1, account: { login } })) });
+    }
+    let m = /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/files$/.exec(path);
+    if (method === 'GET' && m) {
+      const p = findPr(m[1], m[2], Number(m[3]));
+      if (!p || !visible(p, token)) return notFound();
+      const page = Math.max(1, Number(url.searchParams.get('page') ?? '1') || 1);
+      const per = Math.min(PAGE_SIZE, Number(url.searchParams.get('per_page') ?? PAGE_SIZE) || PAGE_SIZE);
+      const slice = p.files.slice((page - 1) * per, page * per);
+      const body = slice.map((f: FixtureFile) => ({
+        filename: f.filename, ...(f.previous_filename ? { previous_filename: f.previous_filename } : {}), status: f.status, sha: f.sha,
+        additions: f.additions, deletions: f.deletions, changes: f.additions + f.deletions, ...(f.patch !== undefined ? { patch: f.patch } : {}),
+      }));
+      return json(200, body, page * per < p.files.length ? { link: link(url, page + 1) } : {});
+    }
+    m = /^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/.exec(path);
+    if (method === 'GET' && m) {
+      const wanted = m[3]!.split('/').map(decodeURIComponent).join('/');
+      for (const p of prs) {
+        if (p.owner.toLowerCase() !== m[1]!.toLowerCase() || p.repo.toLowerCase() !== m[2]!.toLowerCase() || !visible(p, token)) continue;
+        if (url.searchParams.get('ref')?.toLowerCase() !== headOf(p).toLowerCase()) continue;
+        const f = p.files.find((x) => x.filename === wanted && x.content !== undefined);
+        if (f) {
+          const b64 = toBase64(f.content!).replace(/(.{60})/g, '$1\n');
+          return json(200, { type: 'file', encoding: 'base64', size: new TextEncoder().encode(f.content!).length, sha: f.sha, name: wanted.split('/').pop(), path: wanted, content: b64 });
+        }
+      }
+      return notFound();
+    }
+    m = /^\/repos\/([^/]+)\/([^/]+)\/git\/blobs\/([0-9a-f]{40})$/i.exec(path);
+    if (method === 'GET' && m) {
+      const p = findPr(m[1], m[2]);
+      if (!p || !visible(p, token) || m[3]!.toLowerCase() !== IMAGE_SHA) return notFound();
+      return json(200, { sha: IMAGE_SHA, encoding: 'base64', content: IMAGE_BASE64, size: atob(IMAGE_BASE64).length });
+    }
+    if (method === 'POST' && path === '/markdown') return null; // handled where the body is read
+    return null;
+  }
+
+  // ---------- sign-in pages ----------
+
+  async function handleWeb(req: Request, url: URL): Promise<Response | null> {
+    if (req.method === 'GET' && url.pathname === '/login/oauth/authorize') {
+      const q = url.searchParams;
+      const redirect = q.get('redirect_uri') ?? '';
+      let target: URL;
+      try { target = new URL(redirect); } catch { return notFound(); }
+      const local = target.hostname === 'localhost' || target.hostname === '127.0.0.1';
+      if (q.get('client_id') !== MOCK_APP.clientId || !local || target.pathname !== '/api/auth/callback') return notFound();
+      const state = q.get('state');
+      const challenge = q.get('code_challenge');
+      if (!state || !challenge || q.get('code_challenge_method') !== 'S256') return notFound();
+      const code = `mockcode-${random(12)}`;
+      codes.set(code, { challenge, redirectUri: redirect });
+      target.searchParams.set('code', code);
+      target.searchParams.set('state', state);
+      return new Response(null, { status: 302, headers: { location: target.toString() } });
+    }
+    if (req.method === 'POST' && url.pathname === '/login/oauth/access_token') {
+      const form = new URLSearchParams(await req.text());
+      const err = (error: string) => json(200, { error, error_description: error });
+      if (form.get('client_id') !== MOCK_APP.clientId || form.get('client_secret') !== MOCK_APP.clientSecret) return err('incorrect_client_credentials');
+      const issue = () => {
+        const access = `ghu_${random(18)}`;
+        const refresh = `ghr_${random(18)}`;
+        refreshTokens.add(refresh);
+        return json(200, { access_token: access, expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15_811_200, token_type: 'bearer', scope: '' });
+      };
+      if (form.get('grant_type') === 'refresh_token') {
+        const rt = form.get('refresh_token') ?? '';
+        if (!refreshTokens.delete(rt)) return err('bad_refresh_token');
+        return issue();
+      }
+      const code = form.get('code') ?? '';
+      const entry = codes.get(code);
+      codes.delete(code); // a code is spent by any attempt
+      if (!entry) return err('bad_verification_code');
+      const verifier = form.get('code_verifier') ?? '';
+      if (form.get('redirect_uri') !== entry.redirectUri || (await sha256b64u(verifier)) !== entry.challenge) return err('bad_verification_code');
+      return issue();
+    }
+    const m = /^\/applications\/([^/]+)\/(token|grant)$/.exec(url.pathname);
+    if (req.method === 'DELETE' && m) {
+      const expected = `Basic ${btoa(`${MOCK_APP.clientId}:${MOCK_APP.clientSecret}`)}`;
+      if (m[1] !== MOCK_APP.clientId || req.headers.get('authorization') !== expected) return badCredentials();
+      try {
+        const b: unknown = JSON.parse(await req.text());
+        if (isRec(b) && typeof b['access_token'] === 'string') revoked.add(b['access_token']);
+      } catch { /* a body is optional */ }
+      return new Response(null, { status: 204 });
+    }
+    return null;
+  }
+
+  // ---------- entry point ----------
+
+  function tokenOf(req: Request): string | null {
+    const h = req.headers.get('authorization') ?? '';
+    const m = /^(?:Bearer|token)\s+(\S+)$/i.exec(h);
+    if (!m) return null;
+    const t = m[1]!;
+    return t === 'bad-token' || t.startsWith('ghu_expired') || revoked.has(t) ? null : t;
+  }
+
+  async function route(req: Request, url: URL, note: { op: string | null }): Promise<Response> {
+    const web = await handleWeb(req, url);
+    if (web) return web;
+
+    const token = tokenOf(req);
+    if (token === null) return /^\/(user|graphql|repos|markdown)/.test(url.pathname) ? badCredentials() : notFound();
+
+    if (req.method === 'POST' && url.pathname === '/graphql') {
+      let body: unknown;
+      try { body = JSON.parse(await req.text()); } catch { return notFound(); }
+      // Exactly { query, variables }, and the query is one of the stored texts, character for character.
+      if (!isRec(body) || Object.keys(body).sort().join() !== 'query,variables' || typeof body['query'] !== 'string' || !isRec(body['variables'])) return notFound();
+      const name = /^(?:query|mutation)\s+(Rmd\w+)/.exec(body['query'])?.[1];
+      if (!name || QUERIES.get(name) !== body['query']) return notFound();
+      note.op = opNameOf(name);
+      const result = handleGql(name, body['variables'], token);
+      return json(200, result);
+    }
+    if (req.method === 'POST' && url.pathname === '/markdown') {
+      let body: unknown;
+      try { body = JSON.parse(await req.text()); } catch { return notFound(); }
+      if (!isRec(body) || typeof body['text'] !== 'string' || body['mode'] !== 'gfm') return notFound();
+      note.op = 'renderMarkdown';
+      const html = `<p>${body['text'].replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
+    return handleRest(req, url, token) ?? notFound();
+  }
+
+  const REST_OPS: Array<[RegExp, string]> = [
+    [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/files$/, 'listPrFiles'],
+    [/^\/repos\/[^/]+\/[^/]+\/contents\/.+$/, 'getFileText'],
+    [/^\/repos\/[^/]+\/[^/]+\/git\/blobs\/[0-9a-f]{40}$/i, 'getImageBlob'],
+  ];
+
+  return {
+    requests,
+    reset() { requests.length = 0; },
+    async handle(req: Request): Promise<Response> {
+      const url = new URL(req.url);
+      const note: { op: string | null } = { op: null };
+      let res: Response;
+      try {
+        res = await route(req, url, note);
+      } catch {
+        res = json(500, { message: 'The mock failed.' });
+      }
+      note.op ??= res.status === 404 ? null : (REST_OPS.find(([re]) => re.test(url.pathname))?.[1] ?? null);
+      requests.push({ method: req.method, path: url.pathname, op: note.op, status: res.status });
+      return res;
+    },
+  };
+}
+
+
+/** One shared mock for callers that only need `handleMockGitHub(req)`. */
+export const mockGitHub = createMockGitHub();
+export const handleMockGitHub = (req: Request): Promise<Response> => mockGitHub.handle(req);

@@ -7,9 +7,10 @@
     "strict": true,
     "noEmit": true,
     "allowJs": true,
+    "allowImportingTsExtensions": true,
     "checkJs": false,
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "vitest.config.ts", "playwright.config.ts", "vault/vite.config.ts", "scripts", "test/e2e", "contract"]
+  "include": ["vite.config.ts", "vitest.config.ts", "playwright.config.ts", "vault/vite.config.ts", "scripts", "test/e2e", "test/mock-github", "contract"]
 }

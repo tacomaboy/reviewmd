@@ -27,15 +27,17 @@ export async function readSession(f?: typeof fetch): Promise<SessionRead> {
   }
 }
 
-/** Whether "Sign in with GitHub" can be offered. Any failure means no. */
-export async function readConfig(f?: typeof fetch): Promise<{ githubApp: boolean }> {
+/** Whether "Sign in with GitHub" can be offered, and the app's name (for its install page). Any failure means no. */
+export async function readConfig(f?: typeof fetch): Promise<{ githubApp: boolean; appSlug: string | null }> {
+  const none = { githubApp: false, appSlug: null };
   try {
     const res = await callFetch(f, '/api/config', { headers: apiHeaders(false), credentials: 'same-origin' });
-    if (res.status !== 200) return { githubApp: false };
+    if (res.status !== 200) return none;
     const b: unknown = await res.json();
-    return { githubApp: isRecord(b) && b['githubApp'] === true };
+    if (!isRecord(b) || b['githubApp'] !== true) return none;
+    return { githubApp: true, appSlug: typeof b['appSlug'] === 'string' ? b['appSlug'] : null };
   } catch {
-    return { githubApp: false };
+    return none;
   }
 }
 

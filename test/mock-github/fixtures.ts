@@ -1,0 +1,206 @@
+// Test-only. Fixtures for the mock GitHub, in GitHub's own wire shapes (what the catalog's queries and REST paths return).
+// Never imported by src/, worker/, vault/ or shared/.
+import { encodeAnchorComment, encodeProposalComment, type AnchorMeta, type ProposalMeta } from '../../shared/metadata.ts';
+import { MOCK_VIEWER } from './app.ts';
+
+export const HEAD_OID = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+export const BASE_OID = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890';
+export const IMAGE_SHA = '9'.repeat(40);
+/** A 1x1 transparent PNG. */
+export const IMAGE_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+export type FixtureComment = {
+  id: string; author: { login: string; avatarUrl: string } | null; authorAssociation: string; body: string; bodyHTML: string;
+  createdAt: string; updatedAt: string; state: 'PENDING' | 'SUBMITTED'; editor: { login: string } | null;
+};
+export type FixtureThread = {
+  id: string; path: string; subjectType: 'LINE' | 'FILE'; line: number | null; startLine: number | null; originalLine: number | null;
+  isResolved: boolean; isOutdated: boolean; viewerCanResolve: boolean; viewerCanUnresolve: boolean; viewerCanReply: boolean;
+  comments: FixtureComment[];
+};
+export type FixtureFile = {
+  filename: string; previous_filename?: string; status: 'added' | 'modified' | 'removed' | 'renamed'; sha: string;
+  additions: number; deletions: number; patch?: string;
+  /** The file at the head commit; absent for removed files. */
+  content?: string;
+};
+export type FixturePr = {
+  owner: string; repo: string; number: number; title: string; state: 'OPEN' | 'CLOSED' | 'MERGED';
+  isDraft: boolean; locked: boolean; isArchived: boolean; headRefDeleted: boolean; isCrossRepository: boolean;
+  viewerDidAuthor: boolean; author: string; isPrivate: boolean;
+  /** What the viewer's key (or sign-in, where the app is installed) may do. */
+  viewerPermission: 'ADMIN' | 'MAINTAIN' | 'WRITE' | 'TRIAGE' | 'READ'; viewerCanEditFiles: boolean;
+  files: FixtureFile[]; threads: FixtureThread[];
+  pendingReview: { id: string; commitOid: string } | null;
+};
+
+// ---------- files ----------
+
+/** CRLF on purpose: the repo must not normalise this away, so the line endings are spelled out. */
+export const GUIDE_MD = [
+  '# Contributor guide',
+  '',
+  'Welcome to the project. This guide explains how to contribute.',
+  '',
+  '## Setup',
+  '',
+  '1. Install the tools.',
+  '2. Run the tests.',
+  '',
+  '## Review',
+  '',
+  'Every change gets a review before it merges.',
+  '',
+  'First-time contributors are welcome.',
+  '',
+].join('\r\n');
+
+const LONG_1 =
+  'This paragraph is one very long line that goes on and on, the way a language model writes: it never wraps, it keeps adding clauses, ' +
+  'and a reviewer who wants to comment on one phrase in the middle of it has to be able to select exactly that phrase and no other. ' +
+  'It carries on for several hundred characters so that anything that lays out comments by line has to cope with many of them landing on one line.';
+const LONG_2 =
+  'A second long paragraph follows the diagram and the raw HTML block below it, again on a single line, so that the line numbers a comment uses ' +
+  'stay far apart from the number of rendered blocks, and the renderer cannot get away with counting paragraphs instead of lines of the file itself.';
+
+export const SPEC_MD = [
+  '---',
+  'title: Review spec',
+  'status: draft',
+  '---',
+  '',
+  '# Review spec',
+  '',
+  LONG_1,
+  '',
+  '> [!NOTE]',
+  '> Comments stay on GitHub.',
+  '',
+  '```mermaid',
+  'graph TD',
+  '  A[Open PR] --> B[Review]',
+  '```',
+  '',
+  '<div class="callout" onclick="alert(1)">Raw <b>HTML</b> block</div>',
+  '',
+  LONG_2,
+  '',
+].join('\n');
+
+const OLD_PATCH = '@@ -1,2 +0,0 @@\n-# Old doc\n-This file was removed.';
+const GUIDE_PATCH = '@@ -1,3 +1,14 @@\n # Contributor guide\n+\n+Welcome to the project.';
+const APP_PATCH = '@@ -1,1 +1,2 @@\n export const a = 1;\n+export const b = 2;';
+const lines = (s: string) => s.split(/\r?\n/).length;
+
+const GUIDE_SHA = '1111111111111111111111111111111111111111';
+const SPEC_SHA = '2222222222222222222222222222222222222222';
+const OLD_SHA = '3333333333333333333333333333333333333333';
+const APP_SHA = '4444444444444444444444444444444444444444';
+
+const guideFile = (): FixtureFile => ({ filename: 'docs/guide.md', status: 'modified', sha: GUIDE_SHA, additions: 11, deletions: 0, patch: GUIDE_PATCH, content: GUIDE_MD });
+const specFile = (): FixtureFile => ({ filename: 'docs/spec.md', status: 'added', sha: SPEC_SHA, additions: lines(SPEC_MD), deletions: 0, patch: '@@ -0,0 +1,3 @@\n+---\n+title: Review spec\n+status: draft', content: SPEC_MD });
+const oldFile = (): FixtureFile => ({ filename: 'docs/old.md', status: 'removed', sha: OLD_SHA, additions: 0, deletions: 2, patch: OLD_PATCH });
+const appFile = (): FixtureFile => ({ filename: 'src/app.ts', status: 'modified', sha: APP_SHA, additions: 1, deletions: 0, patch: APP_PATCH, content: 'export const a = 1;\nexport const b = 2;\n' });
+
+// ---------- threads ----------
+
+const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const person = (login: string) => ({ login, avatarUrl: `https://example.invalid/${login}.png` });
+
+let commentSeq = 0;
+function comment(o: { author?: string | null; assoc?: string; body: string; state?: 'PENDING' | 'SUBMITTED'; at?: string; editor?: string }): FixtureComment {
+  const at = o.at ?? '2026-12-01T10:00:00Z';
+  return {
+    id: `PRRC_${++commentSeq}`, author: o.author === null ? null : person(o.author ?? 'reviewer-a'), authorAssociation: o.assoc ?? 'COLLABORATOR',
+    body: o.body, bodyHTML: `<p>${escapeHtml(o.body)}</p>`, createdAt: at, updatedAt: at, state: o.state ?? 'SUBMITTED',
+    editor: o.editor ? { login: o.editor } : null,
+  };
+}
+function thread(id: string, path: string, o: Partial<Omit<FixtureThread, 'id' | 'path' | 'comments'>> & { comments: FixtureComment[] }): FixtureThread {
+  return {
+    id, path, subjectType: 'LINE', line: 1, startLine: null, originalLine: null, isResolved: false, isOutdated: false,
+    viewerCanResolve: true, viewerCanUnresolve: true, viewerCanReply: true, ...o,
+  };
+}
+
+const anchor = (line: number, exact: string, prefix: string, suffix: string): AnchorMeta => ({ v: 1, path: 'docs/spec.md', line, blobSha: SPEC_SHA, quote: { exact, prefix, suffix } });
+const proposal: ProposalMeta = { v: 1, path: 'docs/spec.md', startLine: 6, endLine: 6, blobSha: SPEC_SHA, original: '# Review spec', replacement: '# Review specification' };
+
+function mainThreads(): FixtureThread[] {
+  const okProposal = encodeProposalComment('Rename the heading.', proposal);
+  // Same metadata, but the visible diff no longer says what the metadata would produce: "inconsistent".
+  const badProposal = okProposal.replace('+# Review specification', '+# Something else entirely');
+  return [
+    thread('PRRT_line', 'docs/guide.md', { line: 3, originalLine: 3, comments: [comment({ assoc: 'MEMBER', body: 'Could this say who the guide is for?' })] }),
+    thread('PRRT_multi', 'docs/guide.md', {
+      startLine: 5, line: 7, originalLine: 7,
+      comments: [comment({ body: 'These steps need a note about versions.' }), comment({ author: 'writer-a', assoc: 'AUTHOR', body: 'Good point, adding it.' })],
+    }),
+    thread('PRRT_anchor', 'docs/spec.md', {
+      line: 8, originalLine: 8,
+      comments: [
+        comment({ body: encodeAnchorComment('Is this the right word?', anchor(8, 'one very long line', 'This paragraph is ', ' that goes on'), { visibleQuote: true }) }),
+        comment({ author: 'writer-a', assoc: 'AUTHOR', body: 'Yes, that is what we mean.' }),
+      ],
+    }),
+    thread('PRRT_file_anchor', 'docs/spec.md', {
+      subjectType: 'FILE', line: null,
+      comments: [comment({ body: encodeAnchorComment('Whole-file note tied to a phrase.', anchor(8, 'never wraps', 'a language model writes: it ', ', it keeps'), { visibleQuote: false }) })],
+    }),
+    thread('PRRT_file_plain', 'docs/guide.md', { subjectType: 'FILE', line: null, comments: [comment({ body: 'Overall this reads well.' })] }),
+    thread('PRRT_outdated', 'docs/guide.md', { line: null, originalLine: 9, isOutdated: true, comments: [comment({ body: 'This line moved in a later commit.' })] }),
+    thread('PRRT_resolved', 'docs/spec.md', {
+      line: 11, originalLine: 11, isResolved: true, comments: [comment({ body: 'Say "stays on GitHub" more clearly.' })],
+    }),
+    thread('PRRT_draft', 'docs/spec.md', {
+      line: 20, originalLine: 20, comments: [comment({ author: MOCK_VIEWER.login, assoc: 'COLLABORATOR', body: 'My unsent thought.', state: 'PENDING' })],
+    }),
+    thread('PRRT_proposal_ok', 'docs/spec.md', { subjectType: 'FILE', line: null, comments: [comment({ body: okProposal })] }),
+    thread('PRRT_proposal_bad', 'docs/spec.md', { subjectType: 'FILE', line: null, comments: [comment({ body: badProposal })] }),
+    thread('PRRT_first_timer', 'docs/guide.md', {
+      line: 14, originalLine: 14, comments: [comment({ author: 'newcomer-1', assoc: 'FIRST_TIME_CONTRIBUTOR', body: 'Is there a chat room I can join?' })],
+    }),
+  ];
+}
+
+// ---------- pull requests ----------
+
+const MAIN: FixturePr = {
+  owner: 'acme', repo: 'docs', number: 1, title: 'Rewrite the contributor guide', state: 'OPEN', isDraft: false, locked: false, isArchived: false,
+  headRefDeleted: false, isCrossRepository: false, viewerDidAuthor: false, author: 'writer-a', isPrivate: true,
+  viewerPermission: 'WRITE', viewerCanEditFiles: true,
+  files: [guideFile(), specFile(), oldFile(), appFile()], threads: mainThreads(),
+  pendingReview: { id: 'PRR_pending', commitOid: HEAD_OID },
+};
+
+const base = (o: Partial<FixturePr> & Pick<FixturePr, 'owner' | 'repo' | 'number' | 'title' | 'files'>): FixturePr => ({
+  state: 'OPEN', isDraft: false, locked: false, isArchived: false, headRefDeleted: false, isCrossRepository: false, viewerDidAuthor: false,
+  author: 'writer-a', isPrivate: true, viewerPermission: 'WRITE', viewerCanEditFiles: true, threads: [], pendingReview: null, ...o,
+});
+
+/** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
+export function fixturePrs(): FixturePr[] {
+  return structuredClone([
+    MAIN,
+    // Nothing to open: a source file and a removed Markdown file.
+    base({ owner: 'acme', repo: 'docs', number: 2, title: 'Remove the old doc', files: [appFile(), oldFile()] }),
+    base({ owner: 'acme', repo: 'docs', number: 3, title: 'Merged guide', state: 'MERGED', files: [guideFile()] }),
+    base({ owner: 'acme', repo: 'locked', number: 1, title: 'Locked discussion', locked: true, viewerPermission: 'READ', viewerCanEditFiles: false, files: [guideFile()] }),
+    // Public, and the app is not installed on its owner.
+    base({ owner: 'outsider', repo: 'public-docs', number: 1, title: 'A public change', isPrivate: false, viewerPermission: 'READ', viewerCanEditFiles: false, files: [guideFile(), appFile()] }),
+    // Private, and the app is not installed on its owner.
+    base({ owner: 'secret', repo: 'private-docs', number: 1, title: 'A private change', files: [guideFile()] }),
+  ]);
+}
+
+export const MAIN_PR = { owner: MAIN.owner, repo: MAIN.repo, number: MAIN.number };
+
+/** Comments per path for the main PR: every thread, resolved or not. */
+export const FIXTURE_COUNTS: Record<string, number> = (() => {
+  const counts: Record<string, number> = {};
+  for (const t of MAIN.threads) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
+  return counts;
+})();
+
+/** Owners the GitHub App is installed on (`/user/installations`). */
+export const INSTALLED_OWNERS = ['acme'];

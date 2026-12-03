@@ -25,7 +25,8 @@
     "APP_ORIGIN": "http://localhost:5173",
     "VAULT_ORIGIN": "http://localhost:5174"
   },
-  // Selected with CLOUDFLARE_ENV=e2e (npm run dev:e2e). Non-inheritable keys are restated.
+  // Selected with CLOUDFLARE_ENV=e2e (npm run dev:e2e). Non-inheritable keys are restated. The GitHub origins point at the
+  // test-only mock GitHub (test/mock-github/server.ts), never at github.com.
   "env": {
     "e2e": {
       "ratelimits": [
@@ -34,8 +35,8 @@
         { "name": "WRITE_LIMITER", "namespace_id": "1003", "simple": { "limit": 20, "period": 60 } }
       ],
       "vars": {
-        "GITHUB_API_ORIGIN": "https://api.github.com",
-        "GITHUB_WEB_ORIGIN": "https://github.com",
+        "GITHUB_API_ORIGIN": "http://localhost:5199",
+        "GITHUB_WEB_ORIGIN": "http://localhost:5199",
         "APP_ORIGIN": "http://localhost:5273",
         "VAULT_ORIGIN": "http://localhost:5274"
       }
