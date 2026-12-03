@@ -13,10 +13,14 @@ import { USER_AGENT } from './version';
 
 export const MAX_REQUEST_BYTES = 262_144;
 const GITHUB_TIMEOUT_MS = 15_000;
+/** The limiter bindings' period in wrangler.jsonc, in seconds. */
+export const RETRY_AFTER_SEC = 60;
 
 export interface ProxyDeps {
   fetch: typeof fetch;
   now: () => number;
+  /** Time allowed for GitHub to start answering (response headers). Defaults to 15 s. */
+  timeoutMs?: number;
 }
 const defaultDeps: ProxyDeps = { fetch: (...a) => fetch(...a), now: () => Date.now() };
 
@@ -64,6 +68,20 @@ export async function handleProxy(
   if (blocked) return blocked;
   if (req.method !== 'POST') return apiError(405, 'method_not_allowed', 'This request was not allowed.', requestId);
 
+  const expired = () => fault(401, gwError('token_expired'), requestId);
+  const signedOut = () => fault(401, gwError('signed_out'), requestId);
+  const ring = await loadKeyRing(env);
+  if (!ring) return apiError(503, 'unavailable', 'Sign-in is not available right now.', requestId);
+  const cookies = readCookies(req);
+  const raw = cookies === 'duplicate' ? undefined : cookies.get(COOKIE_SESSION);
+  if (!raw) return signedOut();
+  const access: SessionPayload | null = parseSessionPayload(await unseal<unknown>(ring, 'session', COOKIE_SESSION, raw));
+  if (!access) return signedOut();
+  if (deps.now() >= access.exp) return expired();
+
+  if (!(await env.PROXY_LIMITER.limit({ key: String(access.uid) })).success) {
+    return fault(429, gwError('rate_limited', { retryAfterSec: RETRY_AFTER_SEC }), requestId);
+  }
   const invalid = (status: number) => fault(status, gwError('invalid'), requestId);
   const text = await readCapped(req);
   if (text === null) return invalid(413);
@@ -75,25 +93,23 @@ export async function handleProxy(
   info.op = opReq.op;
   const spec = CATALOG[opReq.op];
 
-  const expired = () => fault(401, gwError('token_expired'), requestId);
-  const ring = await loadKeyRing(env);
-  if (!ring) return apiError(503, 'unavailable', 'Sign-in is not available right now.', requestId);
-  const cookies = readCookies(req);
-  const raw = cookies === 'duplicate' ? undefined : cookies.get(COOKIE_SESSION);
-  if (!raw) return expired();
-  const access: SessionPayload | null = parseSessionPayload(await unseal<unknown>(ring, 'session', COOKIE_SESSION, raw));
-  if (!access || deps.now() >= access.exp) return expired();
-
-  if (!(await env.PROXY_LIMITER.limit({ key: String(access.uid) })).success) {
-    return fault(429, gwError('rate_limited'), requestId);
-  }
   if (spec.write && !(await env.WRITE_LIMITER.limit({ key: access.sid })).success) {
-    return fault(429, gwError('write_cap'), requestId);
+    return fault(429, gwError('write_cap', { retryAfterSec: RETRY_AFTER_SEC }), requestId);
   }
 
   // One executor per request: the Worker keeps no state between requests.
   const exec = createExecutor({
-    fetch: (input, init) => deps.fetch(input, { ...init, signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS) }),
+    // The timeout bounds time-to-headers only: the timer is cleared once fetch settles, so a slow body is never cut.
+    fetch: async (input, init) => {
+      const timer = new AbortController();
+      const t = setTimeout(() => timer.abort(), deps.timeoutMs ?? GITHUB_TIMEOUT_MS);
+      const signal = init?.signal ? AbortSignal.any([init.signal, timer.signal]) : timer.signal;
+      try {
+        return await deps.fetch(input, { ...init, signal });
+      } finally {
+        clearTimeout(t);
+      }
+    },
     getToken: async () => access.at,
     apiOrigin: env.GITHUB_API_ORIGIN,
     userAgent: USER_AGENT,

@@ -3,7 +3,7 @@ import { version } from '../package.json';
 import type { Env } from './config';
 import { COOKIE_SESSION, type SessionPayload } from './cookies';
 import worker from './index';
-import { handleProxy, type ProxyDeps } from './proxy';
+import { handleProxy, RETRY_AFTER_SEC, type ProxyDeps } from './proxy';
 import { loadKeyRing, seal } from './seal';
 
 const APP = 'https://app.example';
@@ -240,14 +240,14 @@ describe('sessions and limits', () => {
     expect(calls).toHaveLength(0);
   });
 
-  test('a missing, tampered or wrongly shaped access cookie is 401 token_expired', async () => {
+  test('a missing, tampered or wrongly shaped access cookie is 401 signed_out', async () => {
     const { deps, calls } = stub(gqlViewer);
     const env = makeEnv();
     const bad = [null, `${COOKIE_SESSION}=v1.zzzz.aaaa.bbbb`, await cookie({ at: 5, exp: NOW + 1000 })];
     for (const c of bad) {
       const res = await handleProxy(await post(VIEWER, { cookie: c }), env, RID, deps);
       expect(res.status).toBe(401);
-      expect(((await res.json()) as { error: { code: string } }).error.code).toBe('token_expired');
+      expect(await res.json()).toMatchObject({ ok: false, error: { code: 'signed_out', message: "You're signed out of GitHub." }, requestId: RID });
     }
     expect(calls).toHaveLength(0);
   });
@@ -258,7 +258,8 @@ describe('sessions and limits', () => {
     const env = makeEnv({ WRITE_LIMITER: { limit: write } });
     const res = await handleProxy(await post(WRITE), env, RID, deps);
     expect(res.status).toBe(429);
-    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'write_cap' }, requestId: RID });
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'write_cap', retryAfterSec: RETRY_AFTER_SEC }, requestId: RID });
+    expect(RETRY_AFTER_SEC).toBe(60);
     expect(write).toHaveBeenCalledWith({ key: 'sid-1' });
     expect(calls).toHaveLength(0);
 
@@ -271,24 +272,180 @@ describe('sessions and limits', () => {
     const { deps, calls } = stub(gqlViewer);
     const res = await handleProxy(await post(VIEWER), makeEnv({ PROXY_LIMITER: { limit: proxy } }), RID, deps);
     expect(res.status).toBe(429);
-    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'rate_limited' }, requestId: RID });
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'rate_limited', retryAfterSec: RETRY_AFTER_SEC }, requestId: RID });
+    expect(RETRY_AFTER_SEC).toBe(60);
     expect(proxy).toHaveBeenCalledWith({ key: '42' });
     expect(calls).toHaveLength(0);
   });
 });
 
 describe('through worker.fetch', () => {
-  test('logs only requestId, kind, op, status and ms, and the body carries that same requestId', async () => {
-    const { deps } = stub(gqlViewer);
-    void deps;
+  test('a cookie-less 401 logs only requestId, kind, status and ms (no op) and the body carries that same requestId', async () => {
     const res = await worker.fetch(await post(WRITE, { cookie: null }), makeEnv(), {} as ExecutionContext);
     expect(res.status).toBe(401);
     const body = (await res.json()) as { requestId: string };
     const logged = JSON.parse(log.mock.calls[0]![0] as string) as Record<string, unknown>;
-    expect(Object.keys(logged).sort()).toEqual(['kind', 'ms', 'op', 'requestId', 'status']);
-    expect(logged).toMatchObject({ kind: 'gh-op', op: 'discardReview', status: 401, requestId: body.requestId });
+    expect(Object.keys(logged).sort()).toEqual(['kind', 'ms', 'requestId', 'status']);
+    expect(logged).toMatchObject({ kind: 'gh-op', status: 401, requestId: body.requestId });
     const all = JSON.stringify(log.mock.calls);
     expect(all).not.toContain('acme');
     expect(all).not.toContain('PRR_abc');
+    expect(all).not.toContain('discardReview');
+  });
+
+  test('an authenticated request logs the op as well, and nothing else', async () => {
+    vi.stubGlobal('fetch', async () => gqlViewer());
+    try {
+      const res = await worker.fetch(await post(VIEWER), makeEnv(), {} as ExecutionContext);
+      expect(res.status).toBe(200);
+    } finally { vi.unstubAllGlobals(); }
+    const logged = JSON.parse(log.mock.calls[0]![0] as string) as Record<string, unknown>;
+    expect(Object.keys(logged).sort()).toEqual(['kind', 'ms', 'op', 'requestId', 'status']);
+    expect(logged).toMatchObject({ kind: 'gh-op', op: 'getViewer', status: 200 });
+  });
+});
+
+describe('check order (R45): the body is only read for an authenticated caller under the limit', () => {
+  async function watched(c: string | null) {
+    let pulled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctl) { pulled = true; ctl.enqueue(new TextEncoder().encode(JSON.stringify(VIEWER))); ctl.close(); },
+    }, { highWaterMark: 0 });
+    const req = new Request(`${APP}/api/gh/op`, {
+      method: 'POST', body, duplex: 'half',
+      headers: { Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', ...(c ? { Cookie: c } : {}) },
+    } as RequestInit);
+    return { req, wasPulled: () => pulled };
+  }
+
+  test('no cookie, a bad cookie or an expired cookie never reads the body', async () => {
+    const { deps } = stub(gqlViewer);
+    for (const c of [null, `${COOKIE_SESSION}=v1.zzzz.aaaa.bbbb`, await cookie(session({ exp: NOW }))]) {
+      const { req, wasPulled } = await watched(c);
+      expect((await handleProxy(req, makeEnv(), RID, deps)).status).toBe(401);
+      expect(wasPulled()).toBe(false);
+    }
+  });
+
+  test('PROXY_LIMITER over the limit never reads the body', async () => {
+    const { deps } = stub(gqlViewer);
+    const { req, wasPulled } = await watched(await cookie());
+    const env = makeEnv({ PROXY_LIMITER: { limit: async () => ({ success: false }) } });
+    expect((await handleProxy(req, env, RID, deps)).status).toBe(429);
+    expect(wasPulled()).toBe(false);
+  });
+
+  test('an unauthenticated request leaves info.op unset; an authenticated one sets it', async () => {
+    const { deps } = stub(gqlViewer);
+    const a: { op?: string } = {};
+    await handleProxy(await post(VIEWER, { cookie: null }), makeEnv(), RID, deps, a);
+    expect(a.op).toBeUndefined();
+    const b: { op?: string } = {};
+    await handleProxy(await post(VIEWER), makeEnv(), RID, deps, b);
+    expect(b.op).toBe('getViewer');
+  });
+});
+
+describe('nested extra keys (C1)', () => {
+  test('a write op with an extra or nested key in vars is 400 invalid with no GitHub call', async () => {
+    const { deps, calls } = stub(gqlViewer);
+    const base = { reviewId: 'PRR_abc', path: 'a.md', body: 'hi', subjectType: 'LINE', line: 3 };
+    for (const vars of [
+      { ...base, extra: { nested: 1 } },
+      { ...base, path: { value: 'a.md', extra: 1 } },
+      { ...base, body: ['hi', { extra: 1 }] },
+    ]) {
+      const res = await handleProxy(await post({ op: 'addDraftThread', pr: PR, vars }), makeEnv(), RID, deps);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ ok: false, error: { code: 'invalid' }, requestId: RID });
+    }
+    const res = await handleProxy(await post({ op: 'discardReview', pr: { ...PR, extra: { a: 1 } }, vars: { reviewId: 'PRR_abc' } }), makeEnv(), RID, deps);
+    expect(res.status).toBe(400);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('403 mapping through the proxy (R9, C2)', () => {
+  test.each([
+    ['Resource not accessible by integration', 'not_installed'],
+    ['Must have admin rights to Repository.', 'forbidden'],
+  ])('a GitHub 403 "%s" is 200 %s with no upstream text', async (message, code) => {
+    for (const op of [VIEWER, FILES]) {
+      const { deps } = stub(() => new Response(JSON.stringify({ message }), { status: 403 }));
+      const res = await handleProxy(await post(op), makeEnv(), RID, deps);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(JSON.parse(text)).toMatchObject({ ok: false, error: { code }, requestId: RID });
+      expect(text).not.toContain(message);
+    }
+  });
+});
+
+describe('ownership through the proxy (R20, C3)', () => {
+  const node = (typename: string) => new Response(JSON.stringify({
+    data: {
+      repository: { pullRequest: { id: 'PR_1' } },
+      node: { __typename: typename, pullRequest: { id: 'PR_1' }, viewerDidAuthor: true, state: 'PENDING' },
+    },
+  }), { status: 200 });
+
+  test('the node(id) query runs before the mutation', async () => {
+    const { deps, calls } = stub((c) => c.body.includes('mutation')
+      ? new Response(JSON.stringify({ data: { deletePullRequestReview: { clientMutationId: null } } }), { status: 200 })
+      : node('PullRequestReview'));
+    const res = await handleProxy(await post(WRITE), makeEnv(), RID, deps);
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.body).toContain('node(');
+    expect(calls[0]!.body).not.toContain('mutation');
+    expect(calls[1]!.body).toContain('deletePullRequestReview');
+  });
+
+  test("a node that is not that PR's review is refused with no mutation call", async () => {
+    const { deps, calls } = stub(() => node('PullRequestReviewThread'));
+    const res = await handleProxy(await post(WRITE), makeEnv(), RID, deps);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'forbidden' }, requestId: RID });
+    expect(calls).toHaveLength(1);
+    expect(calls.some((c) => c.body.includes('mutation'))).toBe(false);
+  });
+});
+
+describe('the GitHub timeout bounds time-to-headers only (M1)', () => {
+  test('headers that arrive in time but a body that streams after the timeout still streams completely', async () => {
+    const deps: ProxyDeps = {
+      now: () => NOW, timeoutMs: 40,
+      fetch: async (_i, init) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            const t = setTimeout(() => { c.enqueue(new TextEncoder().encode('[{"x":1}]')); c.close(); }, 150);
+            init?.signal?.addEventListener('abort', () => { clearTimeout(t); c.error(new Error('aborted')); });
+          },
+        });
+        return new Response(body, { status: 200 });
+      },
+    };
+    const res = await handleProxy(await post(FILES), makeEnv(), RID, deps);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('[{"x":1}]');
+  });
+
+  test('headers that never arrive end in an upstream error after the timeout', async () => {
+    const deps: ProxyDeps = {
+      now: () => NOW, timeoutMs: 40,
+      fetch: (_i, init) => new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')));
+      }),
+    };
+    const res = await handleProxy(await post(VIEWER), makeEnv(), RID, deps);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'upstream' }, requestId: RID });
+  });
+
+  test('an executor-provided signal is combined with the timeout, not replaced', async () => {
+    const seen: (AbortSignal | undefined)[] = [];
+    const deps: ProxyDeps = { now: () => NOW, timeoutMs: 40, fetch: async (_i, init) => { seen.push(init?.signal ?? undefined); return gqlViewer(); } };
+    await handleProxy(await post(VIEWER), makeEnv(), RID, deps);
+    expect(seen[0]).toBeInstanceOf(AbortSignal);
   });
 });

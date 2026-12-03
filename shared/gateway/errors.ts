@@ -14,6 +14,7 @@ export const MESSAGES: Record<GatewayErrorCode, string> = {
   head_moved: 'The branch changed since you opened this PR. Reload to see the latest.',
   upstream: 'GitHub had a problem. Try again.',
   locked: 'This conversation is locked.',
+  signed_out: "You're signed out of GitHub.",
 };
 
 export function gwError(code: GatewayErrorCode, extra: Partial<Omit<GatewayError, 'code'>> = {}): GatewayError {

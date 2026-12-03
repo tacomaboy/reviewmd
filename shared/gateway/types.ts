@@ -104,7 +104,7 @@ export interface OpData {
 
 export type GatewayErrorCode =
   | 'invalid' | 'unauthorized' | 'token_expired' | 'forbidden' | 'not_installed' | 'not_found'
-  | 'rate_limited' | 'write_cap' | 'conflict' | 'head_moved' | 'upstream' | 'locked';
+  | 'rate_limited' | 'write_cap' | 'conflict' | 'head_moved' | 'upstream' | 'locked' | 'signed_out';
 
 export type GatewayError = { code: GatewayErrorCode; message: string; retryAfterSec?: number; owner?: string };
 
