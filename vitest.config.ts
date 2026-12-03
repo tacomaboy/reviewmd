@@ -8,6 +8,7 @@ export default defineConfig({
       { test: { name: 'app', include: ['src/**/*.test.{ts,tsx}'], environment: 'node' } },
       { test: { name: 'vault', include: ['vault/src/**/*.test.ts'], environment: 'node' } },
       { test: { name: 'worker', include: ['worker/**/*.test.ts'], environment: 'node' } },
+      { test: { name: 'contract-unit', include: ['contract/**/*.test.ts'], exclude: ['**/*.contract.test.ts', '**/node_modules/**'], environment: 'node' } },
       { test: { name: 'scripts', include: ['scripts/**/*.test.mjs'], environment: 'node' } },
     ],
   },

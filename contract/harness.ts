@@ -6,13 +6,14 @@ import { createExecutor, type Executor } from '../shared/gateway/execute';
 import { WriteLimiter } from '../shared/gateway/limiter';
 import type { OpData, OpName, OpRequest, OpResult, PrRef } from '../shared/gateway/types';
 import { OWNER_ANY, ORG, OWNER_USER, USER_AGENT } from './env';
+import { classifyCommitFailure, cleanupFailure, isAllowedForkRepo, isAllowedRepo, msUntilNextWrite, type CommitAttempt } from './guards';
 
 const ORIGIN = 'https://api.github.com';
 const API_VERSION = '2026-03-10';
 
 export type Json = Record<string, unknown>;
 
-export async function rest(token: string, method: string, path: string, body?: unknown): Promise<{ status: number; data: any }> { // eslint-disable-line @typescript-eslint/no-explicit-any
+export async function rest(token: string, method: string, path: string, body?: unknown): Promise<{ status: number; data: any; headers: Record<string, string> }> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const res = await fetch(`${ORIGIN}${path}`, {
     method,
     redirect: 'manual',
@@ -28,14 +29,14 @@ export async function rest(token: string, method: string, path: string, body?: u
   const text = await res.text();
   let data: unknown;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  return { status: res.status, data };
+  return { status: res.status, data, headers: Object.fromEntries(res.headers.entries()) };
 }
 
 /** A raw GraphQL call, for the mutations the gateway does not carry yet (createCommitOnBranch). */
-export async function gql(token: string, query: string, variables: Json = {}): Promise<{ data: any; errors: { message: string; type?: string }[] | null }> { // eslint-disable-line @typescript-eslint/no-explicit-any
+export async function gql(token: string, query: string, variables: Json = {}): Promise<{ data: any; errors: { message: string; type?: string }[] | null; status: number; headers: Record<string, string> }> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const r = await rest(token, 'POST', '/graphql', { query, variables });
   const body = (r.data ?? {}) as { data?: unknown; errors?: { message: string; type?: string }[]; message?: string };
-  return { data: body.data ?? null, errors: body.errors ?? (r.status >= 400 ? [{ message: body.message ?? `HTTP ${r.status}` }] : null) };
+  return { data: body.data ?? null, errors: body.errors ?? (r.status >= 400 ? [{ message: body.message ?? `HTTP ${r.status}` }] : null), status: r.status, headers: r.headers };
 }
 
 export function makeExecutor(token: string, appMode = false): Executor {
@@ -79,6 +80,13 @@ export async function discardPendingReviews(): Promise<void> {
   }
 }
 
+/** A cleanup REST call that reports a failure (status and target only, never a secret) instead of ignoring it. */
+export async function cleanupRest(token: string, label: string, method: string, path: string, body?: unknown): Promise<void> {
+  const r = await rest(token, method, path, body);
+  const failed = cleanupFailure(label, r.status);
+  if (failed) console.log(failed);
+}
+
 /** `afterAll`: close every throwaway PR and delete its branch. Never throws. */
 export async function runCleanups(): Promise<void> {
   for (const fn of cleanups.splice(0).reverse()) {
@@ -94,25 +102,51 @@ const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
 const fromB64 = (s: string) => Buffer.from(s, 'base64').toString('utf8');
 export const rand = () => randomBytes(4).toString('hex');
 
-/** Refuses to touch anything outside the test org and the owner's `rmd-own`. */
-export function assertAllowedRepo(owner: string, repo: string, extraOwners: string[] = []): void {
-  const o = owner.toLowerCase();
-  const ok = o === ORG?.toLowerCase() || (repo === 'rmd-own' && (OWNER_USER === null || o === OWNER_USER.toLowerCase())) || extraOwners.some((x) => x.toLowerCase() === o);
-  if (!ok) throw new Error(`The contract suite will not touch ${owner}/${repo}.`);
-}
+let cachedOwnerLogin: string | null = null;
 
+/** The owner's personal login, from RMD_TEST_OWNER_USER or else the owner token itself. */
 export async function ownerLogin(): Promise<string> {
   if (OWNER_USER) return OWNER_USER;
+  if (cachedOwnerLogin) return cachedOwnerLogin;
   const r = await rest(OWNER_ANY!, 'GET', '/user');
-  return String(r.data.login);
+  cachedOwnerLogin = String(r.data.login);
+  return cachedOwnerLogin;
 }
+
+// Machine forks whose parent has been checked (`owner/repo`, lower case). Writes to a fork only pass the guard after that.
+const verifiedForks = new Set<string>();
+
+/** Refuses to touch anything outside the test org and the owner's `rmd-own`. Call before every write. */
+export async function assertAllowedRepo(owner: string, repo: string): Promise<void> {
+  if (verifiedForks.has(`${owner}/${repo}`.toLowerCase())) return;
+  const login = repo === 'rmd-own' && owner ? await ownerLogin() : null;
+  if (!isAllowedRepo(owner, repo, { org: ORG, ownerLogin: login })) throw new Error(`The contract suite will not touch ${owner}/${repo}.`);
+}
+
+/** R43: confirms `<machine>/rmd-public` is a fork of exactly `<org>/rmd-public`; only then may the suite write to it. */
+export async function assertMachineFork(machineToken: string): Promise<{ login: string; path: string; defaultBranch: string }> {
+  const login = String((await rest(machineToken, 'GET', '/user')).data?.login ?? '');
+  const path = `/repos/${login}/rmd-public`;
+  const fork = await rest(machineToken, 'GET', path);
+  const parent = fork.status === 200 ? String(fork.data.parent?.full_name ?? '') : null;
+  if (!isAllowedForkRepo(login, 'rmd-public', { org: ORG, machineLogin: login, parentFullName: parent })) {
+    throw new Error(`${login}/rmd-public is not a fork of ${ORG}/rmd-public. Run scripts/seed-test-org.mjs --machine ${login} first.`);
+  }
+  verifiedForks.add(`${login}/rmd-public`.toLowerCase());
+  return { login, path, defaultBranch: String(fork.data.default_branch) };
+}
+
+const ownerAndRepo = (repoPath: string): [string, string] => {
+  const m = /^\/repos\/([^/]+)\/([^/]+)/.exec(repoPath);
+  return [m?.[1] ?? '', m?.[2] ?? ''];
+};
 
 /**
  * A fresh branch off the default branch with line 3 of docs/spec.md changed, and an open PR for it.
  * Made with the owner's token, so any account can then review it. `afterAll` closes the PR and deletes the branch.
  */
 export async function throwawayPr(owner: string, repo: string): Promise<Throwaway> {
-  assertAllowedRepo(owner, repo);
+  await assertAllowedRepo(owner, repo);
   const token = OWNER_ANY!;
   const repoPath = `/repos/${owner}/${repo}`;
   const info = (await rest(token, 'GET', repoPath)).data;
@@ -121,7 +155,7 @@ export async function throwawayPr(owner: string, repo: string): Promise<Throwawa
   const branch = `rmd-spike-${rand()}`;
   const mk = await rest(token, 'POST', `${repoPath}/git/refs`, { ref: `refs/heads/${branch}`, sha: baseRef.object.sha });
   if (mk.status !== 201) throw new Error(`Could not create a throwaway branch in ${owner}/${repo} (HTTP ${mk.status}). Run scripts/seed-test-org.mjs first.`);
-  onCleanup(async () => { await rest(token, 'DELETE', `${repoPath}/git/refs/heads/${branch}`); });
+  onCleanup(() => cleanupRest(token, `${owner}/${repo} branch ${branch}`, 'DELETE', `${repoPath}/git/refs/heads/${branch}`));
   const spec = await rest(token, 'GET', `${repoPath}/contents/docs/spec.md?ref=${branch}`);
   if (spec.status !== 200) throw new Error(`${owner}/${repo} has no docs/spec.md. Run scripts/seed-test-org.mjs first.`);
   const lines = fromB64(spec.data.content).split('\n');
@@ -131,12 +165,13 @@ export async function throwawayPr(owner: string, repo: string): Promise<Throwawa
   const pr = await rest(token, 'POST', `${repoPath}/pulls`, { title: `spike ${branch}`, head: branch, base, body: 'Throwaway PR from the ReviewMD contract tests. Closed automatically.' });
   if (pr.status !== 201) throw new Error(`Could not open a throwaway PR (HTTP ${pr.status}).`);
   const number = pr.data.number as number;
-  onCleanup(async () => { await rest(token, 'PATCH', `${repoPath}/pulls/${number}`, { state: 'closed' }); });
+  onCleanup(() => cleanupRest(token, `${owner}/${repo}#${number}`, 'PATCH', `${repoPath}/pulls/${number}`, { state: 'closed' }));
   return { pr: { owner, repo, number }, branch, repoPath, headRepoPath: repoPath, headOid: String(put.data.commit.sha) };
 }
 
 /** Moves the throwaway branch forward by inserting `count` lines at the top of docs/spec.md. Returns the new head. */
 export async function pushInsertAtTop(t: Throwaway, count: number, token = OWNER_ANY!): Promise<string> {
+  await assertAllowedRepo(...ownerAndRepo(t.headRepoPath));
   const spec = await rest(token, 'GET', `${t.headRepoPath}/contents/docs/spec.md?ref=${t.branch}`);
   const text = `${Array.from({ length: count }, (_, i) => `Inserted line ${i + 1}`).join('\n')}\n${fromB64(spec.data.content)}`;
   const put = await rest(token, 'PUT', `${t.headRepoPath}/contents/docs/spec.md`, { message: 'spike: move the head', content: b64(text), sha: spec.data.sha, branch: t.branch });
@@ -154,11 +189,27 @@ export async function seedThread(ex: Executor, pr: PrRef, body = 'seed thread'):
   return t;
 }
 
-/** createCommitOnBranch, raw. Returns the new head OID, or the first error message. */
+const RAW_WRITE_SPACING_MS = 1000;
+let lastRawWriteMs = 0;
+
+/** Raw writes bypass the executor's limiter, so they keep GitHub's one-second spacing themselves. */
+async function spaceRawWrite(): Promise<void> {
+  const wait = msUntilNextWrite(lastRawWriteMs, Date.now(), RAW_WRITE_SPACING_MS);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastRawWriteMs = Date.now();
+}
+
+/**
+ * createCommitOnBranch, raw. Returns the new head OID, or the error with its kind: a real refusal, a rate limit
+ * (with the wait GitHub asked for) or a transient server error. Only "refused" means the content itself was refused.
+ */
 export async function commitOnBranch(
   token: string, repoNameWithOwner: string, branch: string, expectedHeadOid: string,
   file: { path: string; base64: string }, message = 'spike: commit',
-): Promise<{ ok: true; oid: string } | { ok: false; error: string }> {
+): Promise<CommitAttempt> {
+  const [owner = '', repo = ''] = repoNameWithOwner.split('/');
+  await assertAllowedRepo(owner, repo);
+  await spaceRawWrite();
   const r = await gql(token, `mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }`, {
     input: {
       branch: { repositoryNameWithOwner: repoNameWithOwner, branchName: branch },
@@ -168,7 +219,8 @@ export async function commitOnBranch(
     },
   });
   const oid = r.data?.createCommitOnBranch?.commit?.oid as string | undefined;
-  return oid ? { ok: true, oid } : { ok: false, error: r.errors?.[0]?.message ?? 'no commit returned' };
+  if (oid) return { ok: true, oid };
+  return { ok: false, error: r.errors?.[0]?.message ?? 'no commit returned', ...classifyCommitFailure(r) };
 }
 
 export async function branchHead(token: string, repoPath: string, branch: string): Promise<string> {

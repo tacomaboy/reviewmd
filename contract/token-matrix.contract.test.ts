@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer';
 import { afterAll, afterEach, describe, expect, test } from 'vitest';
 import { MACHINE_ANY, ORG, OWNER_ANY, TOKENS, skipReason, type TokenKey } from './env';
 import {
-  branchHead, commitOnBranch, discardPendingReviews, makeExecutor, onCleanup, ownerLogin, rand, rest, runCleanups,
+  assertAllowedRepo, assertMachineFork, branchHead, cleanupRest, commitOnBranch, discardPendingReviews, makeExecutor, onCleanup, ownerLogin, rand, rest, runCleanups,
   seedThread, throwawayPr, trackReviewer,
 } from './harness';
 
@@ -91,24 +91,21 @@ describe('S5 commit to a fork PR branch with maintainer edits', () => {
     const reason = skipReason(row.token) ?? (MACHINE_ANY ? null : 'no machine token to open the fork PR') ?? null;
     test.skipIf(reason !== null)(`S5 ${row.name} can createCommitOnBranch on fork head with maintainer edits${reason ? ` (skipped: ${reason})` : ''}`, async () => {
       const machineToken = MACHINE_ANY!;
-      const me = (await rest(machineToken, 'GET', '/user')).data.login as string;
-      const forkPath = `/repos/${me}/rmd-public`;
-      const fork = await rest(machineToken, 'GET', forkPath);
-      if (fork.status !== 200 || String(fork.data.parent?.full_name).toLowerCase() !== `${ORG}/rmd-public`.toLowerCase()) {
-        throw new Error(`${me}/rmd-public is not a fork of ${ORG}/rmd-public. Run scripts/seed-test-org.mjs --machine ${me} first.`);
-      }
-      const base = String(fork.data.default_branch);
+      // R43: the fork's parent must be exactly <org>/rmd-public before anything is written to it.
+      const { login: me, path: forkPath, defaultBranch } = await assertMachineFork(machineToken);
+      await assertAllowedRepo(ORG!, 'rmd-public');
+      const base = defaultBranch;
       const baseSha = (await rest(machineToken, 'GET', `${forkPath}/git/ref/heads/${base}`)).data.object.sha as string;
       const branch = `rmd-spike-${rand()}`;
       expect((await rest(machineToken, 'POST', `${forkPath}/git/refs`, { ref: `refs/heads/${branch}`, sha: baseSha })).status).toBe(201);
-      onCleanup(async () => { await rest(machineToken, 'DELETE', `${forkPath}/git/refs/heads/${branch}`); });
+      onCleanup(() => cleanupRest(machineToken, `${me}/rmd-public branch ${branch}`, 'DELETE', `${forkPath}/git/refs/heads/${branch}`));
       const put = await rest(machineToken, 'PUT', `${forkPath}/contents/docs/spike-${rand()}.md`, { message: 'spike', content: Buffer.from('spike\n').toString('base64'), branch });
       expect(put.status).toBe(201);
       const pr = await rest(machineToken, 'POST', `/repos/${ORG}/rmd-public/pulls`, {
         title: `spike ${branch}`, head: `${me}:${branch}`, base, maintainer_can_modify: true, body: 'Throwaway fork PR from the ReviewMD contract tests. Closed automatically.',
       });
       expect(pr.status).toBe(201);
-      onCleanup(async () => { await rest(machineToken, 'PATCH', `/repos/${ORG}/rmd-public/pulls/${pr.data.number}`, { state: 'closed' }); });
+      onCleanup(() => cleanupRest(machineToken, `${ORG}/rmd-public#${pr.data.number}`, 'PATCH', `/repos/${ORG}/rmd-public/pulls/${pr.data.number}`, { state: 'closed' }));
 
       const head = await branchHead(machineToken, forkPath, branch);
       const commit = await commitOnBranch(TOKENS[row.token]!, `${me}/rmd-public`, branch, head, { path: `docs/maintainer-${rand()}.md`, base64: Buffer.from('edit\n').toString('base64') });

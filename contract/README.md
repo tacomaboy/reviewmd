@@ -30,6 +30,8 @@ In GitHub Actions these are repository secrets (and `RMD_TEST_ORG` a repository 
    node scripts/seed-test-org.mjs --org <org> --owner-user <your-login> --machine <machine-login>
    ```
 
+   The seed uses `RMD_TEST_OWNER_CLASSIC_TOKEN` when set and falls back to `RMD_TEST_OWNER_FG_TOKEN`. If only a fine-grained key is set it needs, on the repositories it creates, Administration (write, to create repos and invite the collaborator), Contents (write) and Pull requests (write). If a call is refused with HTTP 403 the script prints the permission GitHub says is missing (never the key). `--owner-user` must match the owner key's own login; the script stops if it does not.
+
    It creates `rmd-own`, `rmd-org`, `rmd-collab` (machine invited with write access), `rmd-public`, and the machine's fork of `rmd-public` with a PR that allows edits from maintainers. Each holds `docs/guide.md` (CRLF), `docs/spec.md` (LF, one-line paragraphs, a fenced code block) and an open PR changing some lines of each. Without `--machine` (or a machine key) the collaborator and fork rows are skipped.
 4. App user tokens: register the dev app (`node scripts/setup-github-app.mjs --dev --url http://localhost:5173`), switch on Device Flow in its settings, install it on the test org, then for each account run `node scripts/get-app-user-token.mjs` and keep the printed key.
 

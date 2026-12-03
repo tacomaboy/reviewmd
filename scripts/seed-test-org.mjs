@@ -1,7 +1,7 @@
 // Seeds the contract-test org with the fixture matrix (spec §10). Safe to re-run: it reuses what already exists.
 //   node scripts/seed-test-org.mjs --org <org> [--owner-user <login>] [--machine <login>]
 // Tokens come from the environment, never the command line, and are never printed:
-//   RMD_TEST_OWNER_FG_TOKEN or RMD_TEST_OWNER_CLASSIC_TOKEN  (the org owner)
+//   RMD_TEST_OWNER_CLASSIC_TOKEN or RMD_TEST_OWNER_FG_TOKEN  (the org owner; the classic key is used first)
 //   RMD_TEST_MACHINE_FG_TOKEN or RMD_TEST_MACHINE_CLASSIC_TOKEN  (only needed for the collaborator and fork rows)
 import { Buffer } from 'node:buffer';
 import { fileURLToPath } from 'node:url';
@@ -80,10 +80,31 @@ export function fixtureRepos(org, ownerUser) {
   ];
 }
 
+/** The owner key the seed uses: classic first (same order as the contract suite), fine-grained as the fallback. */
+export function pickOwnerToken(env) {
+  return env.RMD_TEST_OWNER_CLASSIC_TOKEN || env.RMD_TEST_OWNER_FG_TOKEN || null;
+}
+
+/**
+ * Throws unless a write to `path` stays inside the test org, the owner's own `rmd-own`, or the machine's fork of
+ * `<org>/rmd-public` (only once `policy.forkOk()` says its parent was checked). Reads are never blocked.
+ */
+export function assertWriteAllowed(method, path, { org, login, machine, forkOk }) {
+  if (method === 'GET') return;
+  if (path === '/user/repos' || path.startsWith('/user/repository_invitations/')) return;
+  const m = /^\/repos\/([^/]+)\/([^/?]+)/.exec(path);
+  const owner = m ? decodeURIComponent(m[1]).toLowerCase() : '';
+  const repo = m ? decodeURIComponent(m[2]) : '';
+  const same = (a, b) => !!b && a === b.toLowerCase();
+  if (m && (same(owner, org) || (repo === 'rmd-own' && same(owner, login)) || (repo === 'rmd-public' && same(owner, machine) && forkOk()))) return;
+  throw new Error(`The seed script will not write to ${m ? `${m[1]}/${m[2]}` : path}.`);
+}
+
 // ---------- GitHub REST ----------
 
-function client(token) {
+function client(token, policy) {
   return async function call(method, path, body) {
+    if (policy) assertWriteAllowed(method, path, policy);
     const res = await fetch(`https://api.github.com${path}`, {
       method,
       redirect: 'manual',
@@ -99,12 +120,15 @@ function client(token) {
     const text = await res.text();
     let data;
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-    return { status: res.status, data };
+    return { status: res.status, data, permissions: res.headers.get('x-accepted-github-permissions') };
   };
 }
 
 const must = (r, what) => {
-  if (r.status < 200 || r.status >= 300) throw new Error(`${what} failed (HTTP ${r.status}${r.data?.message ? `: ${r.data.message}` : ''}).`);
+  if (r.status < 200 || r.status >= 300) {
+    const hint = r.status === 403 ? ` The key probably lacks this permission: ${r.permissions || 'not reported by GitHub (check Administration, Contents and Pull requests write access)'}.` : '';
+    throw new Error(`${what} failed (HTTP ${r.status}${r.data?.message ? `: ${r.data.message}` : ''}).${hint}`);
+  }
   return r.data;
 };
 const enc = encodeURIComponent;
@@ -172,9 +196,15 @@ async function waitFor(fn, tries = 20, ms = 3000) {
 }
 
 export async function seed({ org, ownerUser, machine, ownerToken, machineToken, log = console.log }) {
-  const owner = client(ownerToken);
-  const machineApi = machineToken ? client(machineToken) : null;
-  const login = ownerUser ?? must(await owner('GET', '/user'), 'Reading the owner account').login;
+  let forkVerified = false;
+  const policy = { org, login: null, machine, forkOk: () => forkVerified };
+  const owner = client(ownerToken, policy);
+  const machineApi = machineToken ? client(machineToken, policy) : null;
+  const login = must(await owner('GET', '/user'), 'Reading the owner account').login;
+  if (ownerUser && ownerUser.toLowerCase() !== String(login).toLowerCase()) {
+    throw new Error(`--owner-user ${ownerUser} does not match the owner key's own account (${login}). Use --owner-user ${login} or leave it out.`);
+  }
+  policy.login = login;
   const made = [];
   for (const spec of fixtureRepos(org, login)) {
     log(`${spec.owner}/${spec.name}`);
@@ -211,6 +241,10 @@ export async function seed({ org, ownerUser, machine, ownerToken, machineToken, 
       });
       if (!fork) throw new Error('The fork did not appear in time. Run the script again in a minute.');
       // The fork branch edits the fork's own copy of the files, then the PR goes to the upstream repo.
+      if (String(fork.parent?.full_name).toLowerCase() !== `${spec.owner}/${spec.name}`.toLowerCase()) {
+        throw new Error(`${machine}/${spec.name} is not a fork of ${spec.owner}/${spec.name}, so the script will not write to it.`);
+      }
+      forkVerified = true;
       await ensureBranch(machineApi, forkPath, FORK_BRANCH, fork.default_branch);
       await putFile(machineApi, forkPath, FORK_BRANCH, 'docs/guide.md', guideContent(true), 'Change some guide lines');
       await putFile(machineApi, forkPath, FORK_BRANCH, 'docs/spec.md', specContent(true), 'Change some spec lines');
@@ -233,8 +267,8 @@ export async function seed({ org, ownerUser, machine, ownerToken, machineToken, 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const env = process.env;
-  const ownerToken = env.RMD_TEST_OWNER_FG_TOKEN || env.RMD_TEST_OWNER_CLASSIC_TOKEN;
-  if (!ownerToken) throw new Error('Set RMD_TEST_OWNER_FG_TOKEN or RMD_TEST_OWNER_CLASSIC_TOKEN (the org owner\'s key) first.');
+  const ownerToken = pickOwnerToken(env);
+  if (!ownerToken) throw new Error('Set RMD_TEST_OWNER_CLASSIC_TOKEN or RMD_TEST_OWNER_FG_TOKEN (the org owner\'s key) first.');
   const machineToken = env.RMD_TEST_MACHINE_CLASSIC_TOKEN || env.RMD_TEST_MACHINE_FG_TOKEN || null;
   const made = await seed({ ...args, ownerToken, machineToken });
   console.log(`\nFixtures ready:\n${made.map((m) => `  ${m}`).join('\n')}`);

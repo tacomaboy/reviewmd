@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
-import { describe, expect, test } from 'vitest';
-import { fixtureRepos, guideContent, parseArgs, specContent, toBase64 } from './seed-test-org.mjs';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { assertWriteAllowed, fixtureRepos, guideContent, parseArgs, pickOwnerToken, seed, specContent, toBase64 } from './seed-test-org.mjs';
 
 describe('parseArgs', () => {
   test('reads org, owner user and machine', () => {
@@ -66,5 +66,72 @@ describe('fixtureRepos', () => {
     expect(repos.find((r) => r.personal)?.name).toBe('rmd-own');
     expect(repos.find((r) => r.collaborator)?.name).toBe('rmd-collab');
     expect(repos.find((r) => r.fork)?.name).toBe('rmd-public');
+  });
+});
+
+describe('pickOwnerToken (I1)', () => {
+  test('classic first, fine-grained as the fallback, null when neither is set', () => {
+    expect(pickOwnerToken({ RMD_TEST_OWNER_FG_TOKEN: 'fg', RMD_TEST_OWNER_CLASSIC_TOKEN: 'classic' })).toBe('classic');
+    expect(pickOwnerToken({ RMD_TEST_OWNER_FG_TOKEN: 'fg' })).toBe('fg');
+    expect(pickOwnerToken({ RMD_TEST_OWNER_CLASSIC_TOKEN: 'classic' })).toBe('classic');
+    expect(pickOwnerToken({})).toBeNull();
+  });
+});
+
+const reply = (status, body, headers = {}) => new globalThis.Response(JSON.stringify(body), { status, headers });
+
+describe('seed with a stubbed fetch', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('M4: --owner-user must equal the token\'s own login; nothing is written when it does not', async () => {
+    const f = vi.fn(async (url) => (String(url).endsWith('/user') ? reply(200, { login: 'bob' }) : reply(500, {})));
+    vi.stubGlobal('fetch', f);
+    await expect(seed({ org: 'o', ownerUser: 'alice', machine: null, ownerToken: 'tok', machineToken: null, log: () => {} }))
+      .rejects.toThrow(/--owner-user alice does not match.*bob/);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  test('M4: a matching login (any case) goes on to the fixtures', async () => {
+    const f = vi.fn(async (url) => (String(url).endsWith('/user') ? reply(200, { login: 'Alice' }) : reply(500, {})));
+    vi.stubGlobal('fetch', f);
+    await expect(seed({ org: 'o', ownerUser: 'alice', machine: null, ownerToken: 'tok', machineToken: null, log: () => {} }))
+      .rejects.toThrow(/Looking up Alice\/rmd-own failed/);
+  });
+
+  test('a 403 names the permission GitHub says is missing, and never the token', async () => {
+    const f = vi.fn(async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/user')) return reply(200, { login: 'alice' });
+      if (init.method === 'POST') return reply(403, { message: 'Resource not accessible by personal access token' }, { 'x-accepted-github-permissions': 'administration=write' });
+      return reply(404, { message: 'Not Found' });
+    });
+    vi.stubGlobal('fetch', f);
+    const err = await seed({ org: 'o', ownerUser: 'alice', machine: null, ownerToken: 'ghp_supersecret', machineToken: null, log: () => {} }).catch((e) => e);
+    expect(err.message).toMatch(/HTTP 403/);
+    expect(err.message).toContain('administration=write');
+    expect(err.message).not.toContain('ghp_supersecret');
+  });
+});
+
+describe('assertWriteAllowed (M1)', () => {
+  const policy = { org: 'the-org', login: 'jane', machine: 'bot', forkOk: () => false };
+  test('reads are never blocked', () => {
+    expect(() => assertWriteAllowed('GET', '/repos/anyone/anything', policy)).not.toThrow();
+  });
+  test('writes to the org, to <login>/rmd-own, and the account-level calls pass', () => {
+    expect(() => assertWriteAllowed('PUT', '/repos/the-org/rmd-org/contents/docs/spec.md', policy)).not.toThrow();
+    expect(() => assertWriteAllowed('POST', '/repos/Jane/rmd-own/git/refs', policy)).not.toThrow();
+    expect(() => assertWriteAllowed('POST', '/user/repos', policy)).not.toThrow();
+    expect(() => assertWriteAllowed('PATCH', '/user/repository_invitations/5', policy)).not.toThrow();
+  });
+  test('writes elsewhere are refused', () => {
+    expect(() => assertWriteAllowed('PUT', '/repos/mallory/rmd-own/contents/x', policy)).toThrow(/will not write to mallory\/rmd-own/);
+    expect(() => assertWriteAllowed('POST', '/repos/jane/other/git/refs', policy)).toThrow(/will not write/);
+    expect(() => assertWriteAllowed('POST', '/gists', policy)).toThrow(/will not write/);
+  });
+  test('the machine fork is writable only once its parent has been verified', () => {
+    expect(() => assertWriteAllowed('PUT', '/repos/bot/rmd-public/contents/x', policy)).toThrow(/will not write/);
+    expect(() => assertWriteAllowed('PUT', '/repos/bot/rmd-public/contents/x', { ...policy, forkOk: () => true })).not.toThrow();
+    expect(() => assertWriteAllowed('PUT', '/repos/bot/other/contents/x', { ...policy, forkOk: () => true })).toThrow(/will not write/);
   });
 });
