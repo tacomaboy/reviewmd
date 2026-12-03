@@ -192,6 +192,65 @@ export function encodeProposalComment(intro: string, p: ProposalMeta): string {
   return result;
 }
 
+function isInsideFence(lines: string[], index: number): boolean {
+  let fenceChar: string | null = null;
+  let fenceLength: number = 0;
+  let fenceOpen = false;
+
+  for (let i = 0; i < index; i++) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    if (line.length - trimmed.length > 3) {
+      continue; // more than 3 spaces of indent is not a fence
+    }
+
+    if (fenceOpen) {
+      // Check if this line closes the fence
+      if (trimmed.length >= 3) {
+        const firstThree = trimmed.slice(0, 3);
+        const char = firstThree[0];
+        if ((char === '`' || char === '~') && char === fenceChar) {
+          let len = 0;
+          while (len < trimmed.length && trimmed[len] === char) {
+            len++;
+          }
+          if (len >= fenceLength && trimmed.slice(len).trim() === '') {
+            fenceOpen = false;
+            fenceChar = null;
+            fenceLength = 0;
+          }
+        }
+      }
+    } else {
+      // Check if this line opens a fence
+      if (trimmed.length >= 3) {
+        const firstThree = trimmed.slice(0, 3);
+        const char = firstThree[0];
+        if ((char === '`' || char === '~')) {
+          let len = 0;
+          while (len < trimmed.length && trimmed[len] === char) {
+            len++;
+          }
+          if (len >= 3) {
+            // Check for backtick fence with backtick in info string
+            if (char === '`') {
+              const rest = trimmed.slice(len).trimStart();
+              if (rest.includes('`')) {
+                continue; // Skip if info string contains backtick
+              }
+            }
+            fenceOpen = true;
+            fenceChar = char;
+            fenceLength = len;
+          }
+        }
+      }
+    }
+  }
+  
+  return fenceOpen;
+}
+
 export function parseReviewMdMeta(firstCommentBody: string, threadPath: string):
   | { kind: 'anchor'; meta: AnchorMeta }
   | { kind: 'proposal'; meta: ProposalMeta; consistent: boolean }
@@ -201,28 +260,33 @@ export function parseReviewMdMeta(firstCommentBody: string, threadPath: string):
   }
 
   const normalized = firstCommentBody.replace(/\r\n/g, '\n');
-
   const lines = normalized.split('\n');
-  let markerMatch: RegExpMatchArray | null = null;
-  let markerKind: 'anchor' | 'proposal' | null = null;
 
+  // Find last non-empty line
+  let L = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    const match = line.match(/^<!-- reviewmd:(anchor|proposal) v1 ([A-Za-z0-9_-]+) -->$/);
-    if (match) {
-      markerMatch = match;
-      markerKind = match[1] as 'anchor' | 'proposal';
+    if (lines[i].trim() !== '') {
+      L = i;
       break;
     }
   }
+  if (L === -1) {
+    return null;
+  }
 
-  if (markerKind === null || markerMatch === null) {
+  const markerMatch = lines[L].match(/^<!-- reviewmd:(anchor|proposal) v1 ([A-Za-z0-9_-]+) -->$/);
+  if (!markerMatch) {
+    return null;
+  }
+
+  const kind = markerMatch[1] as 'anchor' | 'proposal';
+  if (isInsideFence(lines, L)) {
     return null;
   }
 
   const payload = base64urlDecode(
     markerMatch[2],
-    markerKind === 'anchor' ? MAX_ANCHOR_JSON_BYTES : MAX_PROPOSAL_JSON_BYTES,
+    kind === 'anchor' ? MAX_ANCHOR_JSON_BYTES : MAX_PROPOSAL_JSON_BYTES,
   );
   if (payload === null) {
     return null;
@@ -236,7 +300,7 @@ export function parseReviewMdMeta(firstCommentBody: string, threadPath: string):
   }
 
   let meta: AnchorMeta | ProposalMeta;
-  if (markerKind === 'anchor') {
+  if (kind === 'anchor') {
     if (!isRecord(obj) || !validateAnchorMeta(obj)) {
       return null;
     }
@@ -252,11 +316,11 @@ export function parseReviewMdMeta(firstCommentBody: string, threadPath: string):
     return null;
   }
 
-  if (markerKind === 'proposal') {
+  if (kind === 'proposal') {
     const proposalMeta = meta as ProposalMeta;
-    const diffBlock = buildDiffBlock(proposalMeta.original, proposalMeta.replacement);
-    const parsedDiff = parseDiffBlock(normalized);
-    const consistent = parsedDiff !== null && parsedDiff.block === diffBlock;
+    const regenerated = buildDiffBlock(proposalMeta.original, proposalMeta.replacement).replace(/\r\n/g, '\n');
+    const parsed = parseDiffBlock(normalized);
+    const consistent = parsed !== null && parsed.block === regenerated;
     return { kind: 'proposal', meta: proposalMeta, consistent };
   } else {
     return { kind: 'anchor', meta: meta as AnchorMeta };

@@ -412,4 +412,127 @@ describe('metadata', () => {
     const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote };
     expect(() => encodeAnchorComment('body', meta, { visibleQuote: false })).toThrow();
   });
+  test('a replacement containing a backtick fence round-trips consistent and the diff fence is longer', () => {
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'x.ts',
+      startLine: 1,
+      endLine: 2,
+      blobSha: 'a'.repeat(40),
+      original: 'const a = 1;',
+      replacement: 'const a = 2;\n```\nnot a fence close\n```'
+    };
+    const encoded = encodeProposalComment('Intro', meta);
+    const parsed = parseReviewMdMeta(encoded, 'x.ts');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+    expect(parsed?.meta).toEqual(meta);
+    expect(encoded).toContain('````diff\n');
+  });
+
+  test('__proto__ and constructor keys are rejected', () => {
+    const base = '"v":1,"path":"x.md","line":1,"blobSha":"' + 'a'.repeat(40) + '","quote":{"exact":"x","prefix":"","suffix":""}';
+    const cases = [
+      '{"__proto__":{"polluted":true},' + base + '}',
+      '{"__proto__":1,' + base.slice(base.indexOf(',') + 1) + '}',
+      '{"constructor":1,' + base + '}',
+      '{"v":1,"path":"x.md","line":1,"blobSha":"' + 'a'.repeat(40) + '","quote":{"exact":"x","prefix":"","suffix":""},"__proto__":1}',
+      '{"v":1,"path":"x.md","line":1,"blobSha":"' + 'a'.repeat(40) + '","quote":{"exact":"x","prefix":"","suffix":"","__proto__":1}}',
+      '{"__proto__":1,"v":1,"path":"x.ts","startLine":1,"endLine":1,"blobSha":"' + 'a'.repeat(40) + '","original":"a","replacement":"b"}'
+    ];
+    for (const json of cases) {
+      const m = `<!-- reviewmd:anchor v1 ${base64url(json)} -->`;
+      expect(parseReviewMdMeta(m, 'x.md')).toBeNull();
+    }
+    const proposalMarker = `<!-- reviewmd:proposal v1 ${base64url('{"__proto__":1,"v":1,"path":"x.ts","startLine":1,"endLine":1,"blobSha":"' + 'a'.repeat(40) + '","original":"a","replacement":"b"}')} -->`;
+    expect(parseReviewMdMeta(proposalMarker, 'x.ts')).toBeNull();
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  test('CRLF in original or replacement keeps a proposal consistent', () => {
+    const meta: ProposalMeta = {
+      v: 1,
+      path: 'x.ts',
+      startLine: 1,
+      endLine: 2,
+      blobSha: 'b'.repeat(40),
+      original: 'old one\r\nold two',
+      replacement: 'new one\r\nnew two'
+    };
+    const encoded = encodeProposalComment('Intro', meta);
+    const parsed = parseReviewMdMeta(encoded, 'x.ts');
+    expect(parsed).toMatchObject({ kind: 'proposal', consistent: true });
+    expect(parsed?.meta).toEqual(meta);
+  });
+
+  test('marker inside a closed code fence is ignored', () => {
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: { exact: 'x', prefix: '', suffix: '' }
+    };
+    const body = 'Intro\n```\n' + marker('anchor', meta) + '\n```';
+    expect(parseReviewMdMeta(body, 'x.md')).toBeNull();
+  });
+
+  test('marker after an unclosed fence is ignored', () => {
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: { exact: 'x', prefix: '', suffix: '' }
+    };
+    const body = 'Intro\n```js\nconst x = 1;\n' + marker('anchor', meta);
+    expect(parseReviewMdMeta(body, 'x.md')).toBeNull();
+  });
+
+  test('marker after an unclosed tilde fence is ignored', () => {
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: { exact: 'x', prefix: '', suffix: '' }
+    };
+    const body = `Intro\n~~~\nsome code\n${marker('anchor', meta)}`;
+    expect(parseReviewMdMeta(body, 'x.md')).toBeNull();
+  });
+
+  test('marker followed by trailing blank lines is recognized', () => {
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: { exact: 'x', prefix: '', suffix: '' }
+    };
+    const body = `Intro\n${marker('anchor', meta)}\n\n\n`;
+    expect(parseReviewMdMeta(body, 'x.md')).toEqual({ kind: 'anchor', meta });
+  });
+
+  test('marker that is not on the last non-empty line is ignored', () => {
+    const meta: AnchorMeta = {
+      v: 1,
+      path: 'x.md',
+      line: 1,
+      blobSha: 'a'.repeat(40),
+      quote: { exact: 'x', prefix: '', suffix: '' }
+    };
+    const body = `Intro\n${marker('anchor', meta)}\nafterword`;
+    expect(parseReviewMdMeta(body, 'x.md')).toBeNull();
+  });
+
+  test('a fence is closed only by a bare fence line (an info string does not close it)', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const body = 'Intro\n```\nsome code\n```js\n' + marker('anchor', meta);
+    expect(parseReviewMdMeta(body, 'x.md')).toBeNull();
+  });
+
+  test('an indented line of 4 or more spaces is not a fence', () => {
+    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    const body = 'Intro\n    ```\n' + marker('anchor', meta);
+    expect(parseReviewMdMeta(body, 'x.md')).toEqual({ kind: 'anchor', meta });
+  });
 });
