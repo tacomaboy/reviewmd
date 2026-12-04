@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import DOMPurify from 'dompurify';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { isAllowedUrl, sanitizeHtml, SANITIZE_CONFIG } from './sanitize';
+import { isAllowedUrl, sanitizeHtml as sanitizeOrNull, SANITIZE_CONFIG } from './sanitize';
+
+/** These inputs all give a fragment (a frameset document is the only null; sanitize-allowlist.test.ts). */
+const sanitizeHtml = (...a: Parameters<typeof sanitizeOrNull>) => sanitizeOrNull(...a)!;
 
 describe('isAllowedUrl', () => {
   test.each([
@@ -181,17 +184,20 @@ describe('sanitizeHtml', () => {
     });
 
     test('the exported configuration is deep-frozen and matches the agreed values', () => {
-      expect(SANITIZE_CONFIG).toEqual({
-        USE_PROFILES: { html: true },
-        // R97: map/area/dialog and usemap/popover* added to the brief's list (nothing in a preview may change the address bar or overlay the page).
-        // Fix round 2: R106 (attributes that hide text GitHub shows) and N10 (template; command/commandfor).
+      // R110: explicit allow-lists (sanitize-allowlist.test.ts checks them in full); the spec's forbids stay.
+      expect(SANITIZE_CONFIG).toMatchObject({
+        ALLOW_DATA_ATTR: false,
+        ALLOW_ARIA_ATTR: false,
+        KEEP_CONTENT: true,
+        FORBID_CONTENTS: ['script', 'style'],
         FORBID_ATTR: ['style', 'class', 'id', 'usemap', 'popover', 'popovertarget', 'popovertargetaction', 'hidden', 'color', 'bgcolor', 'face', 'size', 'command', 'commandfor'],
         FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'map', 'area', 'dialog', 'template'],
         RETURN_DOM_FRAGMENT: true,
         SANITIZE_NAMED_PROPS: true,
       });
+      expect(Object.keys(SANITIZE_CONFIG).sort()).toEqual(['ALLOWED_ATTR', 'ALLOWED_TAGS', 'ALLOW_ARIA_ATTR', 'ALLOW_DATA_ATTR', 'FORBID_ATTR', 'FORBID_CONTENTS', 'FORBID_TAGS', 'KEEP_CONTENT', 'RETURN_DOM_FRAGMENT', 'SANITIZE_NAMED_PROPS']);
       expect(Object.isFrozen(SANITIZE_CONFIG)).toBe(true);
-      expect(Object.isFrozen(SANITIZE_CONFIG.USE_PROFILES)).toBe(true);
+      expect(Object.isFrozen(SANITIZE_CONFIG.ALLOWED_TAGS)).toBe(true);
       expect(Object.isFrozen(SANITIZE_CONFIG.FORBID_ATTR)).toBe(true);
       expect(Object.isFrozen(SANITIZE_CONFIG.FORBID_TAGS)).toBe(true);
       expect(() => { (SANITIZE_CONFIG.FORBID_TAGS as unknown as string[]).length = 0; }).toThrow();

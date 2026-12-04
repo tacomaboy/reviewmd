@@ -3,7 +3,7 @@
 .doc-toolbar { display: flex; gap: 0.25rem; margin-bottom: 0.75rem; }
 .doc-toolbar button[aria-pressed='true'] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 
-.doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: anywhere; }
+.doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: break-word; }
 .doc .ProseMirror h1, .doc .ProseMirror h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
 .doc .ProseMirror blockquote { margin-left: 0; padding: 0 1em; color: var(--muted); border-left: 0.25em solid var(--border); }
 .doc .ProseMirror table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
@@ -12,17 +12,18 @@
 .doc .ProseMirror code { background: var(--surface); border-radius: 4px; padding: 0.1em 0.3em; font: 0.875em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .doc .ProseMirror li.task-list-item, .doc .ProseMirror li[data-item-type='task'] { list-style: none; }
 
-.rmd-code { margin: 1em 0; padding: 0.75rem 1rem; overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.rmd-code { margin: 1em 0; padding: 0.75rem 1rem; overflow-x: auto; overflow-wrap: normal; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
 .rmd-code code { background: none; padding: 0; white-space: pre; }
 .rmd-code[data-lang]::before { content: attr(data-lang); display: block; margin-bottom: 0.4rem; color: var(--muted); font-size: 0.75rem; }
 
 .rmd-chip { margin: 1em 0; border: 1px dashed var(--border); border-radius: 6px; background: var(--surface); }
 .rmd-chip-label { padding: 0.25rem 0.75rem; font-size: 0.75rem; color: var(--muted); border-bottom: 1px dashed var(--border); }
 .rmd-chip-body { padding: 0.5rem 0.75rem; }
-.rmd-chip-body pre { margin: 0; overflow-x: auto; }
+.rmd-chip-body pre { margin: 0; overflow-x: auto; overflow-wrap: normal; content-visibility: auto; contain-intrinsic-size: auto 6em; }
 .rmd-chip-body pre code { background: none; padding: 0; white-space: pre; }
-/* N2: a preview paints and takes clicks only inside its own box, however wide, tall or right-to-left its content is. */
-.rmd-chip [data-role='html-preview'] { margin-bottom: 0.5rem; position: relative; max-width: 100%; overflow: clip; contain: paint; isolation: isolate; }
+/* N2: a preview paints and takes clicks only inside its own box, however wide, tall or right-to-left its content is.
+   R110: wide content scrolls sideways inside that box instead of being cut off, so no text GitHub shows is out of reach. */
+.rmd-chip [data-role='html-preview'] { margin-bottom: 0.5rem; position: relative; max-width: 100%; overflow-x: auto; contain: paint; isolation: isolate; }
 .rmd-chip summary { cursor: pointer; color: var(--muted); font-size: 0.8rem; }
 
 .rmd-alert { margin: 1em 0; padding: 0.5rem 1rem; border-left: 0.25em solid var(--alert-color, var(--accent)); background: var(--surface); border-radius: 0 6px 6px 0; }

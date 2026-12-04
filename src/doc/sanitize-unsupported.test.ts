@@ -7,7 +7,7 @@ vi.mock('dompurify', () => ({ default: () => ({ isSupported: false, sanitize: (s
 describe('sanitizeHtml when DOMPurify is not supported', () => {
   test('fails closed: the HTML comes back as text, with no elements', async () => {
     const { sanitizeHtml } = await import('./sanitize');
-    const f = sanitizeHtml('<img src=x onerror=alert(1)><script>alert(1)</script>');
+    const f = sanitizeHtml('<img src=x onerror=alert(1)><script>alert(1)</script>')!;
     expect(f.querySelectorAll('*')).toHaveLength(0);
     expect(f.textContent).toBe('<img src=x onerror=alert(1)><script>alert(1)</script>');
   });

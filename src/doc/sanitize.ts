@@ -16,9 +16,27 @@ function deepFreeze<T>(o: T): T {
   return o;
 }
 
-/** Exported so the settings can be checked; it is frozen, and DOMPurify copies it on every call. */
+/**
+ * Exported so the settings can be checked; it is frozen, and DOMPurify copies it on every call. R110: previews draw only
+ * what GitHub draws for the same file: these tags and attributes and nothing else (narrower than the spec's HTML profile).
+ * Every address is then checked again below. The text of anything not drawn stays visible (KEEP_CONTENT), except inside
+ * script and style, which GitHub drops too.
+ */
 export const SANITIZE_CONFIG = deepFreeze({
-  USE_PROFILES: { html: true },
+  ALLOWED_TAGS: [
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'b', 'i', 'strong', 'em', 'a', 'pre', 'code', 'img', 'picture', 'source', 'tt', 'div', 'span', 'ins',
+    'del', 'sup', 'sub', 's', 'strike', 'ol', 'ul', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'blockquote', 'q', 'kbd',
+    'samp', 'var', 'details', 'summary', 'figure', 'figcaption', 'abbr', 'bdo', 'cite', 'dfn', 'mark', 'small', 'time', 'wbr', 'ruby', 'rt', 'rp',
+  ],
+  ALLOWED_ATTR: [
+    'href', 'src', 'srcset', 'media', 'alt', 'title', 'width', 'height', 'align', 'valign', 'colspan', 'rowspan', 'scope', 'headers', 'start', 'reversed', 'open',
+    'cite', 'datetime', 'lang',
+  ],
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false,
+  KEEP_CONTENT: true,
+  FORBID_CONTENTS: ['script', 'style'],
+  // The spec's forbids, kept as a second line (R110: "the spec's forbids stay implied").
   // R97: the brief's list, plus what lets a preview navigate the app tab (image maps) or paint over the page (dialog, popover).
   // R106: attributes that hide text GitHub shows (GitHub strips them). N10: command/commandfor, and template (its inert
   // content is out of the second pass's reach).
@@ -56,11 +74,12 @@ const isLinkContext = (x: unknown): x is LinkContext => {
 };
 
 /**
- * Sanitizes untrusted HTML into a DocumentFragment of plain HTML elements. Scripts, handlers, styles, forms and foreign
- * namespaces never survive, and nothing left in it can change the app's address. `links` (the file the HTML is in) only
- * decides where relative links point; it never reaches DOMPurify.
+ * Sanitizes untrusted HTML into a DocumentFragment of the allowed elements (R110). Scripts, handlers, styles, forms and
+ * foreign namespaces never survive, and nothing left in it can change the app's address. `links` (the file the HTML is
+ * in) only decides where relative links point; it never reaches DOMPurify. Null when DOMPurify gives no fragment (a
+ * frameset document has no body): the caller shows the source instead. It never throws for any input.
  */
-export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragment {
+export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragment | null {
   const ctx = isLinkContext(links) ? { owner: links.owner, repo: links.repo, headOid: links.headOid, path: links.path } : undefined;
   // A DOM DOMPurify cannot work in would pass the HTML through untouched. Fail closed: show it as text.
   if (!purify.isSupported) {
@@ -68,9 +87,17 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
     text.append(document.createTextNode(String(html)));
     return text;
   }
-  const fragment = purify.sanitize(String(html), SANITIZE_CONFIG as never) as unknown as DocumentFragment;
+  let fragment: unknown;
+  try {
+    fragment = purify.sanitize(String(html), SANITIZE_CONFIG as never);
+  } catch {
+    return null;
+  }
+  // parse5-gate #4, drops #5: a frameset document has no body, and DOMPurify then returns null.
+  if (typeof fragment !== 'object' || fragment === null || (fragment as Node).nodeType !== 11 /* DOCUMENT_FRAGMENT_NODE */) return null;
+  const clean = fragment as DocumentFragment;
   // Second pass with DOM calls only (no hooks into DOMPurify): addresses are re-checked against our own allow-list.
-  for (const el of Array.from(fragment.querySelectorAll('*'))) {
+  for (const el of Array.from(clean.querySelectorAll('*'))) {
     for (const name of LOADING_ATTRS) el.removeAttribute(name);
     // N3: the page reads data-* attributes (data-fragment, data-role, data-node); a preview keeps none.
     for (const a of Array.from(el.attributes)) if (a.name.startsWith('data-')) el.removeAttribute(a.name);
@@ -98,5 +125,5 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
       el.removeAttribute('target');
     }
   }
-  return fragment;
+  return clean;
 }
