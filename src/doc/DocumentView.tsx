@@ -2,8 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
 import './doc.css';
 import { EXTERNAL_REL, githubFileUrl } from './links';
-import type { HighlightPlan } from './guard-protocol';
-import { guardParse, type GuardedText } from './parse-guard';
+import { guardParse, type GuardedSource, type GuardedText } from './parse-guard';
 import { createReviewEditor, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
 import { SourceView } from './SourceView';
 
@@ -22,9 +21,11 @@ export type DocumentViewProps = {
 type Phase =
   | { s: 'loading' }
   | { s: 'error' }
+  // ci-lazy-e2e #0: the parse Worker's script did not load (after a deploy its old address is gone): only a reload helps.
+  | { s: 'stale' }
   | { s: 'blocked'; why: 'too_large' | 'complicated' }
   // N6: which file (and commit) the guarded text belongs to, so a switch never builds one file's text with another's links.
-  | { s: 'ready'; path: string; headOid: string; doc: GuardedText; highlight: HighlightPlan | null; html: boolean[] | null; sourceSyntax: boolean };
+  | { s: 'ready'; path: string; headOid: string; doc: GuardedText; source: GuardedSource };
 
 const appTheme = (): 'light' | 'dark' => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
 
@@ -57,6 +58,8 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   // Load the file at the head commit, then check it parses in time, before anything touches it on this thread.
   useEffect(() => {
     let live = true;
+    // R112: leaving the file, switching files or unmounting stops this file's guard Worker at once.
+    const stop = new AbortController();
     setPhase({ s: 'loading' });
     void (async () => {
       const res = await gateway.call({ op: 'getFileText', pr, vars: { ref: headOid, path } });
@@ -66,40 +69,41 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
         setPhase(res.error.code === 'invalid' ? { s: 'blocked', why: 'too_large' } : { s: 'error' });
         return;
       }
-      const r = await guard(res.data.text);
-      if (!live) return;
-      if (r.status === 'ok') setPhase({ s: 'ready', path, headOid, doc: r.doc, highlight: r.highlight, html: r.html, sourceSyntax: r.sourceSyntax });
-      // The Worker never loaded (slow network, or its script was refused): the same "couldn't load" state, with Try again.
+      const r = await guard(res.data.text, { signal: stop.signal });
+      if (!live || r.status === 'aborted') return;
+      if (r.status === 'ok') setPhase({ s: 'ready', path, headOid, doc: r.doc, source: r.source });
+      // The Worker never loaded in time (slow network): the same "couldn't load" state, with Try again.
       else if (r.status === 'load_failed') setPhase({ s: 'error' });
+      else if (r.status === 'script_failed') setPhase({ s: 'stale' });
       else setPhase({ s: 'blocked', why: r.status === 'too_large' ? 'too_large' : 'complicated' });
     })();
-    return () => { live = false; };
+    return () => { live = false; stop.abort(); };
     // pr is an object; its parts are what identify it
   }, [gateway, pr.owner, pr.repo, pr.number, headOid, path, attempt]);
 
   // Until the file now asked for has been guarded, nothing of the previous one is built (N6).
   const ready = phase.s === 'ready' && phase.path === path && phase.headOid === headOid ? phase : null;
   const doc = ready?.doc ?? null;
-  const highlight = ready?.highlight ?? null;
-  const html = ready?.html ?? null;
+  const source = ready?.source ?? null;
   const renderer = mermaid ?? noMermaid;
-  // R105: the Source view is built the first time it is asked for, then kept (hidden) for this file's text.
-  const [sourceFor, setSourceFor] = useState<GuardedText | null>(null);
+  // R105/R112: the Source view is built the first time it is asked for, then kept (hidden) for this guarded file. Each
+  // guard answer is a new object, so reopening a file (or another file with the same text) builds nothing until asked.
+  const [sourceFor, setSourceFor] = useState<GuardedSource | null>(null);
   useEffect(() => {
-    if (mode === 'source' && doc !== null) setSourceFor(doc);
-  }, [mode, doc]);
+    if (mode === 'source' && source !== null) setSourceFor(source);
+  }, [mode, source]);
   useEffect(() => {
     const el = body.current;
     if (doc === null || !el) return;
     let live = true;
     let editor: ReviewEditor | null = null;
     setDrawFailed(false);
-    createEditor(el, { markdown: doc, theme: themeNow.current, mermaid: renderer, highlight, html, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
+    createEditor(el, { doc, theme: themeNow.current, mermaid: renderer, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
       () => { if (live) setDrawFailed(true); },
     );
     return () => { live = false; editor?.destroy(); el.replaceChildren(); };
-  }, [doc, highlight, html, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
+  }, [doc, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
@@ -109,6 +113,14 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
       <div className="panel" role="alert">
         <p>ReviewMD couldn't load this file.</p>
         <button type="button" onClick={retry}>Try again</button>
+      </div>
+    );
+  }
+  if (phase.s === 'stale') {
+    return (
+      <div className="panel" role="alert">
+        <p>ReviewMD couldn't load this file. ReviewMD may have been updated since you opened it.</p>
+        <button type="button" onClick={() => window.location.reload()}>Reload the page</button>
       </div>
     );
   }
@@ -128,7 +140,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
       </div>
       {drawFailed ? <p role="alert">ReviewMD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
       <div data-role="doc-body" ref={body} hidden={mode !== 'rendered'} />
-      {ready !== null && (mode === 'source' || sourceFor === ready.doc) ? <SourceView text={ready.doc} theme={theme} syntax={ready.sourceSyntax} hidden={mode !== 'source'} /> : null}
+      {ready !== null && (mode === 'source' || sourceFor === ready.source) ? <SourceView source={ready.source} theme={theme} hidden={mode !== 'source'} /> : null}
     </div>
   );
 }

@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import type { HighlightPlan } from '../../guard-protocol';
-import { buildHighlightPlan, parseChecked } from '../../guard-work';
 import type { GuardedText } from '../../parse-guard';
+import { guarded } from '../../test-support/inprocess-worker';
 import { createReviewEditor, type ReviewEditor } from '../editor';
-import { createDocParser } from '../schema';
 import { languageOf } from '../../code-blocks';
 
 // Every way of turning a string into markup. A renderer that touches one of these on document text is a script-injection risk.
@@ -41,12 +40,11 @@ afterEach(() => { restore.splice(0).reverse().forEach((r) => r()); opened.splice
 
 /** What the page gets: the Worker's plan for this text (built here in-process), then the editor with it. */
 async function render(md: string, plan?: HighlightPlan | null) {
-  const parsed = parseChecked(await createDocParser(), md);
-  if (!parsed.ok) throw new Error('did not parse');
-  const highlight = plan === undefined ? buildHighlightPlan(parsed.doc) : plan;
+  const g = await guarded(md);
+  const doc = plan === undefined ? g.doc : ({ ...g.doc, highlight: plan } as GuardedText);
   const el = document.createElement('div');
   document.body.append(el);
-  const ed = await createReviewEditor(el, { markdown: md as GuardedText, theme: 'light', mermaid: { render: async () => 'error' }, highlight });
+  const ed = await createReviewEditor(el, { doc, theme: 'light', mermaid: { render: async () => 'error' } });
   opened.push(ed);
   return { el, ed };
 }

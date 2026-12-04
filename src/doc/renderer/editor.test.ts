@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { NodeType } from '@milkdown/kit/prose/model';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { buildHighlightPlan, htmlClearance, parseChecked } from '../guard-work';
 import type { GuardedText } from '../parse-guard';
+import { guarded } from '../test-support/inprocess-worker';
 import { createReviewEditor, type MermaidRenderer, type ReviewEditor } from './editor';
-import { createDocParser } from './schema';
 
 const stub: MermaidRenderer = { render: async () => 'error' };
 const opened: ReviewEditor[] = [];
@@ -13,11 +12,10 @@ afterEach(() => { opened.splice(0).forEach((e) => e.destroy()); document.body.re
 async function open(markdown: string, o: { mermaid?: MermaidRenderer; links?: { owner: string; repo: string; headOid: string; path: string }; html?: boolean[] | null } = {}) {
   const el = document.createElement('div');
   document.body.append(el);
-  // What DocumentView does: the guard's text and the Worker's answers (built here in-process).
-  const parsed = parseChecked(await createDocParser(), markdown);
-  const highlight = parsed.ok ? buildHighlightPlan(parsed.doc) : null;
-  const html = o.html !== undefined ? o.html : parsed.ok ? htmlClearance(parsed.doc) : null;
-  const ed = await createReviewEditor(el, { markdown: markdown as GuardedText, theme: 'light', mermaid: o.mermaid ?? stub, links: o.links, highlight, html });
+  // What DocumentView does: the guard's answer (the Worker's work done here in-process), then the editor.
+  const g = await guarded(markdown);
+  const doc = o.html !== undefined ? ({ ...g.doc, html: o.html } as GuardedText) : g.doc;
+  const ed = await createReviewEditor(el, { doc, theme: 'light', mermaid: o.mermaid ?? stub, links: o.links });
   opened.push(ed);
   return { el, ed };
 }
@@ -255,19 +253,19 @@ describe('dropped content (R98)', () => {
     expect(alert.querySelector('[data-node="html_block"]')).not.toBeNull();
   });
 
-  test('if a node cannot be created while the page builds the document, createReviewEditor rejects', async () => {
-    const real = NodeType.prototype.createAndFill;
-    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+  test("if a node of the Worker's document cannot be created on the page, createReviewEditor rejects and draws nothing", async () => {
+    const g = await guarded('a\n\n> [!NOTE]\n> hidden\n');
+    const real = NodeType.prototype.create;
     const el = document.createElement('div');
     document.body.append(el);
-    const spy = vi.spyOn(NodeType.prototype, 'createAndFill').mockImplementation(function (this: NodeType, ...a: Parameters<NodeType['createAndFill']>) {
-      return this.name === 'alert' ? null : real.apply(this, a);
+    const spy = vi.spyOn(NodeType.prototype, 'create').mockImplementation(function (this: NodeType, ...a: Parameters<NodeType['create']>) {
+      if (this.name === 'alert') throw new RangeError('forced');
+      return real.apply(this, a);
     });
     try {
-      await expect(createReviewEditor(el, { markdown: 'a\n\n> [!NOTE]\n> hidden\n' as GuardedText, theme: 'light', mermaid: stub, highlight: null })).rejects.toThrow(/could not be built/);
+      await expect(createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub })).rejects.toThrow(/forced/);
     } finally {
       spy.mockRestore();
-      quiet.mockRestore();
     }
     expect(el.childElementCount).toBe(0);
   });

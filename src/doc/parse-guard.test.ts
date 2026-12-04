@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { EXTRAS_TIMEOUT_MS, LOAD_TIMEOUT_MS, NODE_BUDGET, type HighlightPlan } from './guard-protocol';
+import { DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_DOC_DEPTH, type DocJson, type HighlightPlan } from './guard-protocol';
 import { guardParse, MAX_DOC_BYTES, PARSE_TIMEOUT_MS, type GuardResult, type GuardWorker } from './parse-guard';
+import { sourceInput } from './source-state';
 
 // A stand-in for the module Worker: the test decides what it says, and when.
 class FakeWorker implements GuardWorker {
@@ -16,21 +17,36 @@ class FakeWorker implements GuardWorker {
   crash() { if (!this.terminated) this.onerror?.({}); }
 }
 
+const DOC: DocJson = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x' }] }] };
+const MAP = { coarse: false, blocks: [{ from: 0, to: 1, startLine: 1, endLine: 1, pmPos: 0, pmSize: 3 }] };
+const PARSED = { type: 'parsed', ok: true, weight: 3, depth: 2, doc: DOC, map: MAP };
 const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [{ len: 5, ranges: [[0, 5, 0]] }, null] };
-const ANSWERS = [{ type: 'highlight', plan: PLAN }, { type: 'html', cleared: [true, false] }, { type: 'source', syntax: true }];
+/** The Source answer for `text`: cleared, with the length and hash of exactly what the Source view will parse (R112). */
+const source = (text: string, syntax = true) => {
+  const info = sourceInput(text);
+  return { type: 'source', syntax, length: info.text.length, hash: fnv1a(info.text) };
+};
+const answers = (text: string) => [source(text), { type: 'html', cleared: [true, false], weight: 4 }, { type: 'highlight', plan: PLAN, weight: 1 }];
 /** A worker that does everything right, straight away: ready, parsed, then one answer per category (R104). */
-const happy = (answers: unknown[] = ANSWERS) => new FakeWorker((_m, w) => {
-  queueMicrotask(() => { w.say({ type: 'ready' }); w.say({ type: 'parsed', ok: true, nodes: 3 }); for (const a of answers) w.say(a); });
+const happy = (said?: unknown[]) => new FakeWorker((m, w) => {
+  const text = (m as { text: string }).text;
+  queueMicrotask(() => { w.say({ type: 'ready' }); w.say(PARSED); for (const a of said ?? answers(text)) w.say(a); });
 });
 const PLAIN = { highlight: null, html: null, sourceSyntax: false };
+
+/** What the page uses from an answer: the text, the categories and the Source view's syntax. */
+function summary(r: GuardResult | 'pending') {
+  if (r === 'pending' || r.status !== 'ok') return r;
+  return { status: r.status, text: r.doc.text, highlight: r.doc.highlight, html: r.doc.html, sourceSyntax: r.source.syntax };
+}
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 /** Starts a guard and gives back its answer once it settles (or 'pending'). */
-function start(text: string, w: FakeWorker | (() => GuardWorker)) {
+function start(text: string, w: FakeWorker | (() => GuardWorker), signal?: AbortSignal) {
   let result: GuardResult | 'pending' = 'pending';
-  const p = guardParse(text, { createWorker: typeof w === 'function' ? w : () => w }).then((r) => { result = r; return r; });
+  const p = guardParse(text, { createWorker: typeof w === 'function' ? w : () => w, signal }).then((r) => { result = r; return r; });
   return { p, now: () => result };
 }
 
@@ -63,14 +79,19 @@ describe('guardParse: limits', () => {
   });
 });
 
-describe('guardParse: the protocol (ready → parsed → highlight, html, source)', () => {
-  test('ok: the text is posted straight away (queued until the worker is ready); the answer carries the text and every category; the worker is terminated', async () => {
+describe('guardParse: the protocol (ready → parsed with the document → source, html, highlight)', () => {
+  test('ok: the text is posted straight away; the answer carries the Worker\'s document, its source map and every category; the worker is terminated', async () => {
     const w = happy();
     const { p } = start('# hi\n', w);
     expect(w.posted).toEqual([{ text: '# hi\n' }]);
     await vi.runAllTimersAsync();
     const r = await p;
-    expect(r).toEqual({ status: 'ok', doc: '# hi\n', highlight: PLAN, html: [true, false], sourceSyntax: true });
+    expect(summary(r)).toEqual({ status: 'ok', text: '# hi\n', highlight: PLAN, html: [true, false], sourceSyntax: true });
+    if (r.status !== 'ok') throw new Error();
+    expect(r.doc.doc).toEqual(DOC);
+    expect(r.doc.map).toEqual(MAP);
+    expect(r.doc.weight).toBe(3 + 4 + 1);
+    expect(r.source.info.text).toBe('# hi\n');
     expect(w.terminated).toBe(true);
   });
 
@@ -78,29 +99,30 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     const w = new FakeWorker();
     const { now } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: true, nodes: 3 });
-    for (const a of ANSWERS) { expect(now()).toBe('pending'); w.say(a); }
+    w.say(PARSED);
+    for (const a of answers('x')) { expect(now()).toBe('pending'); w.say(a); }
     await vi.advanceTimersByTimeAsync(0);
-    expect(now()).toEqual({ status: 'ok', doc: 'x', highlight: PLAN, html: [true, false], sourceSyntax: true });
+    expect(summary(now())).toEqual({ status: 'ok', text: 'x', highlight: PLAN, html: [true, false], sourceSyntax: true });
     expect(w.terminated).toBe(true);
   });
 
   test('R104: one slow category costs only itself: what arrived in 2 s is kept, the rest is the conservative default', async () => {
+    const [src, html, hl] = answers('x');
     for (const [said, want] of [
-      [[ANSWERS[0]], { highlight: PLAN, html: null, sourceSyntax: false }],
-      [[ANSWERS[0], ANSWERS[1]], { highlight: PLAN, html: [true, false], sourceSyntax: false }],
-      [[ANSWERS[1], ANSWERS[2]], { highlight: null, html: [true, false], sourceSyntax: true }],
+      [[src], { highlight: null, html: null, sourceSyntax: true }],
+      [[src, html], { highlight: null, html: [true, false], sourceSyntax: true }],
+      [[html, hl], { highlight: PLAN, html: [true, false], sourceSyntax: false }],
       [[], PLAIN],
     ] as const) {
       const w = new FakeWorker();
       const { p, now } = start('x', w);
       w.say({ type: 'ready' });
-      w.say({ type: 'parsed', ok: true, nodes: 3 });
+      w.say(PARSED);
       for (const a of said) w.say(a);
       await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS - 1);
       expect(now()).toBe('pending');
       await vi.advanceTimersByTimeAsync(2);
-      expect(await p, JSON.stringify(said)).toEqual({ status: 'ok', doc: 'x', ...want });
+      expect(summary(await p), JSON.stringify(said)).toEqual({ status: 'ok', text: 'x', ...want });
       expect(w.terminated).toBe(true);
     }
   });
@@ -109,12 +131,12 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: true, nodes: 3 });
-    w.say({ type: 'highlight', plan: { classes: ['x" onmouseover="alert(1)'], blocks: [] } });
-    w.say({ type: 'highlight', plan: PLAN }); // a second answer for the same category changes nothing
-    w.say({ type: 'html', cleared: [true, 'yes'] });
-    w.say({ type: 'source', syntax: true });
-    expect(await p).toEqual({ status: 'ok', doc: 'x', highlight: null, html: null, sourceSyntax: true });
+    w.say(PARSED);
+    w.say({ type: 'highlight', plan: { classes: ['x" onmouseover="alert(1)'], blocks: [] }, weight: 0 });
+    w.say({ type: 'highlight', plan: PLAN, weight: 1 }); // a second answer for the same category changes nothing
+    w.say({ type: 'html', cleared: [true, 'yes'], weight: 0 });
+    w.say(source('x'));
+    expect(summary(await p)).toEqual({ status: 'ok', text: 'x', highlight: null, html: null, sourceSyntax: true });
   });
 
   test('loading the worker does not count against the parse: ready after 14.9 s, parsed 1.9 s later → ok', async () => {
@@ -124,9 +146,9 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     w.say({ type: 'ready' });
     await vi.advanceTimersByTimeAsync(1_900);
     expect(now()).toBe('pending');
-    w.say({ type: 'parsed', ok: true, nodes: 3 });
-    for (const a of [{ type: 'highlight', plan: null }, { type: 'html', cleared: null }, { type: 'source', syntax: false }]) w.say(a);
-    expect(await p).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
+    w.say(PARSED);
+    for (const a of [{ type: 'highlight', plan: null, weight: 0 }, { type: 'html', cleared: null, weight: 0 }, source('x', false)]) w.say(a);
+    expect(summary(await p)).toEqual({ status: 'ok', text: 'x', ...PLAIN });
   });
 
   test('no ready within 15 s → load_failed, worker terminated', async () => {
@@ -140,11 +162,11 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     expect(w.terminated).toBe(true);
   });
 
-  test('a worker error before ready → load_failed (the worker script did not load or start), terminated', async () => {
+  test('ci-lazy-e2e #0: a worker error before ready → script_failed (its script did not load: the app may have been updated), terminated', async () => {
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.crash();
-    expect(await p).toEqual({ status: 'load_failed' });
+    expect(await p).toEqual({ status: 'script_failed' });
     expect(w.terminated).toBe(true);
   });
 
@@ -170,7 +192,7 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: false, nodes: 0 });
+    w.say({ type: 'parsed', ok: false });
     expect(await p).toEqual({ status: 'failed' });
     expect(w.terminated).toBe(true);
   });
@@ -188,12 +210,12 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     const w = new FakeWorker();
     const { p, now } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: true, nodes: 3 });
+    w.say(PARSED);
     await vi.advanceTimersByTimeAsync(1_999);
     expect(now()).toBe('pending');
     expect(w.terminated).toBe(false);
     await vi.advanceTimersByTimeAsync(2);
-    expect(await p).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
+    expect(summary(await p)).toEqual({ status: 'ok', text: 'x', ...PLAIN });
     expect(w.terminated).toBe(true);
   });
 
@@ -201,16 +223,16 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     const w = new FakeWorker();
     const { p } = start('x', w);
     w.say({ type: 'ready' });
-    w.say({ type: 'parsed', ok: true, nodes: 3 });
+    w.say(PARSED);
     w.crash();
-    expect(await p).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
+    expect(summary(await p)).toEqual({ status: 'ok', text: 'x', ...PLAIN });
     expect(w.terminated).toBe(true);
   });
 
   test('messages out of turn, of the wrong shape, or unknown are ignored (the timers decide)', async () => {
     const w = new FakeWorker();
     const { p, now } = start('x', w);
-    for (const junk of [null, 'ready', 42, [], {}, { type: 'parsed', ok: true, nodes: 3 }, { type: 'source', syntax: true }, { type: 'READY' }, { type: 'ready ' }]) w.say(junk);
+    for (const junk of [null, 'ready', 42, [], {}, PARSED, source('x'), { type: 'READY' }, { type: 'ready ' }]) w.say(junk);
     expect(now()).toBe('pending');
     w.say({ type: 'ready' });
     for (const junk of [{ type: 'parsed', ok: 'yes' }, { type: 'parsed' }, { type: 'ready' }, { type: 'highlight', plan: null }, { type: 'extras', highlight: null, sourceSyntax: true }]) w.say(junk);
@@ -229,33 +251,12 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
       [{ type: 'highlight', plan: { classes: ['hljs-keyword'], blocks: [{ len: 3, ranges: [[0, 2, 0], [1, 3, 0]] }] } }],
       [{ type: 'highlight', plan: { classes: ['hljs-a'], blocks: [{ len: 20_001, ranges: [[0, 1, 0]] }] } }],
     ];
-    for (const answers of bad) {
-      const w = happy(answers);
+    for (const said of bad) {
+      const w = happy(said);
       const { p } = start('x', w);
       await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
-      expect(await p, JSON.stringify(answers)).toEqual({ status: 'ok', doc: 'x', ...PLAIN });
+      expect(summary(await p), JSON.stringify(said)).toEqual({ status: 'ok', text: 'x', ...PLAIN });
     }
-  });
-
-  test('R102: more than 60,000 drawn nodes → too_complex, terminated; exactly 60,000 goes on; a parsed without a count is ignored', async () => {
-    const over = new FakeWorker();
-    const a = start('x', over);
-    over.say({ type: 'ready' });
-    over.say({ type: 'parsed', ok: true, nodes: NODE_BUDGET + 1 });
-    expect(await a.p).toEqual({ status: 'too_complex' });
-    expect(over.terminated).toBe(true);
-    const at = new FakeWorker();
-    const b = start('x', at);
-    at.say({ type: 'ready' });
-    at.say({ type: 'parsed', ok: true, nodes: NODE_BUDGET });
-    await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
-    expect((await b.p).status).toBe('ok');
-    const bare = new FakeWorker();
-    const c = start('x', bare);
-    bare.say({ type: 'ready' });
-    for (const junk of [{ type: 'parsed', ok: true }, { type: 'parsed', ok: true, nodes: -1 }, { type: 'parsed', ok: true, nodes: 1.5 }, { type: 'parsed', ok: true, nodes: '3' }]) bare.say(junk);
-    await vi.advanceTimersByTimeAsync(2_001);
-    expect(await c.p).toEqual({ status: 'timeout' });
   });
 
   test('late answers after the guard has settled change nothing and throw nothing', async () => {
@@ -263,7 +264,123 @@ describe('guardParse: the protocol (ready → parsed → highlight, html, source
     const { p } = start('x', w);
     await vi.advanceTimersByTimeAsync(LOAD_TIMEOUT_MS + 1);
     expect(await p).toEqual({ status: 'load_failed' });
-    expect(() => { w.onmessage?.({ data: { type: 'ready' } }); w.onmessage?.({ data: { type: 'parsed', ok: true, nodes: 3 } }); w.onerror?.({}); }).not.toThrow();
+    expect(() => { w.onmessage?.({ data: { type: 'ready' } }); w.onmessage?.({ data: PARSED }); w.onerror?.({}); }).not.toThrow();
     expect(await p).toEqual({ status: 'load_failed' });
+  });
+});
+
+describe('R111: the drawn-element budget and depth decide too_complex', () => {
+  const after = async (parsed: unknown) => {
+    const w = new FakeWorker();
+    const r = start('x', w);
+    w.say({ type: 'ready' });
+    w.say(parsed);
+    await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
+    return { r: await r.p, w };
+  };
+
+  test('more than 50,000 drawn elements, or deeper than 100 → too_complex, terminated; exactly at either goes on', async () => {
+    for (const over of [{ weight: DRAW_BUDGET + 1, depth: 2 }, { weight: 3, depth: MAX_DOC_DEPTH + 1 }]) {
+      const { r, w } = await after({ type: 'parsed', ok: true, doc: null, map: null, ...over });
+      expect(r, JSON.stringify(over)).toEqual({ status: 'too_complex' });
+      expect(w.terminated).toBe(true);
+    }
+    expect((await after({ ...PARSED, weight: DRAW_BUDGET, depth: MAX_DOC_DEPTH })).r.status).toBe('ok');
+  });
+
+  test('a parsed without a usable weight or depth is ignored (the parse timer decides)', async () => {
+    for (const junk of [{ weight: -1 }, { weight: 1.5 }, { weight: '3' }, { depth: undefined }]) {
+      expect((await after({ ...PARSED, ...junk })).r, JSON.stringify(junk)).toEqual({ status: 'timeout' });
+    }
+  });
+});
+
+describe('R109: the Worker\'s document is shape-checked before anything uses it', () => {
+  const withDoc = async (doc: unknown, map: unknown = MAP) => {
+    const r = start('x', new FakeWorker((_m, fw) => queueMicrotask(() => { fw.say({ type: 'ready' }); fw.say({ ...PARSED, doc, map }); for (const a of answers('x')) fw.say(a); })));
+    await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
+    return r.p;
+  };
+
+  test('a well-formed document is passed on as sent', async () => {
+    const r = await withDoc(DOC);
+    expect(r.status).toBe('ok');
+  });
+
+  test.each([
+    ['no document', null],
+    ['a document that is not one', 'doc'],
+    ['an attribute holding an object', { type: 'doc', content: [{ type: 'heading', attrs: { level: { valueOf: 1 } } }] }],
+    ['content that is not a list', { type: 'doc', content: { 0: { type: 'paragraph' } } }],
+    ['a node without a type', { type: 'doc', content: [{ text: 'x' }] }],
+    ['a mark without a type', { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x', marks: [{}] }] }] }],
+    ['text that is not a string', { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 1 }] }] }],
+    ['an unexpected key', { type: 'doc', content: [], __proto__x: 1 }],
+    ['more nodes than the budget', { type: 'doc', content: Array.from({ length: DRAW_BUDGET + 1 }, () => ({ type: 'hr' })) }],
+    ['deeper than 100', (() => { let n: DocJson = { type: 'text', text: 'x' }; for (let i = 0; i < 101; i++) n = { type: 'blockquote', content: [n] }; return { type: 'doc', content: [n] }; })()],
+  ])('%s → failed', async (_what, doc) => {
+    expect(await withDoc(doc)).toEqual({ status: 'failed' });
+  });
+
+  test('a malformed source map → failed', async () => {
+    for (const map of [null, { coarse: 'no', blocks: [] }, { coarse: false, blocks: [{ from: 0 }] }, { coarse: false, blocks: [{ ...MAP.blocks[0], children: 'x' }] }]) {
+      expect(await withDoc(DOC, map), JSON.stringify(map)).toEqual({ status: 'failed' });
+    }
+  });
+});
+
+describe('R112: the Source view gets syntax only for exactly the text the Worker cleared', () => {
+  const syntaxFor = async (text: string, said: unknown) => {
+    const w = new FakeWorker();
+    const r = start(text, w);
+    w.say({ type: 'ready' });
+    w.say(PARSED);
+    w.say(said);
+    await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
+    const got = await r.p;
+    return got.status === 'ok' ? got.source.syntax : null;
+  };
+
+  test('a matching length and hash → syntax; any difference → plain', async () => {
+    const text = '# hi\n';
+    expect(await syntaxFor(text, source(text))).toBe(true);
+    expect(await syntaxFor(text, { ...source(text), length: 4 })).toBe(false);
+    expect(await syntaxFor(text, { ...source(text), hash: (source(text).hash + 1) >>> 0 })).toBe(false);
+    expect(await syntaxFor(text, source(text, false))).toBe(false);
+  });
+
+  test('source #0: two byte-order marks: the page\'s text keeps the second one, and the Worker must have cleared that', async () => {
+    const text = '﻿﻿```\n' + '[]('.repeat(10) + '\n';
+    expect(sourceInput(text).text.startsWith('﻿```')).toBe(true);
+    // a Worker that cleared the text with both marks removed does not match the page's text
+    const both = '```\n' + '[]('.repeat(10) + '\n';
+    expect(await syntaxFor(text, { type: 'source', syntax: true, length: both.length, hash: fnv1a(both) })).toBe(false);
+    expect(await syntaxFor(text, source(text))).toBe(true);
+  });
+
+  test('fnv1a is FNV-1a 32 over UTF-16 code units', () => {
+    expect(fnv1a('')).toBe(0x811c9dc5);
+    expect(fnv1a('a')).toBe(0xe40c292c);
+    expect(fnv1a('foobar')).toBe(0xbf9cf968);
+  });
+});
+
+describe('R112: leaving a file stops its Worker', () => {
+  test('aborting terminates the Worker at once and answers aborted', async () => {
+    const w = new FakeWorker();
+    const ac = new AbortController();
+    const { p } = start('x', w, ac.signal);
+    w.say({ type: 'ready' });
+    ac.abort();
+    expect(await p).toEqual({ status: 'aborted' });
+    expect(w.terminated).toBe(true);
+  });
+
+  test('an already-aborted signal starts no Worker', async () => {
+    const create = vi.fn();
+    const ac = new AbortController();
+    ac.abort();
+    expect(await guardParse('x', { createWorker: create, signal: ac.signal })).toEqual({ status: 'aborted' });
+    expect(create).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
-import type { GuardedText, GuardResult } from './parse-guard';
+import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
+import { sourceInput } from './source-state';
 import type { createReviewEditor, ReviewEditor } from './renderer/editor';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -25,7 +26,13 @@ function gateway(result: OpResult<'getFileText'>) {
   return { gw, calls };
 }
 const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [] };
-const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'ok', doc: t as GuardedText, highlight: PLAN, html: [true], sourceSyntax: o.sourceSyntax ?? true }));
+/** A guard answer for `t` (tests stand in for the guard, so they may make one). */
+const okResult = (t: string, o: { sourceSyntax?: boolean; highlight?: HighlightPlan | null } = {}): GuardResult => ({
+  status: 'ok',
+  doc: { text: t, doc: { type: 'doc', content: [] }, map: { coarse: true, blocks: [] }, weight: 1, highlight: o.highlight === undefined ? PLAN : o.highlight, html: [true] } as unknown as GuardedText,
+  source: { info: sourceInput(t), syntax: o.sourceSyntax ?? true } as unknown as GuardedSource,
+});
+const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => okResult(t, o));
 const fileOk = (text: string): OpResult<'getFileText'> => ({ ok: true, data: { text, blobSha: 'c'.repeat(40), size: text.length } });
 
 function fakeEditor(): ReviewEditor & { destroyed: boolean } {
@@ -46,16 +53,16 @@ describe('DocumentView', () => {
     const createEditor = vi.fn(async (_el: HTMLElement, _o: Parameters<typeof createReviewEditor>[1]) => ed);
     await show(gw, { guard, createEditor });
     expect(calls).toEqual([{ op: 'getFileText', pr: PR, vars: { ref: OID, path: 'docs/spec.md' } }]);
-    expect(guard).toHaveBeenCalledWith('# hi\n');
+    expect(guard).toHaveBeenCalledWith('# hi\n', { signal: expect.any(AbortSignal) });
     const o = createEditor.mock.calls[0]![1];
-    expect(o).toMatchObject({ markdown: '# hi\n', theme: 'dark', highlight: PLAN, links: { owner: 'acme', repo: 'docs', headOid: OID, path: 'docs/spec.md' } });
+    expect(o).toMatchObject({ doc: { text: '# hi\n', highlight: PLAN }, theme: 'dark', links: { owner: 'acme', repo: 'docs', headOid: OID, path: 'docs/spec.md' } });
     expect(host.querySelector('[data-role="doc-body"]')).not.toBeNull();
   });
 
   test('guard runs before the editor, and the editor is destroyed when the view goes away', async () => {
     const order: string[] = [];
     const ed = fakeEditor();
-    await show(gateway(fileOk('x')).gw, { guard: async (t) => { order.push('guard'); return { status: 'ok', doc: t as GuardedText, highlight: null, html: null, sourceSyntax: true }; }, createEditor: async () => { order.push('editor'); return ed; } });
+    await show(gateway(fileOk('x')).gw, { guard: async (t) => { order.push('guard'); return okResult(t, { highlight: null }); }, createEditor: async () => { order.push('editor'); return ed; } });
     expect(order).toEqual(['guard', 'editor']);
     await act(async () => root.unmount());
     expect(ed.destroyed).toBe(true);
@@ -189,6 +196,48 @@ describe('DocumentView', () => {
     await show(gw, { guard: okGuard(), createEditor }, { path: 'a.md' });
     await show(gw, { guard: okGuard(), createEditor }, { path: 'b.md' });
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-    expect(createEditor.mock.calls.map(([, o]) => [o.markdown, o.links?.path])).toEqual([['# A\n', 'a.md'], ['# B\n', 'b.md']]);
+    expect(createEditor.mock.calls.map(([, o]) => [o.doc.text, o.links?.path])).toEqual([['# A\n', 'a.md'], ['# B\n', 'b.md']]);
+  });
+
+  test('R112 (protocol #5): switching files or unmounting stops the previous file\'s guard Worker', async () => {
+    const signals: Record<string, AbortSignal> = {};
+    const guard = vi.fn((t: string, o?: { signal?: AbortSignal }) => {
+      signals[t] = o!.signal!;
+      return new Promise<GuardResult>(() => {}); // never answers: the Worker is still parsing
+    });
+    const texts: Record<string, string> = { 'a.md': '# A\n', 'b.md': '# B\n' };
+    const gw: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { return fileOk(texts[(req.vars as { path: string }).path]!) as unknown as OpResult<N>; } };
+    await show(gw, { guard, createEditor: async () => fakeEditor() }, { path: 'a.md' });
+    expect(signals['# A\n']!.aborted).toBe(false);
+    await show(gw, { guard, createEditor: async () => fakeEditor() }, { path: 'b.md' });
+    expect(signals['# A\n']!.aborted).toBe(true);
+    expect(signals['# B\n']!.aborted).toBe(false);
+    await act(async () => root.unmount());
+    expect(signals['# B\n']!.aborted).toBe(true);
+    root = createRoot(host);
+  });
+
+  test('R112 (protocol #6): reopening a file once shown in Source builds no hidden Source view until Source is asked for', async () => {
+    const texts: Record<string, string> = { 'a.md': '# same\n', 'b.md': '# same\n' };
+    const gw: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { return fileOk(texts[(req.vars as { path: string }).path]!) as unknown as OpResult<N>; } };
+    const btn = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement;
+    const sv = () => host.querySelector('[data-role="source-view"]');
+    const deps = { guard: okGuard(), createEditor: async () => fakeEditor() };
+    await show(gw, deps, { path: 'a.md' });
+    await act(async () => { btn('Source').click(); });
+    expect(sv()).not.toBeNull();
+    await act(async () => { btn('Rendered').click(); });
+    for (const path of ['b.md', 'a.md']) {
+      await show(gw, deps, { path });
+      expect(sv(), path).toBeNull();
+    }
+  });
+
+  test('ci-lazy-e2e #0: the Worker\'s script did not load (script_failed): the app may have been updated, with Reload the page', async () => {
+    const guard = vi.fn(async (): Promise<GuardResult> => ({ status: 'script_failed' }));
+    await show(gateway(fileOk('x')).gw, { guard, createEditor: vi.fn() });
+    expect(host.textContent).toContain('may have been updated since you opened it');
+    const reload = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Reload the page');
+    expect(reload).toBeDefined();
   });
 });

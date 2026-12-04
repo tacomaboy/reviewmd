@@ -1,9 +1,13 @@
 // @vitest-environment happy-dom
 import { language, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
 import { describe, expect, test } from 'vitest';
+import type { GuardedSource } from './parse-guard';
 import { analyzeSource } from './source';
-import { sourceState } from './source-state';
+import { sourceInput, sourceState } from './source-state';
 import { createSourceEditor } from './SourceView';
+
+/** The guard's Source input for `text` (tests stand in for the guard, so they may make one). */
+const source = (text: string, syntax: boolean) => ({ info: sourceInput(text), syntax }) as unknown as GuardedSource;
 
 const make = (text: string) => sourceState(analyzeSource(text));
 
@@ -64,7 +68,7 @@ describe('createSourceEditor', () => {
     const text = '# a\n\n' + 'para [x](y) *z*\n\n'.repeat(2_000);
     const host = document.createElement('div');
     document.body.append(host);
-    const { view } = createSourceEditor(host, text, { syntax: true, theme: 'light' });
+    const { view } = createSourceEditor(host, source(text, true), { theme: 'light' });
     try {
       expect(view.state.doc.length).toBeGreaterThan(30_000);
       expect(syntaxTreeAvailable(view.state, view.state.doc.length)).toBe(true); // the parse is finished: nothing left to do on scroll
@@ -76,7 +80,7 @@ describe('createSourceEditor', () => {
 
   test('without syntax there is no tree to build', () => {
     const host = document.createElement('div');
-    const { view } = createSourceEditor(host, '# a\n', { syntax: false, theme: 'dark' });
+    const { view } = createSourceEditor(host, source('# a\n', false), { theme: 'dark' });
     expect(syntaxTree(view.state).length).toBe(0);
     view.destroy();
   });

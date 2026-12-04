@@ -16,11 +16,11 @@ test('guardParse in a browser: ordinary text is ok with a plan, a too-large file
       ini: await t('```ini\n' + 'a'.repeat(99_990) + '\n```\n'),
     };
   });
-  expect(r.ok.v).toMatchObject({ status: 'ok', sourceSyntax: true, highlight: { classes: ['hljs-keyword', 'hljs-number'] } });
+  expect(r.ok.v).toMatchObject({ status: 'ok', source: { syntax: true }, doc: { highlight: { classes: ['hljs-keyword', 'hljs-number'] } } });
   expect(r.big.v).toEqual({ status: 'too_large' });
   expect(r.big.ms).toBeLessThan(500);
   expect(['failed', 'timeout']).toContain(r.nested.v.status);
   expect(r.nested.ms).toBeLessThan(5000);
   // the sweep's single-token ini fence: never handed to the highlighter, so the Worker answers at once
-  expect(r.ini.v).toMatchObject({ status: 'ok', highlight: { blocks: [null] } });
+  expect(r.ini.v).toMatchObject({ status: 'ok', doc: { highlight: { blocks: [null] } } });
 });

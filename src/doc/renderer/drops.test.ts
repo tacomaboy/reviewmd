@@ -4,9 +4,9 @@
 // and fragment handling that only Markdown links get.
 import { NodeType, Schema } from '@milkdown/kit/prose/model';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { buildHighlightPlan, coversText, htmlClearance, parseChecked } from '../guard-work';
-import type { GuardedText } from '../parse-guard';
+import { coversText, parseChecked } from '../guard-work';
 import { parseMdast } from '../source';
+import { guarded } from '../test-support/inprocess-worker';
 import { createReviewEditor, type ReviewEditor } from './editor';
 import { createDocParser } from './schema';
 
@@ -14,12 +14,11 @@ const opened: ReviewEditor[] = [];
 afterEach(() => { opened.splice(0).forEach((e) => e.destroy()); document.body.replaceChildren(); vi.restoreAllMocks(); });
 
 async function open(md: string) {
-  const parsed = parseChecked(await createDocParser(), md);
-  if (!parsed.ok) throw new Error('did not parse');
+  const g = await guarded(md);
   const el = document.createElement('div');
   document.body.append(el);
   const links = { owner: 'acme', repo: 'docs', headOid: 'b'.repeat(40), path: 'docs/guide.md' };
-  const ed = await createReviewEditor(el, { markdown: md as GuardedText, theme: 'light', mermaid: { render: async () => 'error' }, highlight: buildHighlightPlan(parsed.doc), html: htmlClearance(parsed.doc), links });
+  const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: { render: async () => 'error' }, links });
   opened.push(ed);
   return { el, ed };
 }
@@ -51,8 +50,8 @@ describe('an alert marker must be the whole first line (R106)', () => {
     expect(el.querySelector('blockquote')!.textContent).toMatch(/\[!(IMPORTANT|WARNING|NOTE|TIP)\].*ZQ4/);
   });
 
+  // R113 (drops #6): a marker with nothing after it is a plain quote on GitHub (no-false-refusals.test.ts).
   test.each([
-    ['alone', '> [!NOTE]\n'],
     ['then text', '> [!NOTE]\n> careful\n'],
     ['then emphasis', '> [!CAUTION]\n> **careful**\n'],
     ['with trailing spaces', '> [!TIP]   \n> careful\n'],

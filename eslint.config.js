@@ -4,8 +4,9 @@ import tseslint from 'typescript-eslint';
 // N5: GuardedText (text that has been through the parse guard, R95) is made only by src/doc/parse-guard.ts. Tests stand in
 // for the guard, so they may cast.
 const GUARDED_TEXT = [
-  { selector: "TSAsExpression[typeAnnotation.typeName.name='GuardedText']", message: 'Only parse-guard.ts makes GuardedText (R95): pass the result of guardParse along instead.' },
-  { selector: "TSTypeAssertion[typeAnnotation.typeName.name='GuardedText']", message: 'Only parse-guard.ts makes GuardedText (R95): pass the result of guardParse along instead.' },
+  // R112: the Source view's GuardedSource likewise.
+  { selector: "TSAsExpression[typeAnnotation.typeName.name=/^(GuardedText|GuardedSource)$/]", message: 'Only parse-guard.ts makes GuardedText or GuardedSource (R95, R112): pass the result of guardParse along instead.' },
+  { selector: "TSTypeAssertion[typeAnnotation.typeName.name=/^(GuardedText|GuardedSource)$/]", message: 'Only parse-guard.ts makes GuardedText or GuardedSource (R95, R112): pass the result of guardParse along instead.' },
 ];
 
 // Renderers build DOM nodes or editor decorations, never HTML strings (spec 8.6). Reading innerHTML is fine; writing, or

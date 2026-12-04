@@ -4,21 +4,19 @@
 import { DecorationSet } from '@milkdown/kit/prose/view';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { HighlightPlan } from '../guard-protocol';
-import { buildHighlightPlan, parseChecked } from '../guard-work';
 import type { GuardedText } from '../parse-guard';
+import { guarded } from '../test-support/inprocess-worker';
 import { createReviewEditor, type ReviewEditor } from './editor';
-import { createDocParser } from './schema';
 
 const opened: ReviewEditor[] = [];
 afterEach(() => { opened.splice(0).forEach((e) => e.destroy()); document.body.replaceChildren(); vi.restoreAllMocks(); });
 
 async function open(md: string, plan?: HighlightPlan | null) {
-  const parsed = parseChecked(await createDocParser(), md);
-  if (!parsed.ok) throw new Error('did not parse');
-  const highlight = plan === undefined ? buildHighlightPlan(parsed.doc) : plan;
+  const g = await guarded(md);
+  const doc = plan === undefined ? g.doc : ({ ...g.doc, highlight: plan } as GuardedText);
   const el = document.createElement('div');
   document.body.append(el);
-  const ed = await createReviewEditor(el, { markdown: md as GuardedText, theme: 'light', mermaid: { render: async () => 'error' }, highlight });
+  const ed = await createReviewEditor(el, { doc, theme: 'light', mermaid: { render: async () => 'error' } });
   opened.push(ed);
   return { el, ed };
 }
@@ -66,8 +64,13 @@ describe('one linear build (R101)', () => {
     expect(ed.doc.child(0).attrs.id).toBe('a');
     expect(ed.doc.child(1).attrs.id).toBe('a-1');
     expect(ed.doc.child(2).attrs.id).toBe('a-1-1');
-    expect(Array.from(el.querySelectorAll('h1')).map((h) => h.id)).toEqual(['user-content-a', 'user-content-a-1', 'user-content-a-1-1', 'user-content-q', 'user-content-n', '']);
+    expect(Array.from(el.querySelectorAll('h1')).map((h) => h.id)).toEqual(['user-content-a', 'user-content-a-1', 'user-content-a-1-1', 'user-content-q', 'user-content-n', 'user-content-in-a-list']);
     expect(new Set(Array.from(el.querySelectorAll('[id]')).map((x) => x.id)).size).toBe(el.querySelectorAll('[id]').length);
+  });
+
+  test('build-marks #2: headings inside list items count toward numbering as on GitHub, and get their ids', async () => {
+    const { el } = await open('# b\n\n1. # b\n\n# b\n\n- # In list\n\n# In list\n');
+    expect(Array.from(el.querySelectorAll('h1')).map((h) => h.id)).toEqual(['user-content-b', 'user-content-b-1', 'user-content-b-2', 'user-content-in-list', 'user-content-in-list-1']);
   });
 
   test('a fragment link finds its heading through the ids (GitHub numbering, -2 after a literal -1)', async () => {

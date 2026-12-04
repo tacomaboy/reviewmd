@@ -1,10 +1,14 @@
 import { NodeType } from '@milkdown/kit/prose/model';
 import { describe, expect, test, vi } from 'vitest';
 import {
-  checkHighlightPlan, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_ELEMENTS,
-  HTML_WORKER_BUDGET_MS, NODE_BUDGET, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan,
+  checkHighlightPlan, DRAW_BUDGET, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES,
+  HTML_WORKER_BUDGET_MS, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan,
 } from './guard-protocol';
-import { buildHighlightPlan, countNodes, htmlClearance, parseChecked, sourceSyntaxCleared } from './guard-work';
+import { buildHighlightPlan, drawnWeight, htmlClearance as clearance, parseChecked, sourceSyntaxCleared as clearedInfo } from './guard-work';
+import { analyzeSource } from './source';
+
+const htmlClearance = (doc: Parameters<typeof clearance>[0], now?: () => number) => clearance(doc, { now }).cleared;
+const sourceSyntaxCleared = (text: string, now?: () => number) => clearedInfo(analyzeSource(text), now);
 import { createDocParser } from './renderer/schema';
 
 const fence = (lang: string, body: string) => '```' + lang + '\n' + body + '\n```\n';
@@ -73,25 +77,25 @@ describe('the Worker side of the parse guard', () => {
   });
 });
 
-// R101/R102: what the page will draw is bounded. The Worker counts the nodes (text nodes included, plus the extra text
-// nodes highlight marks split code into) and stops highlighting before 30,000 ranges or 60,000 drawn nodes.
-describe('node and range budgets (R101, R102)', () => {
+// R101/R111: what the page will draw is bounded. The Worker counts the drawn elements (text nodes included, plus the
+// spans and extra text nodes highlight marks add) and stops highlighting before 30,000 ranges or 50,000 drawn elements.
+describe('drawn-element and range budgets (R101, R111)', () => {
   const splitsPair = (s: string, i: number) => i > 0 && i < s.length && /[\uD800-\uDBFF]/.test(s[i - 1]!) && /[\uDC00-\uDFFF]/.test(s[i]!);
   const ranges = (plan: HighlightPlan) => plan.blocks.reduce((n, b) => n + (b?.ranges.length ?? 0), 0);
 
   test('the budgets are the agreed ones', () => {
-    expect(NODE_BUDGET).toBe(60_000);
+    expect(DRAW_BUDGET).toBe(50_000);
     expect(HIGHLIGHT_MAX_RANGES).toBe(30_000);
   });
 
-  test('countNodes counts every node the page draws, text nodes included', async () => {
-    // doc, heading, "a", paragraph, "para ", "em", hr
-    expect(countNodes(await parse('# a\n\npara *em*\n\n---\n'))).toBe(7);
+  test('drawnWeight counts every element and text node the page draws', async () => {
+    // doc, h1, "a", p, "para ", em, "em" inside it, hr
+    expect(drawnWeight(await parse('# a\n\npara *em*\n\n---\n')).weight).toBe(8);
   });
 
-  test('parseChecked reports the node count', async () => {
+  test('parseChecked reports the weight', async () => {
     const r = parseChecked(await createDocParser(), '# a\n\nb\n');
-    expect(r.ok && r.nodes).toBe(5);
+    expect(r.ok && r.weight).toBe(5);
   });
 
   test('a range boundary never falls inside a surrogate pair (perl and an emoji)', async () => {
@@ -113,11 +117,11 @@ describe('node and range budgets (R101, R102)', () => {
     expect(plan.blocks[4]).toBeNull();
   });
 
-  test('highlighting stops before the drawn nodes would pass 60,000', async () => {
+  test('highlighting stops before the drawn elements would pass 50,000', async () => {
     const small = await parse('a\n\n'.repeat(10) + fence('json', '1,1,1,1,1,1,1,1,1,1'));
     expect(buildHighlightPlan(small).blocks[0]).not.toBeNull();
-    const near = await parse('a\n\n'.repeat(29_995) + fence('json', '1,1,1,1,1,1,1,1,1,1'));
-    expect(countNodes(near)).toBe(1 + 29_995 * 2 + 2); // doc, paragraphs and their text, the code block and its text
+    const near = await parse('a\n\n'.repeat(24_995) + fence('json', '1,1,1,1,1,1,1,1,1,1'));
+    expect(drawnWeight(near).weight).toBe(1 + 24_995 * 2 + 3); // doc, paragraphs and their text, the code block (pre, code) and its text
     expect(buildHighlightPlan(near).blocks[0]).toBeNull();
   });
 });
@@ -129,7 +133,7 @@ describe('HTML previews are cleared in the Worker by parse5 (R103)', () => {
   const html = async (block: string) => htmlClearance(await parse(block.trim() + '\n'));
 
   test('the limits are the agreed ones', () => {
-    expect([HTML_MAX_ELEMENTS, HTML_MAX_DEPTH, HTML_MAX_ATTRS, HTML_WORKER_BUDGET_MS]).toEqual([2000, 64, 64, 300]);
+    expect([HTML_MAX_NODES, HTML_MAX_DEPTH, HTML_MAX_ATTRS, HTML_WORKER_BUDGET_MS]).toEqual([2000, 64, 64, 300]);
   });
 
   test('one answer per HTML block, in document order, nested blocks included; inline HTML is not a block', async () => {
@@ -137,14 +141,15 @@ describe('HTML previews are cleared in the Worker by parse5 (R103)', () => {
     expect(htmlClearance(doc)).toEqual([true, true, true, false]);
   });
 
-  test('64 attributes, 64 levels and 2,000 elements are fine; one more of any is not', async () => {
+  test('64 attributes, 64 levels and 2,000 nodes are fine; one more of any is not', async () => {
     expect(await html('<div ' + attrs(64) + '>x</div>')).toEqual([true]);
     expect(await html('<div ' + attrs(65) + '>x</div>')).toEqual([false]);
     // html, body and the block's own elements: 62 divs is depth 64
     expect(await html('<div>'.repeat(62) + 'x')).toEqual([true]);
     expect(await html('<div>'.repeat(63) + 'x')).toEqual([false]);
-    expect(await html('<p>' + '<i>x</i>'.repeat(1996))).toEqual([true]);
-    expect(await html('<p>' + '<i>x</i>'.repeat(1997))).toEqual([false]);
+    // R110: html, head, body and p, then an element and its text per <i>x</i>
+    expect(await html('<p>' + '<i>x</i>'.repeat(998))).toEqual([true]);
+    expect(await html('<p>' + '<i>x</i>'.repeat(999))).toEqual([false]);
   });
 
   test('the sweep inputs are refused, each quickly', async () => {
@@ -169,7 +174,7 @@ describe('HTML previews are cleared in the Worker by parse5 (R103)', () => {
   });
 
   test('an unterminated quote is read as the HTML standard reads it: the tag never ends, so no element (and no attribute) is built', async () => {
-    const block = '<div a="' + '<div ' + Array.from({ length: 9_000 }, (_, i) => 'x' + i).join(' ') + '>';
+    const block = '<div a="' + '<div ' + Array.from({ length: 2_000 }, (_, i) => 'x' + i).join(' ') + '>'; // under the 20,000-character cap
     const t0 = performance.now();
     expect(await html(block)).toEqual([true]);
     expect(performance.now() - t0).toBeLessThan(1_000);

@@ -1,19 +1,17 @@
-// The read-only document editor: Milkdown's parser and ProseMirror's view, with ReviewMD's schema (schema.ts) and node
-// views (nodes/*). Not editable in M1. Every piece of text reaches the page through the schema or through DOM calls;
-// there is no HTML string anywhere on this path (spec 8.6).
-import { createTimer, type MilkdownPlugin } from '@milkdown/kit/ctx';
-import {
-  defaultValueCtx, Editor, editorStateTimerCtx, editorViewCtx, editorViewOptionsCtx, parserCtx, ParserReady, rootCtx, SchemaReady, schemaCtx,
-} from '@milkdown/kit/core';
-import type { Node as PmNode } from '@milkdown/kit/prose/model';
+// The read-only document editor: ProseMirror's view over the document the parse Worker built (R109), with ReviewMD's
+// schema (schema.ts) and node views (nodes/*). The page never parses Markdown: Milkdown materializes the Worker's JSON
+// with Node.fromJSON, and doc.check() (every attribute validator, every content and mark rule) runs before anything is
+// drawn. Not editable in M1. Every piece of text reaches the page through the schema or through DOM calls; there is no
+// HTML string anywhere on this path (spec 8.6).
+import { defaultValueCtx, Editor, editorStateOptionsCtx, editorViewCtx, editorViewOptionsCtx, rootCtx } from '@milkdown/kit/core';
+import { Node as PmNode } from '@milkdown/kit/prose/model';
 import { Plugin, PluginKey } from '@milkdown/kit/prose/state';
 import { type DecorationSet, DecorationSet as Decorations, type EditorView } from '@milkdown/kit/prose/view';
 import { $prose, $view } from '@milkdown/kit/utils';
-import type { HighlightPlan } from '../guard-protocol';
 import type { LinkContext } from '../links';
 import type { GuardedText } from '../parse-guard';
-import { analyzeSource, parseMdast } from '../source';
-import { buildSourceMap, type SourceMap } from '../sourcemap';
+import { analyzeSource } from '../source';
+import type { SourceMap } from '../sourcemap';
 import { htmlBlocksOf } from '../code-blocks';
 import { buildDocument, type BuiltDocument } from './build';
 import { alertView } from './nodes/alert';
@@ -24,8 +22,8 @@ import { imageView } from './nodes/image';
 import { linkView, markdownFragmentLinks } from './nodes/link';
 import { type MermaidRenderer, mermaidView } from './nodes/mermaid';
 import {
-  alertSchema, customNodes, DROPPED_CONTENT, frontMatterSchema, hljsMarkSchema, hljsOnlyInCode, htmlBlockSchema, mathBlockSchema, mermaidSchema, readOnlyCommonmark,
-  readOnlyGfm, reviewRemark, safeImageSchema, safeLinkSchema, trackDrops,
+  alertSchema, customNodes, frontMatterSchema, hljsMarkSchema, hljsOnlyInCode, htmlBlockSchema, mathBlockSchema, mermaidSchema, readOnlyCommonmark,
+  readOnlyGfm, reviewRemark, safeImageSchema, safeLinkSchema,
 } from './schema';
 import { codeBlockSchema } from '@milkdown/kit/preset/commonmark';
 
@@ -42,20 +40,22 @@ export type ReviewEditor = {
 };
 
 export type ReviewEditorOptions = {
-  /** The file's text, as the parse guard handed it over (R95): nothing else can build the editor. */
-  markdown: GuardedText;
+  /**
+   * The document as the parse guard handed it over (R95, R109): the Worker's document, its source map, the highlighting
+   * plan (checked against this document, caps included; if it does not fit, code stays plain) and which raw HTML blocks
+   * were cleared for preview (anything that does not match the document's blocks previews nothing). Nothing else can
+   * build the editor.
+   */
+  doc: GuardedText;
   /** The theme when the editor is built. Later theme changes are CSS only; nothing is rebuilt (R96). */
   theme: 'light' | 'dark';
-  /** The parse Worker's highlighting plan. It is checked against this document, caps included; if it does not fit, code stays plain. */
-  highlight?: HighlightPlan | null;
-  /** R103: which raw HTML blocks the parse Worker cleared for preview, in document order. Anything that does not match the document's blocks previews nothing. */
-  html?: boolean[] | null;
   mermaid: MermaidRenderer;
   /** Where relative links go: the file on GitHub at the PR's head commit. Without it, relative links are plain text. */
   links?: LinkContext;
 };
 
 const decorationsKey = new PluginKey<DecorationSet>('rmd-decorations');
+const DOCUMENT_REFUSED = 'The document could not be built';
 
 /** Clicking `[x](#some-heading)` scrolls to that heading; it never changes the address bar. */
 function scrollToFragment(view: EditorView, headings: ReadonlyMap<string, number>, fragment: string): void {
@@ -79,8 +79,6 @@ function followFragment(view: EditorView, headings: ReadonlyMap<string, number>,
   return true;
 }
 
-const Built = createTimer('ReviewMdDocumentBuilt');
-
 /** The raw HTML blocks the Worker cleared (R103), matched up by walking the document as the Worker did; none if the counts differ. */
 function previewableBlocks(doc: PmNode, cleared: boolean[] | null | undefined): WeakSet<PmNode> {
   const out = new WeakSet<PmNode>();
@@ -91,26 +89,12 @@ function previewableBlocks(doc: PmNode, cleared: boolean[] | null | undefined): 
 }
 
 export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions): Promise<ReviewEditor> {
-  const info = analyzeSource(o.markdown);
-  // R101: the parsed document is finished (highlight marks, heading ids) in one linear pass before the view exists.
+  const guarded = o.doc;
+  // R101: the Worker's document is finished (highlight marks, heading ids) in one linear pass before the view exists.
   let built: BuiltDocument | null = null;
+  let refused: unknown = null;
   let previewable = new WeakSet<PmNode>();
   const headings = () => built?.headings ?? new Map<string, number>();
-  const buildOnce: MilkdownPlugin = (ctx) => {
-    ctx.record(Built);
-    ctx.update(editorStateTimerCtx, (timers) => [...timers, Built]);
-    return async () => {
-      await ctx.wait(ParserReady);
-      const parse = ctx.get(parserCtx);
-      ctx.set(parserCtx, ((markdown: string) => {
-        built = buildDocument(parse(markdown), o.highlight);
-        previewable = previewableBlocks(built.doc, o.html);
-        return built.doc;
-      }) as typeof parse);
-      ctx.done(Built);
-      return () => { ctx.clearTimer(Built); };
-    };
-  };
   const decorations = $prose(() => new Plugin<DecorationSet>({
     key: decorationsKey,
     state: {
@@ -129,14 +113,6 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
     },
   }));
 
-  // R98: count the nodes Milkdown cannot create while it builds this document. Installed as soon as the schema exists,
-  // which is before the editor parses its text.
-  let drops: ReturnType<typeof trackDrops> | null = null;
-  const dropGuard: MilkdownPlugin = (ctx) => async () => {
-    await ctx.wait(SchemaReady);
-    drops = trackDrops(ctx.get(schemaCtx));
-  };
-
   const views = [
     $view(frontMatterSchema.node, () => frontMatterView),
     $view(htmlBlockSchema.node, () => htmlBlockView(o.links, (node) => previewable.has(node))),
@@ -151,34 +127,50 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
   const editor = Editor.make()
     .config((ctx) => {
       ctx.set(rootCtx, el);
-      ctx.set(defaultValueCtx, info.text);
+      // R109: Milkdown's Markdown parser never runs. Its default value is an empty JSON document, which the state
+      // options below replace with the Worker's document, materialized with Node.fromJSON and checked by the schema.
+      ctx.set(defaultValueCtx, { type: 'json', value: { type: 'doc', content: [] } });
+      ctx.update(editorStateOptionsCtx, (prev) => (options) => {
+        const base = prev(options);
+        try {
+          const doc = PmNode.fromJSON(base.schema!, guarded.doc);
+          // Every attribute validator, content rule and mark rule of the schema: a document it refuses is never drawn.
+          doc.check();
+          built = buildDocument(doc, guarded.highlight);
+          previewable = previewableBlocks(built.doc, guarded.html);
+          return { ...base, doc: built.doc };
+        } catch (e) {
+          refused = e; // thrown once the editor exists (a throw here would leave Milkdown waiting forever)
+          return base;
+        }
+      });
       ctx.update(editorViewOptionsCtx, (prev) => ({ ...prev, editable: () => false }));
     })
-    .use(dropGuard)
     .use(reviewRemark)
     .use(readOnlyCommonmark)
     .use(readOnlyGfm)
     .use(customNodes)
     .use(hljsMarkSchema)
     .use(hljsOnlyInCode)
-    .use(buildOnce)
     .use(views)
     .use(decorations);
-  await editor.create();
-  const tracked = drops as ReturnType<typeof trackDrops> | null;
-  if (tracked === null || tracked.count() > 0) {
-    // Fail closed: a document missing part of its content is not shown (DocumentView offers the source instead).
-    await editor.destroy(true);
+  let failed: unknown = null;
+  try {
+    await editor.create();
+  } catch (e) {
+    failed = e;
+  }
+  if (failed !== null || refused !== null || built === null) {
+    // Fail closed: a document the schema refuses is not shown (DocumentView offers the source instead).
+    await editor.destroy(true).catch(() => {});
     el.replaceChildren();
-    throw new Error(DROPPED_CONTENT);
+    throw failed ?? refused ?? new Error(DOCUMENT_REFUSED);
   }
 
   const view = editor.action((ctx) => ctx.get(editorViewCtx));
   const doc = view.state.doc;
-  // The source map re-parses the text (linear, but not free): let the page breathe between drawing and that pass, so the
-  // two never add up to one long main-thread task (R96, hostile-input.spec.ts).
-  await new Promise((r) => setTimeout(r, 0));
-  const sourceMap = buildSourceMap(info, parseMdast(info.text), doc);
+  // The Worker's source map over the same document (marks and ids do not move positions), with the page's own line table.
+  const sourceMap: SourceMap = { coarse: guarded.map.coarse, blocks: guarded.map.blocks, info: analyzeSource(guarded.text) };
   return {
     view,
     doc,

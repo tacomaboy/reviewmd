@@ -4,8 +4,17 @@
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { EditorState, type Extension } from '@codemirror/state';
 import { EditorView, gutter, lineNumbers } from '@codemirror/view';
-import type { SourceInfo } from './source';
+import { analyzeSource, type SourceInfo } from './source';
 import { sourceMarkdown } from './source-language';
+
+/**
+ * R112: the exact input the Source view holds for a file's text, made the same way on both sides: the page builds its
+ * CodeMirror state from this, and the parse Worker clears syntax on this, from the same raw text (one byte-order mark
+ * dropped, as GitHub does; a second one stays in the text). The line separator follows from the text (sourceState).
+ */
+export function sourceInput(raw: string): SourceInfo {
+  return analyzeSource(raw);
+}
 
 export type SourceStateOptions = {
   /** Markdown syntax (the Lezer parser) only when the parse Worker finished it in time on this state (R105); otherwise plain text. */

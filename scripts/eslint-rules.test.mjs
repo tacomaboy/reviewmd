@@ -96,6 +96,16 @@ describe('GuardedText is minted only by the parse guard (N5)', () => {
     }
   });
 
+  test('R112: the Source view\'s GuardedSource is minted only by the parse guard too', async () => {
+    for (const code of ['const t = s as GuardedSource;', 'const t = s as unknown as GuardedSource;', 'const t = <GuardedSource>s;']) {
+      for (const file of ['src/doc/x.ts', 'src/doc/renderer/x.ts', 'src/pr/x.ts']) {
+        const m = await messages(code, file);
+        expect(m.some((x) => /no-restricted-syntax/.test(x) && /GuardedSource|GuardedText/.test(x)), `${file} ${code}: ${m.join(' | ')}`).toBe(true);
+      }
+    }
+    expect((await messages('const t = s as GuardedSource;', 'src/doc/parse-guard.ts')).filter((x) => /Guarded/.test(x))).toEqual([]);
+  });
+
   test('the src/doc sink rules still apply alongside it', async () => {
     const m = await messages('el.innerHTML = x;', 'src/doc/parse-guard.ts');
     expect(m.some((x) => /no-restricted-syntax/.test(x))).toBe(true);
