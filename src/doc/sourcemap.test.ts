@@ -91,8 +91,9 @@ describe('buildSourceMap', () => {
         expect(b.startLine, f).toBeGreaterThanOrEqual(1);
       });
     }
-    // 20 loses its link definitions in the editor (Milkdown drops them); 21 is CR-only. A third coarse file is a regression.
-    expect(coarse).toEqual(['20-mixed-everything.md', '21-cr-only.md']);
+    // 20 and 26 (Keep a Changelog's version links) lose their link definitions in the editor (Milkdown drops them); 21 is
+    // CR-only. Any other coarse file is a regression.
+    expect(coarse).toEqual(['20-mixed-everything.md', '21-cr-only.md', '26-changelog-keepachangelog.md']);
   });
 
   test('the kitchen sink without link definitions maps block for block (setext headings, nested quote, image, rules)', () => {

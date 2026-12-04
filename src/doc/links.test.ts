@@ -63,6 +63,14 @@ describe('headingSlugs', () => {
     const many = headingSlugs([...Array.from({ length: 50 }, (_, i) => 'x-' + (i + 1)), ...Array(60).fill('x')]);
     expect(new Set(many).size).toBe(many.length);
   });
+  test('build-marks #1: github-slugger\'s characters: letters (Alphabetic), marks, decimal digits, connector punctuation and joiners are kept; nothing else', () => {
+    expect(headingSlugs(['m² area', 'CO₂ levels', '½ cup', '① step'])).toEqual(['m-area', 'co-levels', '-cup', '-step']);
+    expect(headingSlugs(['a‿b', 'a＿b', 'snake_case'])).toEqual(['a‿b', 'a＿b', 'snake_case']);
+    expect(headingSlugs(['می‌خواهم', 'क्‍ष', 'a‍b'])).toEqual(['می‌خواهم', 'क्‍ष', 'a‍b']);
+    expect(headingSlugs(['👨‍👩‍👧 family'])).toEqual(['‍‍-family']);
+    expect(headingSlugs(['ⓐ circled', 'Ⓐ'])).toEqual(['ⓐ-circled', 'ⓐ']);
+  });
+
   test('GitHub-style: lower case, punctuation dropped, spaces to hyphens, repeats numbered', () => {
     expect(headingSlugs(['Hello, World!', 'Hello, World!', 'A  B', '日本語', 'What is `code`?'])).toEqual(['hello-world', 'hello-world-1', 'a--b', '日本語', 'what-is-code']);
   });

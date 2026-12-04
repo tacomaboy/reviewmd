@@ -13,9 +13,6 @@ export type BuiltDocument = {
   headings: Map<string, number>;
 };
 
-// Headings get ids at the top level and inside block quotes and alerts, as before (nested-heading targets are deferred).
-const ID_CONTAINERS = new Set(['doc', 'blockquote', 'alert']);
-
 /**
  * Applies the parse Worker's highlighting plan (checked first against this document's own code blocks, with every cap
  * re-applied; if anything does not fit, no code is highlighted) and gives headings their ids. Linear in the document.
@@ -49,22 +46,21 @@ export function buildDocument(parsed: PmNode, plan: HighlightPlan | null | undef
     return node.type.create(node.attrs, Fragment.fromArray(parts), node.marks);
   };
 
-  const visit = (node: PmNode, pos: number, ids: boolean): PmNode => {
+  // build-marks #2: every heading, wherever it is (list items included), counts toward GitHub's numbering and gets its id.
+  const visit = (node: PmNode, pos: number): PmNode => {
     const name = node.type.name;
     if (name === 'code_block') return highlighted(node);
     if (name === 'heading') {
-      if (!ids) return node;
       const s = slug(node.textContent);
       headings.set(s, pos);
       return node.type.create({ ...node.attrs, id: s }, node.content, node.marks);
     }
     if (node.isTextblock || node.isLeaf) return node;
-    const childIds = ids && ID_CONTAINERS.has(name);
     const kids: PmNode[] = [];
     let changed = false;
     let at = name === 'doc' ? 0 : pos + 1;
     node.forEach((child) => {
-      const next = visit(child, at, childIds);
+      const next = visit(child, at);
       if (next !== child) changed = true;
       kids.push(next);
       at += child.nodeSize;
@@ -72,5 +68,5 @@ export function buildDocument(parsed: PmNode, plan: HighlightPlan | null | undef
     return changed ? node.copy(Fragment.fromArray(kids)) : node;
   };
 
-  return { doc: visit(parsed, -1, true), headings };
+  return { doc: visit(parsed, -1), headings };
 }

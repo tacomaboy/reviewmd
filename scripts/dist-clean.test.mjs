@@ -118,6 +118,30 @@ export function workerSites(js) {
   return sites;
 }
 
+/**
+ * ci-lazy-e2e #1: every mention of the Worker or SharedWorker constructor's name, as code or in a string (`self["Worker"]`),
+ * however it is used: an alias in any position (destructuring, `extends`, an array) is a mention too. The build must
+ * have exactly one, the parse Worker's construction.
+ */
+export function workerTokens(js) {
+  return [...js.matchAll(/(?<![\w$])(?:Shared)?Worker(?![\w$])/g)].length;
+}
+
+/**
+ * ci-lazy-e2e #1: true when the file's one Worker construction is `new Worker(F(V), {type: 'module'})`, where V is assigned
+ * the /assets/parse-worker-….js address and F is a function that goes through a Trusted Types policy's createScriptURL.
+ */
+export function parseWorkerSite(js) {
+  const sites = workerSites(js);
+  if (sites.length !== 1 || sites[0].kind !== 'new') return false;
+  const m = /^\(\s*([\w$]+)\s*\(\s*([\w$]+)\s*\)\s*,\s*\{\s*type\s*:\s*["'`]module["'`]\s*\}\s*\)$/.exec(sites[0].arg);
+  if (!m) return false;
+  const esc = (n) => n.replace(/\$/g, '\\$');
+  const url = new RegExp(`(?:^|[^\\w$.])${esc(m[2])}\\s*=\\s*["'\`]/assets/parse-worker-[\\w-]+\\.js["'\`]`);
+  const policy = new RegExp(`function\\s+${esc(m[1])}\\s*\\([^)]*\\)\\s*\\{[^}]*createPolicy\\([^}]*createScriptURL`);
+  return url.test(js) && policy.test(js);
+}
+
 const BLOBBY = /\b(?:blob|data):|createObjectURL/i;
 
 /**
@@ -208,6 +232,46 @@ describe('eagerChunksFrom (the entry and everything it loads eagerly)', () => {
   test('a dynamic import is not eager', () => {
     expect(eager(html, 'const v=()=>import("./DocumentView-x.js");')).toEqual(['index.js']);
   });
+
+  // ci-lazy-e2e #1: the eager-load forms the scan did not follow.
+  test.each([
+    ['<link rel=preload as=script>', '<link rel="preload" as="script" href="/assets/DocumentView-x.js">'],
+    ['<link rel=prefetch>', '<link rel=prefetch href=/assets/DocumentView-x.js>'],
+    ['a multi-token rel', '<link rel="preload modulepreload" href="/assets/DocumentView-x.js">'],
+    ['a full-URL modulepreload', '<link rel="modulepreload" href="https://app.example/assets/DocumentView-x.js">'],
+    ['a full-URL script', '<script type="module" src="https://app.example/assets/DocumentView-x.js"></script>'],
+  ])('follows %s in index.html', (_name, tag) => expect(eager(html + tag, '')).toContain('DocumentView-x.js'));
+
+  test.each([
+    ['a comment between import and the specifier', 'import/*x*/"./DocumentView-x.js";'],
+    ['a comment between from and the specifier', 'import{a}from/*x*/"./DocumentView-x.js";'],
+    ['an absolute /assets/ specifier', 'import"/assets/DocumentView-x.js";'],
+  ])('follows %s', (_name, entry) => expect(eager(html, entry)).toContain('DocumentView-x.js'));
+});
+
+// ci-lazy-e2e #1: aliases that kept the "exactly one Worker" count at one. The build must name Worker (or SharedWorker)
+// exactly once, at a construction that takes the policy-wrapped /assets/parse-worker address.
+describe('workerTokens and parseWorkerSite (the single-Worker check)', () => {
+  const REAL = 'var x=`/assets/parse-worker-Byqr4Y_w.js`,S=`reviewmd-worker`;function ne(e){let t=globalThis.trustedTypes;return t===void 0?T(e):(te??=t.createPolicy(S,{createScriptURL:T}),te.createScriptURL(e))}var _e=()=>new Worker(ne(x),{type:`module`});';
+  test('the real shape: one token, and the construction takes the policy-wrapped /assets/parse-worker address', () => {
+    expect(workerTokens(REAL)).toBe(1);
+    expect(parseWorkerSite(REAL)).toBe(true);
+  });
+
+  test.each([
+    ['class extends Worker', 'class W extends Worker{};new W(URL.createObjectURL(b))'],
+    ['destructured from globalThis', 'const{Worker:W}=globalThis;new W(u)'],
+    ['bracket alias', 'const W=self["Worker"];new W(u)'],
+    ['array alias', 'const[W]=[Worker];new W(u)'],
+    ['SharedWorker', 'const s=SharedWorker'],
+  ])('%s adds a Worker token', (_name, js) => expect(workerTokens(REAL + js)).toBeGreaterThan(1));
+
+  test.each([
+    ['a blob: address', 'var _e=()=>new Worker(URL.createObjectURL(b),{type:`module`});'],
+    ['an address that is not the policy-wrapped parse Worker', 'var x=`/assets/parse-worker-a.js`;var _e=()=>new Worker(x,{type:`module`});'],
+    ['a wrapper that is not the policy', 'var x=`/assets/parse-worker-a.js`;function ne(e){return e}var _e=()=>new Worker(ne(x),{type:`module`});'],
+    ['a classic Worker', 'var x=`/assets/parse-worker-a.js`;function ne(e){return t.createPolicy(S,{createScriptURL:T}).createScriptURL(e)}var _e=()=>new Worker(ne(x));'],
+  ])('refuses %s', (_name, js) => expect(parseWorkerSite(js)).toBe(false));
 });
 
 // N4: in CI this suite runs after `npm run build` and fails, rather than skips, if dist/ is missing.
@@ -246,11 +310,20 @@ describe('dist/ ships the parse Worker as an /assets/ module', () => {
 
   distTest(built)('N4: the whole build constructs exactly one Worker: the parse Worker, in the document view chunk', () => {
     const sites = [];
+    let tokens = 0;
+    let site = '';
     for (const f of files(join(DIST, 'client'))) {
-      if (f.endsWith('.js')) for (const site of workerSites(readFileSync(f, 'utf8'))) sites.push(`${f.split(/[\\/]/).pop()} ${site.kind}`);
+      if (!f.endsWith('.js')) continue;
+      const js = readFileSync(f, 'utf8');
+      for (const s of workerSites(js)) sites.push(`${f.split(/[\\/]/).pop()} ${s.kind}`);
+      tokens += workerTokens(js);
+      if (workerTokens(js) > 0) site = js;
     }
     expect(sites).toHaveLength(1);
     expect(sites[0]).toMatch(/^DocumentView-[\w-]+\.js new$/);
+    // ci-lazy-e2e #1: no alias of the constructor anywhere, and the one construction is the policy-wrapped parse Worker.
+    expect(tokens).toBe(1);
+    expect(parseWorkerSite(site)).toBe(true);
   });
 });
 
@@ -261,21 +334,28 @@ const VIEW_MARKERS = { Milkdown: 'MILKDOWN', ProseMirror: 'ProseMirror', CodeMir
 const HIGHLIGHTER_MARKERS = { 'highlight.js': 'registerLanguage', 'highlight.js auto': 'highlightAuto', lowlight: 'Unknown language' };
 
 /**
- * What loads before any file is opened: every script and modulepreload link in index.html, and every chunk those import
- * or re-export statically (`import … from`, `import "…"`, `export … from`, after any punctuation or comment), transitively.
- * `read(name)` gives a chunk's text. Dynamic `import(…)` is not followed.
+ * What loads before any file is opened: every script in index.html, and every link whose rel list holds modulepreload,
+ * preload or prefetch (as a path or a full URL under /assets/), and every chunk those import or re-export statically
+ * (`import … from`, `import "…"`, `export … from`, after any punctuation or comment, comments inside skipped, relative or
+ * /assets/ specifiers), transitively. `read(name)` gives a chunk's text. Dynamic `import(…)` is not followed.
  */
 export function eagerChunksFrom(html, read) {
+  const ASSET = /^(?:https?:\/\/[^/"'\s>]+)?\/assets\/([^"'\s>]+\.js)$/;
+  const attr = (tag, name) => new RegExp(`\\b${name}=(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(tag)?.slice(1).find((v) => v !== undefined) ?? null;
+  const asset = (v) => (v === null ? null : ASSET.exec(v)?.[1] ?? null);
   const todo = [
-    ...[...html.matchAll(/<script\b[^>]*\bsrc=["']?\/assets\/([^"'\s>]+\.js)/g)].map((m) => m[1]),
-    ...[...html.matchAll(/<link\b[^>]*>/g)].filter((m) => /\brel=["']?modulepreload\b/.test(m[0])).map((m) => /\bhref=["']?\/assets\/([^"'\s>]+\.js)/.exec(m[0])?.[1]).filter(Boolean),
-  ];
+    ...[...html.matchAll(/<script\b[^>]*>/gi)].map((m) => asset(attr(m[0], 'src'))),
+    ...[...html.matchAll(/<link\b[^>]*>/gi)]
+      .filter((m) => (attr(m[0], 'rel') ?? '').toLowerCase().split(/\s+/).some((r) => ['modulepreload', 'preload', 'prefetch'].includes(r)))
+      .map((m) => asset(attr(m[0], 'href'))),
+  ].filter(Boolean);
   const seen = new Set();
   while (todo.length) {
     const name = todo.pop();
     if (seen.has(name)) continue;
     seen.add(name);
-    for (const m of read(name).matchAll(/(?:^|[^\w$.])(?:import|export)\s*(?:[\w$*{},\s]+from\s*)?["']\.\/([^"']+\.js)["']/g)) todo.push(m[1]);
+    const code = read(name).replace(/\/\*[\s\S]*?\*\//g, ' ');
+    for (const m of code.matchAll(/(?:^|[^\w$.])(?:import|export)\s*(?:[\w$*{},\s]+from\s*)?["'`](?:\.\/|\/assets\/)([^"'`]+\.js)["'`]/g)) todo.push(m[1]);
   }
   return [...seen];
 }

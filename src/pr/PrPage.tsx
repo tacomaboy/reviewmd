@@ -157,7 +157,8 @@ function OpenFile({ gateway, pr, file, data }: { gateway: Gateway; pr: PrRef; fi
       {ok ? (
         <>
           <h2>{file}</h2>
-          <LazyDocumentView gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} />
+          {/* ci-lazy-e2e #2: keyed by file, so a failure panel never outlives a switch to another file. */}
+          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} />
         </>
       ) : (
         <p>{file} isn't one of this pull request's Markdown files.</p>

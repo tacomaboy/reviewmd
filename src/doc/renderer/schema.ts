@@ -6,7 +6,7 @@ import {
 } from '@milkdown/kit/core';
 import {
   commonmark, hardbreakClearMarkPlugin, hardbreakFilterPlugin, headingSchema, imageSchema, inlineNodesCursorPlugin, inputRules as commonmarkInputRules,
-  keymap as commonmarkKeymap, linkSchema, markInputRules as commonmarkMarkInputRules, syncHeadingIdPlugin, syncListOrderPlugin,
+  keymap as commonmarkKeymap, linkSchema, markInputRules as commonmarkMarkInputRules, remarkPreserveEmptyLinePlugin, syncHeadingIdPlugin, syncListOrderPlugin,
 } from '@milkdown/kit/preset/commonmark';
 import {
   autoInsertSpanPlugin, columnResizingPlugin, gfm, inputRules as gfmInputRules, keepTableAlignPlugin, keymap as gfmKeymap,
@@ -76,7 +76,10 @@ function remarkReviewMd() {
           const m = text?.type === 'text' ? ALERT_RE.exec(text.value ?? '') : null;
           const next = first?.children?.[1];
           const wholeLine = m !== null && (/\n$/.test(m[0]) || next === undefined || next.type === 'break');
-          if (first && text && m && wholeLine) {
+          // R113 (drops #6): as on GitHub, only a top-level quote with something after its marker is an alert; a nested
+          // or empty one stays a plain quote showing the marker.
+          const more = m !== null && ((text!.value ?? '').slice(m[0].length).trim() !== '' || (first!.children?.length ?? 0) > 1 || (node.children?.length ?? 0) > 1);
+          if (first && text && m && wholeLine && more && parent?.type === 'root') {
             text.value = (text.value ?? '').slice(m[0].length);
             if (text.value === '') first.children!.shift();
             if (first.children!.length === 0) node.children!.shift();
@@ -264,8 +267,11 @@ export const hljsOnlyInCode: MilkdownPlugin = (ctx) => {
   };
 };
 
-const replaced = new Set<unknown>([...linkSchema, ...imageSchema, ...headingSchema]);
-/** Milkdown's commonmark preset with its link, image and heading swapped for the ones above. */
+// R113 (drops #1): Milkdown's remarkPreserveEmptyLinePlugin empties a paragraph or table cell whose only content is a <br>,
+// so an editor can keep empty lines. The view is read-only, and the emptied cell made the coverage check refuse ordinary
+// tables; without it a lone <br> stays inline HTML, shown as text like any other.
+const replaced = new Set<unknown>([...linkSchema, ...imageSchema, ...headingSchema, ...[remarkPreserveEmptyLinePlugin].flat()]);
+/** Milkdown's commonmark preset with its link, image and heading swapped for the ones above, without remarkPreserveEmptyLinePlugin. */
 export const reviewCommonmark: MilkdownPlugin[] = [...commonmark.filter((p) => !replaced.has(p)), ...reviewHeadingSchema, ...safeLinkSchema, ...safeImageSchema];
 
 // Plugins that only matter while someone edits (input rules, key bindings, paste rules, and ProseMirror plugins that fix
@@ -284,7 +290,8 @@ export const readOnlyGfm: MilkdownPlugin[] = gfm.filter((p) => !EDITING_ONLY.has
 /**
  * Counts the nodes this schema could not create. Milkdown's parser drops such a node (and everything in it) after a
  * console.error; with this, a parse can fail closed instead (R98). It wraps each node type's own createAndFill, looked
- * up on the prototype at call time.
+ * up on the prototype at call time, and the schema's text(): a null result or a throw (R113, drops #7) both count, and a
+ * throw is passed on.
  */
 export function trackDrops(s: Schema): { count(): number; reset(): void } {
   let n = 0;
@@ -293,12 +300,30 @@ export function trackDrops(s: Schema): { count(): number; reset(): void } {
       configurable: true,
       writable: true,
       value: function createAndFill(this: typeof type, ...args: unknown[]) {
-        const made = (Object.getPrototypeOf(this).createAndFill as (...a: unknown[]) => unknown).apply(this, args);
+        let made: unknown;
+        try {
+          made = (Object.getPrototypeOf(this).createAndFill as (...a: unknown[]) => unknown).apply(this, args);
+        } catch (e) {
+          n++;
+          throw e;
+        }
         if (made === null || made === undefined) n++;
         return made;
       },
     });
   }
+  Object.defineProperty(s, 'text', {
+    configurable: true,
+    writable: true,
+    value: function text(this: Schema, ...args: unknown[]) {
+      try {
+        return (Object.getPrototypeOf(this).text as (...a: unknown[]) => unknown).apply(this, args);
+      } catch (e) {
+        n++;
+        throw e;
+      }
+    },
+  });
   return { count: () => n, reset: () => { n = 0; } };
 }
 

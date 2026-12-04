@@ -90,7 +90,8 @@ describe('alerts with HTML blocks, and content the parser cannot build', () => {
   test('the <div> variant, and HTML first in the alert, both keep the alert', async () => {
     const parse = await createDocParser();
     expect(shape(parse('> [!WARNING]\n> <div>x</div>\n>\n> Before merging, run it.\n'))).toEqual({ doc: [{ alert: ['html_block', { paragraph: ['text'] }] }] });
-    expect(shape(parse('> [!NOTE]\n> > [!TIP]\n> > <details>x</details>\n'))).toEqual({ doc: [{ alert: [{ alert: ['html_block'] }] }] });
+    // R113 (drops #6): a quote inside an alert is a plain quote, its marker kept as text, as on GitHub
+    expect(shape(parse('> [!NOTE]\n> > [!TIP]\n> > <details>x</details>\n'))).toEqual({ doc: [{ alert: [{ blockquote: [{ paragraph: ['text'] }, 'html_block'] }] }] });
   });
 
   test('a node the parser cannot create fails the parse instead of disappearing', async () => {

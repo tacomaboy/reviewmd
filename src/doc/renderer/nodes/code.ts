@@ -3,8 +3,9 @@ import { languageOf } from '../../code-blocks';
 
 /**
  * A fenced code block: `<pre><code>` where `<code>` is ProseMirror's content hole, so positions and DOM selections inside
- * code map to the document (R92). Highlighting is not done here: it arrives as inline decorations built from the parse
- * Worker's plan (see editor.ts). The language is a data attribute (set as an attribute value, never as markup).
+ * code map to the document (R92). Highlighting is not done here: it is `hljs` marks that renderer/build.ts puts on the
+ * code text from the parse Worker's checked plan (R101); no decorations. The language is a data attribute (set as an
+ * attribute value, never as markup).
  */
 export const codeBlockView: NodeViewConstructor = (node) => {
   const dom = document.createElement('pre');

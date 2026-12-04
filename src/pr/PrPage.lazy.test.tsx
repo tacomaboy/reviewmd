@@ -17,7 +17,7 @@ const gw: Gateway = {
   async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
     const answers: { [K in OpName]?: OpResult<K> } = {
       getPullRequest: { ok: true, data: info }, getWriteAccess: { ok: true, data: access },
-      listPrFiles: { ok: true, data: { files: [{ path: 'docs/guide.md', previousPath: null, status: 'modified', patch: '', blobSha: 'c'.repeat(40), binary: false }], nextPage: null } },
+      listPrFiles: { ok: true, data: { files: ['docs/guide.md', 'docs/other.md'].map((path) => ({ path, previousPath: null, status: 'modified' as const, patch: '', blobSha: 'c'.repeat(40), binary: false })), nextPage: null } },
       listThreads: { ok: true, data: { threads: [], endCursor: null, hasNextPage: false } },
     };
     return answers[req.op] as OpResult<N>;
@@ -97,6 +97,20 @@ describe('PrPage loads the document view on demand (R93)', () => {
       await act(async () => { again.click(); });
       await settle();
       expect(host.querySelector('[data-role="dv"]')?.textContent).toBe('document view for docs/guide.md');
+    } finally {
+      quiet.mockRestore();
+    }
+  });
+
+  test("ci-lazy-e2e #2: going straight to another file (the address changes, the page stays) clears the previous file's \"couldn't show\" panel", async () => {
+    vi.doMock('../doc/DocumentView', () => ({ DocumentView: (p: { path: string }) => { if (p.path === 'docs/guide.md') throw new Error('render bug'); return <p data-role="dv">document view for {p.path}</p>; } }));
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await show('docs/guide.md');
+      expect(host.querySelector('[data-role="open-file"] [role="alert"]')?.textContent).toContain("couldn't show this file");
+      await show('docs/other.md');
+      expect(host.querySelector('[data-role="open-file"] [role="alert"]')).toBeNull();
+      expect(host.querySelector('[data-role="dv"]')?.textContent).toBe('document view for docs/other.md');
     } finally {
       quiet.mockRestore();
     }

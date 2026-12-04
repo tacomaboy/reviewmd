@@ -60,9 +60,13 @@ export function githubBlobUrl(ctx: LinkContext, rel: string): string | null {
   return `https://github.com/${encodeURIComponent(ctx.owner)}/${encodeURIComponent(ctx.repo)}/blob/${encodeURIComponent(ctx.headOid)}/${path}${fragment}`;
 }
 
-/** GitHub's slug for one heading's text: lower case, punctuation dropped, spaces to hyphens. */
+/**
+ * GitHub's slug for one heading's text (github-slugger): lower case, then everything dropped except letters (Unicode
+ * Alphabetic, so circled letters too), marks, decimal digits, connector punctuation (`_`, `‿`), joiners (ZWJ, ZWNJ),
+ * spaces and hyphens; spaces become hyphens. Superscript digits, fractions and circled numbers are dropped (build-marks #1).
+ */
 function slugOf(text: string): string {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}\p{M}\- _]/gu, '').replace(/ /g, '-');
+  return text.toLowerCase().replace(/[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control} -]/gu, '').replace(/ /g, '-');
 }
 
 /**
