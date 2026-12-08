@@ -1,0 +1,106 @@
+// R122: the Markdown parser does no quadratic work on a long paragraph (linear-text.ts), and the syntax tree it
+// builds is exactly the one it built before.
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import remarkFrontmatter from 'remark-frontmatter';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
+import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
+import { createDocParser } from './renderer/schema';
+import { parseMdast, REMARK_MATH_OPTIONS } from './source';
+
+afterEach(() => vi.restoreAllMocks());
+
+/** The parser as it was: the same plugins, without the linear-text plugin. */
+const reference = (text: string) => unified().use(remarkParse).use(remarkFrontmatter, ['yaml']).use(remarkGfm).use(remarkMath, REMARK_MATH_OPTIONS).parse(text);
+
+/**
+ * How many array entries `work` moves by splicing: for each `array.splice(start, ...)`, the entries after `start`.
+ * micromark's merge of neighbouring text tokens splices the middle of a paragraph's whole event list once per line.
+ */
+function movedBySplices(work: () => unknown): number {
+  let moved = 0;
+  const original = Array.prototype.splice;
+  vi.spyOn(Array.prototype, 'splice').mockImplementation(function (this: unknown[], ...args: unknown[]) {
+    const from = typeof args[0] === 'number' ? args[0] : 0;
+    const start = Math.min(this.length, from < 0 ? Math.max(0, this.length + from) : from);
+    moved += this.length - start;
+    return (original as (...a: unknown[]) => unknown[]).apply(this, args);
+  });
+  try { work(); } finally { vi.restoreAllMocks(); }
+  return moved;
+}
+const lines = (line: string, n: number) => line.repeat(n);
+const SHAPES: Array<[string, string]> = [
+  ['lines of two words', 'aaaa aaaa\n'],
+  ['lines with a stray &', 'a & b\n'],
+  ['lines with a stray !, < and ]', 'a ! b < c ] d\n'],
+  ['lines with a stray backslash', 'a \\ b\n'],
+];
+
+describe('R122: one long paragraph costs the parser linear work', () => {
+  // Quadratic work moves four times as much for twice the lines (measured before the fix: 3.9 to 4.0 times).
+  test.each(SHAPES)('%s: twice the lines, about twice the entries moved by splices (not four times)', (_name, line) => {
+    const at = (n: number) => movedBySplices(() => parseMdast(lines(line, n)));
+    expect(at(4000) / at(2000)).toBeLessThan(2.5);
+  });
+
+  test('the same holds for the parser the Worker uses', async () => {
+    const parse = await createDocParser();
+    const at = (n: number) => movedBySplices(() => parse.withTree(lines('aaaa aaaa\n', n)));
+    expect(at(4000) / at(2000)).toBeLessThan(2.5);
+    const text = lines('aaaa aaaa\n', 2000);
+    expect(parse(text).textContent.length).toBe(text.length - 1); // every line, joined by its soft breaks' spaces
+  });
+
+  test('a long link title is linear as it is (string content needs no help)', () => {
+    const at = (n: number) => movedBySplices(() => parseMdast('[a](/b "' + '& '.repeat(n) + '")\n'));
+    expect(at(4000) / at(2000)).toBeLessThan(2.5);
+  });
+});
+
+const CASES: Record<string, string> = {
+  autolinks: 'mail a@b.co and x.y+z@example.com, www.example.com/x, http://e.example/a?b=c. And https://x.y_z/w\n',
+  words: 'a  \nb\\\nc &amp; d & e &x; f < g <b> h <!-- c --> i\n',
+  marks: '*a* **b** _c_ __d__ ~~e~~ `f` ``g` h`` [i](j "k & l") ![m](n) [o][p] [q] ] [ ) ( !x !\n\n[p]: /p "t \\& u & v"\n',
+  edges: 'x\n y\n\tz  \nw \n& \n&\n\\\n\\a\n`\n``a\n<\n<a\n$ $$x$$ $\n1. a.b_c-d+e/f 1a a1 _a_b_ a_b_c\n',
+  table: '| a & b | c ] d |\n| - | - |\n| e `f | g \\| h |\n',
+  footnotes: 'a[^1] b[^x y] c[^2]\n\n[^1]: d & e\n\n[^2]: f\n',
+  html: '<div>a & b</div>\n\ntext <span a="b & c">d</span> e\n',
+  fences: '```js & info \\x\ncode & more\n```\n\n~~~ a&b\nx\n~~~\n',
+  headings: 'a & b\n===\n\n# c & d #\n\n> e & f\n> - g ! h\n',
+  unicode: 'é ñ 一 二 & 😀 ! \u0000 x\u00a0y\n',
+  brackets: '[]('.repeat(200) + '\n\n' + '![ '.repeat(100) + '\n\n' + '] '.repeat(100) + '\n',
+  strays: '& '.repeat(500) + '\n\n' + '&&&&&&&&\n\n' + '\\ '.repeat(100) + '\n',
+  math: '$$ a &lt; b\nx\n$$\n\nText $$a & b$$ text\n',
+  frontMatter: '---\ntitle: a & b\n---\n\n> [!NOTE]\n> a & b\n',
+};
+const endings = (text: string) => [text, text.replace(/\n/g, '\r\n'), text.replace(/\n/g, '\r')];
+const same = (text: string) => JSON.stringify(parseMdast(text)) === JSON.stringify(reference(text));
+
+describe('R122: the syntax tree is unchanged, positions included', () => {
+  test.each(Object.entries(CASES))('%s (with \\n, \\r\\n and \\r line endings)', (_name, text) => {
+    for (const t of endings(text)) expect(JSON.stringify(parseMdast(t))).toBe(JSON.stringify(reference(t)));
+  });
+
+  test('every corpus document, with each kind of line ending', () => {
+    const names = corpusNames();
+    expect(names.length).toBeGreaterThan(10);
+    for (const name of names) for (const t of endings(corpusText(name))) expect(same(t), name).toBe(true);
+  });
+
+  test('4,000 random strings of Markdown punctuation and words', () => {
+    const alphabet = ['a', 'b', ' ', ' ', '\n', '\n\n', '&', '&amp;', '<', '>', '[', ']', '(', ')', '!', '*', '_', '`', '~', '\\', '@', '.', 'www.', 'http://', ':', '/', '-', '+', '#', '|', '$', '1', '  \n', '\t', 'é', '^', '"', "'"];
+    let seed = 20261207;
+    const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const different: string[] = [];
+    for (let i = 0; i < 4000; i++) {
+      let s = '';
+      const length = 5 + Math.floor(random() * 60);
+      for (let k = 0; k < length; k++) s += alphabet[Math.floor(random() * alphabet.length)];
+      if (!same(s)) different.push(s);
+    }
+    expect(different).toEqual([]);
+  }, 120_000);
+});

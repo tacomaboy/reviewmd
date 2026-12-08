@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkMath from 'remark-math';
 import type { Root } from 'mdast';
+import { remarkLinearText } from './linear-text';
 
 export type MdastRoot = Root;
 
@@ -77,5 +78,7 @@ export function parseMdast(text: string): MdastRoot {
     .use(remarkFrontmatter, ['yaml'])
     .use(remarkGfm)
     .use(remarkMath, REMARK_MATH_OPTIONS)
+    // R122: no tree changes; it keeps the parser's work on one long paragraph linear (linear-text.ts).
+    .use(remarkLinearText)
     .parse(text);
 }

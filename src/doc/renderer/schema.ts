@@ -21,6 +21,7 @@ import remarkFrontmatter from 'remark-frontmatter';
 import remarkMath from 'remark-math';
 import type { Root } from 'mdast';
 import { HLJS_CLASS } from '../guard-protocol';
+import { remarkLinearText } from '../linear-text';
 import { EXTERNAL_REL } from '../links';
 import { REMARK_MATH_OPTIONS } from '../source';
 import { isAllowedUrl } from '../url';
@@ -396,6 +397,8 @@ export const reviewRemark: MilkdownPlugin = config((c) => {
     ...list,
     { plugin: remarkFrontmatter as never, options: ['yaml'] as never },
     { plugin: remarkMath as never, options: REMARK_MATH_OPTIONS as never },
+    // R122: no tree changes; it keeps the parser's work on one long paragraph linear (linear-text.ts).
+    { plugin: remarkLinearText as never, options: undefined as never },
     { plugin: remarkReviewMd as never, options: undefined as never },
   ]);
 });
