@@ -14,7 +14,7 @@ beforeAll(async () => {
 function build(text: string) {
   const info = analyzeSource(text);
   const root = parseMdast(info.text);
-  githubShape(root); // as the parse Worker does (R119): the tree is shaped as GitHub draws it before it is mapped
+  githubShape(root, info.text); // as the parse Worker does (R119, R125): the tree is shaped as GitHub draws it before it is mapped
   const doc = parse(info.text);
   return { info, root, doc, map: buildSourceMap(info, root, doc) };
 }
@@ -321,5 +321,25 @@ describe('locateQuote', () => {
     expect(locateQuote(doc, map, 3, q('\ude00'))).toBeNull();
     const whole = locateQuote(doc, map, 3, q('\u{1F600}'))!;
     expect(doc.textBetween(whole.from, whole.to)).toBe('\u{1F600}');
+  });
+});
+
+describe('R125: the source map follows the footnotes GitHub keeps', () => {
+  const lineOf = (text: string, marker: string) => text.slice(0, text.indexOf(marker)).split('\n').length;
+  const CASES: Array<[string, string, string]> = [
+    ['duplicate definitions', 'a[^x]\n\n[^x]: ZQ-FIRST\n\n[^x]: ZQ-SECOND\n\nZQ-AFTER\n', 'ZQ-FIRST'],
+    ['a duplicate nested in the first definition', 'a[^x]\n\n[^x]: ZQ-OUTER\n\n    [^x]: ZQ-NESTED\n\nZQ-AFTER\n', 'ZQ-NESTED'],
+    ['a call in an excess table cell', '| a |\n| - |\n| b | [^x] |\n\n[^x]: ZQ-GONE\n\nZQ-AFTER\n', 'ZQ-AFTER'],
+    ['a call inside an image description', 'See ![chart[^1]](chart.png).\n\n[^1]: ZQ-IMG\n\nZQ-AFTER\n', 'ZQ-IMG'],
+  ];
+  test.each(CASES)('%s: every drawn block maps to its own lines', (_n, text, marker) => {
+    const { map, doc } = build(text);
+    expect(map.coarse).toBe(false);
+    expect(map.blocks).toHaveLength(doc.childCount);
+    for (const m of [marker, 'ZQ-AFTER']) {
+      const line = lineOf(text, m);
+      const pos = lineToPos(map, doc, line)!;
+      expect(doc.textBetween(pos, Math.min(doc.content.size, pos + 40), '\n'), m).toContain(m);
+    }
   });
 });

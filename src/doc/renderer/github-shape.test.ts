@@ -132,6 +132,71 @@ describe('R119: footnotes as GitHub draws them', () => {
   });
 });
 
+describe('R125: footnotes as cmark-gfm keeps them', () => {
+  const DUPLICATES: Array<[string, string]> = [
+    ['the same label twice', 'a[^x]\n\n[^x]: ZQ-FIRST\n\n[^x]: ZQ-SECOND\n'],
+    ['labels that differ only in case', 'a[^x]\n\n[^x]: ZQ-FIRST\n\n[^X]: ZQ-SECOND\n'],
+    ['labels that fold to the same text (ss and ß)', 'a[^ss]\n\n[^ss]: ZQ-FIRST\n\n[^ß]: ZQ-SECOND\n'],
+    ['a duplicate nested in another definition', 'a[^x][^y]\n\n[^x]: ZQ-FIRST\n\n[^y]: other\n\n    [^x]: ZQ-SECOND\n'],
+  ];
+  test.each(DUPLICATES)('%s: only the first definition is drawn, and the file is not refused', async (_n, md) => {
+    const { el } = await open(md);
+    expect(el.textContent).toContain('ZQ-FIRST');
+    expect(el.textContent).not.toContain('ZQ-SECOND');
+  });
+
+  test('a duplicate nested inside the first definition wins (cmark-gfm records a definition when it ends)', async () => {
+    const { el, ed } = await open('a[^x]\n\n[^x]: ZQ-OUTER\n\n    [^x]: ZQ-NESTED\n\nafter\n');
+    expect(el.textContent).toContain('ZQ-NESTED');
+    expect(el.textContent).not.toContain('ZQ-OUTER');
+    expect(shape(ed.doc)).toEqual(['doc', ['paragraph', 'a', 'footnote_reference'], ['footnote_definition', ['paragraph', 'ZQ-NESTED']], ['paragraph', 'after']]);
+  });
+
+  test('four duplicates of a large definition weigh one definition', async () => {
+    const big = 'aא'.repeat(2000);
+    const r = await guardInProcess('a[^x]\n\n[^x]: a\n\n' + `[^x]: ${big}\n\n`.repeat(4));
+    expect(r.status).toBe('ok');
+    if (r.status === 'ok') expect(JSON.stringify(r.doc.doc).split('א').length - 1).toBe(0);
+  });
+
+  test('a call in a table cell beyond the header\'s count does not keep its definition', async () => {
+    const { el } = await open('| a |\n| - |\n| b | [^x] |\n\n[^x]: ZQ-DEFMARK\n');
+    expect(cells(el)).toEqual([1, 1]);
+    expect(el.querySelector('dl')).toBeNull();
+    expect(el.textContent).not.toContain('ZQ-DEFMARK');
+  });
+
+  test('a call in a cell that is drawn still keeps its definition', async () => {
+    const { el } = await open('| a | c |\n| - | - |\n| b | [^x] | ![i[^y]](u.png) |\n\n[^x]: ZQ-KEPT\n\n[^y]: ZQ-GONE\n');
+    expect(el.textContent).toContain('ZQ-KEPT');
+    expect(el.textContent).not.toContain('ZQ-GONE');
+  });
+
+  const IMAGES: Array<[string, string]> = [
+    ['an inline image', 'See the chart ![Revenue by quarter[^1]](chart.png).\n\n[^1]: ZQ-IMG Source: internal finance data, Q3 2026.\n'],
+    ['a reference-style image', 'See ![logo [^n]][l].\n\n[l]: logo.png\n\n[^n]: ZQ-IMG the logo is a trademark.\n'],
+    ['a linked badge', '[![badge[^b]](b.svg)](https://e.example)\n\n[^b]: ZQ-IMG build status.\n'],
+    ['a label written in another case, with an escaped bracket before it', 'x ![a \\] b [^Note]](i.png)\n\n[^note]: ZQ-IMG folded.\n'],
+  ];
+  test.each(IMAGES)('a call inside the description of %s keeps its definition drawn', async (_n, md) => {
+    const { el } = await open(md);
+    expect(el.querySelectorAll('dl')).toHaveLength(1);
+    expect(el.textContent).toContain('ZQ-IMG');
+  });
+
+  test('an image without a call keeps nothing: the definition beside it is still dropped', async () => {
+    const { el } = await open('See ![chart](chart.png) [x] ^1.\n\n[^1]: ZQ-HIDDEN\n');
+    expect(el.textContent).not.toContain('ZQ-HIDDEN');
+  });
+
+  test('scanning image descriptions is linear: 20,000 images with unclosed calls', async () => {
+    const md = '![a [^b](u.png) '.repeat(20_000) + '\n\n[^b]: x\n';
+    const t0 = performance.now();
+    expect((await guardInProcess(md)).status).toBeDefined();
+    expect(performance.now() - t0).toBeLessThan(5000);
+  });
+});
+
 describe('R120: weights and depth match what is drawn', () => {
   const EXACT: Array<[string, string]> = [
     ['soft line breaks', 'a\nb\nc\n'],

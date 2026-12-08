@@ -48,8 +48,8 @@ const FLOW_PARENTS = new Set(['root', 'blockquote', 'alertBlock', 'listItem', 'f
  */
 function remarkReviewMd() {
   return (tree: Root, file: unknown) => {
-    githubShape(tree);
     const source = String((file as { value?: unknown })?.value ?? '');
+    githubShape(tree, source);
     const slice = (n: AnyNode) => {
       const s = n.position?.start.offset;
       const e = n.position?.end.offset;

@@ -106,7 +106,7 @@ export function parseChecked(parse: DocParser | ((markdown: string) => PmNode), 
       root = parseMdast(info.text);
       doc = parse(info.text);
     }
-    githubShape(root);
+    githubShape(root, info.text);
     const map = buildSourceMap(info, root as MdastRoot, doc);
     if (!coversText(root, doc)) return { ok: false };
     return { ok: true, doc, info, map, ...drawnWeight(doc), chars: attrChars(doc) };
