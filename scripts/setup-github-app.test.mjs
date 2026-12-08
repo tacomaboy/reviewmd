@@ -26,15 +26,21 @@ describe('parseArgs', () => {
 
 describe('buildManifest', () => {
   const base = { origin: 'https://r.example', redirectUrl: 'http://127.0.0.1:9/done' };
-  test('public app, minimal permissions, no events, webhook off', () => {
+  test('public app, minimal permissions, no events, no webhook', () => {
     const m = buildManifest({ mode: 'prod', ...base });
     expect(m.public).toBe(true);
     expect(m.default_permissions).toEqual({ contents: 'write', pull_requests: 'write', metadata: 'read' });
     expect(m.default_events).toEqual([]);
-    expect(m.hook_attributes.active).toBe(false);
+    // No webhook at all: GitHub checks a webhook address even when it is switched off, and refuses localhost.
+    expect('hook_attributes' in m).toBe(false);
     expect(m.request_oauth_on_install).toBe(false);
     expect(m.callback_urls).toEqual(['https://r.example/api/auth/callback']);
     expect(m.redirect_url).toBe(base.redirectUrl);
+  });
+  test('a local dev address never puts a localhost address where GitHub checks it is public', () => {
+    const m = buildManifest({ mode: 'dev', origin: 'http://localhost:5173', redirectUrl: 'http://127.0.0.1:9/done' });
+    expect(m.hook_attributes).toBeUndefined();
+    expect(JSON.stringify(m)).not.toMatch(/hook/);
   });
   test('dev adds the localhost callback once', () => {
     expect(buildManifest({ mode: 'dev', ...base }).callback_urls).toEqual([

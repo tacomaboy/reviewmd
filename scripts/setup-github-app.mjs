@@ -45,7 +45,12 @@ export function parseArgs(argv) {
   return { mode, origin: parsed.origin, name };
 }
 
-/** The GitHub App manifest. `redirectUrl` is the local address GitHub sends the browser back to. */
+/**
+ * The GitHub App manifest. `redirectUrl` is the local address GitHub sends the browser back to.
+ * There is no `hook_attributes`: ReviewMD never receives webhooks, and GitHub requires any webhook address in a
+ * manifest to be reachable from the public internet even when the webhook is switched off, so a `localhost` address
+ * there makes it refuse the whole manifest.
+ */
 export function buildManifest({ mode, origin, name = 'ReviewMD', redirectUrl }) {
   const callbacks = [`${origin}/api/auth/callback`];
   const local = 'http://localhost:5173/api/auth/callback';
@@ -53,7 +58,6 @@ export function buildManifest({ mode, origin, name = 'ReviewMD', redirectUrl }) 
   return {
     name,
     url: origin,
-    hook_attributes: { url: origin, active: false },
     redirect_url: redirectUrl,
     callback_urls: callbacks,
     request_oauth_on_install: false,
@@ -91,7 +95,7 @@ export function checklist(mode) {
     'Open the new app\'s settings on GitHub (Settings > Developer settings > GitHub Apps) and check:',
     '  1. "Expiring user authorization tokens" is on (Optional features).',
     '  2. "Request user authorization (OAuth) during installation" is off.',
-    '  3. Webhook is not active.',
+    '  3. Webhook is not active (the app is created without one).',
   ];
   if (mode === 'dev') items.push('  4. "Enable Device Flow" is on (needed by scripts/get-app-user-token.mjs).');
   items.push(
