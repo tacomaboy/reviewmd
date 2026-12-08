@@ -6,6 +6,10 @@
 /* R126: the view that is not shown (Rendered or Source) keeps its layout: its content is skipped, not removed, so it
    takes no room (its box is empty), is not painted, cannot be focused or found, and coming back to it lays nothing out. */
 .doc .rmd-view-off { content-visibility: hidden; }
+/* A browser without content-visibility would show both views at once: there the view is hidden the old way (and laid out again on each return). */
+@supports not (content-visibility: hidden) {
+  .doc .rmd-view-off { display: none; }
+}
 
 .doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: break-word; }
 .doc .ProseMirror h1, .doc .ProseMirror h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }

@@ -27,10 +27,14 @@ describe('doc.css', () => {
     expect(rule('.rmd-chip-body pre')).toContain('contain-intrinsic-size: auto');
   });
 
-  test('R126: the view that is not shown is put away with content-visibility, which keeps its layout; nothing here uses display: none', () => {
+  test('R126: the view that is not shown is put away with content-visibility, which keeps its layout; display: none is only the fallback where the browser has no content-visibility', () => {
     const r = rule('.doc .rmd-view-off');
     expect(r).toContain('content-visibility: hidden');
-    expect(css).not.toMatch(/display:\s*none/);
+    expect(r).not.toMatch(/display:\s*none/);
+    // a browser without content-visibility would otherwise show both views at once
+    const fallback = /@supports not \(content-visibility: hidden\) \{\s*\.doc \.rmd-view-off \{ display: none; \}\s*\}/;
+    expect(css).toMatch(fallback);
+    expect(css.replace(fallback, '')).not.toMatch(/display:\s*none/);
   });
 
   test('a preview scrolls sideways inside its chip, painting and taking clicks only inside its box', () => {
