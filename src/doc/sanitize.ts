@@ -4,6 +4,7 @@
 // relative links can be pointed at GitHub, exactly as Markdown links are).
 import createDOMPurify from 'dompurify';
 import { classifyHref, EXTERNAL_REL, githubBlobUrl, type LinkContext } from './links';
+import { attributeOf, firstChildOf, localNameOf, namespaceOf, nextSiblingOf, nodeTypeOf, nodeValueOf, parentOf } from './dom-read';
 import { inertDocument } from './trusted';
 import { isAllowedUrl } from './url';
 
@@ -86,7 +87,7 @@ type Expected = { text: string; attrs: string[] };
 /** `el`'s title and description, as `name=value` entries. */
 function textAttrsOf(el: Element, out: string[]): void {
   for (const name of TEXT_ATTRS) {
-    const v = el.getAttribute(name);
+    const v = attributeOf(el, name);
     if (v !== null) out.push(`${name}=${v}`);
   }
 }
@@ -106,22 +107,33 @@ function expectedText(html: string): Expected | null {
   // R128: the parse (and the Trusted Types policy it needs) is in trusted.ts; only the inert document comes back.
   const doc = inertDocument(BODY_MARKER + html);
   const body = doc.body as HTMLElement | null;
-  if (body === null || body.nodeName !== 'BODY') return null;
+  if (body === null || nodeTypeOf(body) !== 1 || localNameOf(body) !== 'body' || namespaceOf(body) !== HTML_NS) return null;
   const parts: string[] = [];
   const attrs: string[] = [];
-  const stack: Node[] = [body];
-  while (stack.length > 0) {
-    const n = stack.pop()!;
-    if (n.nodeType === 3 /* TEXT_NODE */) parts.push(n.nodeValue ?? '');
-    else if (n.nodeType === 1 /* ELEMENT_NODE */) {
-      const name = n.nodeName.toLowerCase();
-      if (name === 'script' || name === 'style') continue;
+  // Document order without a stack: down to the first child, else to the next sibling, else up until there is one.
+  // Carried from Task 16: every read is a prototype getter (dom-read.ts). Read as properties, `<form><input
+  // name="nodeType">` made the walk skip the form while DOMPurify dropped the same text, and the preview said less.
+  let n: Node | null = body;
+  while (n !== null) {
+    let descend = false;
+    const type = nodeTypeOf(n);
+    if (type === 3 /* TEXT_NODE */) parts.push(nodeValueOf(n) ?? '');
+    else if (type === 1 /* ELEMENT_NODE */) {
+      const el = n as Element;
+      const name = localNameOf(el);
+      const ns = namespaceOf(el);
       // A template's content is not among its children, so its text cannot be compared: no preview (the Worker never clears one either).
-      if (name === 'template') return null;
+      // Names compared lower-cased, in any namespace, as before (an SVG <script> or <style> holds no text either).
+      const lower = name.toLowerCase();
+      if (lower === 'template') return null;
+      descend = !(lower === 'script' || lower === 'style');
       // Only what the preview draws: GitHub drops the other elements, attributes and all, and keeps their text.
-      if (n !== body && (n as Element).namespaceURI === HTML_NS && DRAWN_TAGS.has(name)) textAttrsOf(n as Element, attrs);
-      for (let c = n.lastChild; c !== null; c = c.previousSibling) stack.push(c);
+      if (descend && n !== body && ns === HTML_NS && DRAWN_TAGS.has(name)) textAttrsOf(el, attrs);
     }
+    const first: Node | null = descend ? firstChildOf(n) : null;
+    if (first !== null) { n = first; continue; }
+    while (n !== null && n !== body && nextSiblingOf(n) === null) n = parentOf(n);
+    n = n === null || n === body ? null : nextSiblingOf(n);
   }
   return { text: parts.join(''), attrs };
 }

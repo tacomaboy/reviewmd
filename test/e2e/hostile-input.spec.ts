@@ -88,6 +88,14 @@ const EXACT_BLOCKS: Array<{ html: string; marker: string; want: { text: string }
   { html: '<p>ZQ-ABBR The <abbr title="build --> test --> deploy">CI</abbr> pipeline runs on every push.</p>', marker: 'ZQ-ABBR', want: { attr: 'title', value: 'build --> test --> deploy' } },
   { html: '<p>ZQ-LINK See <a href="https://example.com/runbook" title="Only when queue[i]> 0">the runbook</a>.</p>', marker: 'ZQ-LINK', want: { attr: 'title', value: 'Only when queue[i]> 0' } },
   { html: '<p>ZQ-IMG <img src="docs/flow.png" alt="Release flow: build --> test --> deploy" width="600"></p>', marker: 'ZQ-IMG', want: { attr: 'alt', value: 'Release flow: build --> test --> deploy' } },
+  // Carried from Task 16 (H1-H6): a named control in a form shadows the form's properties. Read as properties, the text
+  // check skipped the form or its neighbours while DOMPurify removed the same text, and the preview said something else.
+  { html: '<div>ZQ-H1 Do <form><input name="nodeType">not </form>merge until the migration has run.</div>', marker: 'ZQ-H1', want: { text: 'ZQ-H1 Do not merge until the migration has run.' } },
+  { html: '<div>ZQ-H2 Run <code>./deploy.sh</code><form><img name="nodeType"> --dry-run first</form> and check the output.</div>', marker: 'ZQ-H2', want: { text: 'ZQ-H2 Run ./deploy.sh --dry-run first and check the output.' } },
+  { html: '<form><input type="hidden" name="nodeType"><p>ZQ-H3 Never run the migration twice.</p></form>', marker: 'ZQ-H3', want: { text: 'ZQ-H3 Never run the migration twice.' } },
+  { html: '<div><span is="x">ZQ-H4 WARNING: this deletes the bucket. </span><form><input name="previousSibling"></form>Run the cleanup script.</div>', marker: 'ZQ-H4', want: { text: 'ZQ-H4 WARNING: this deletes the bucket. Run the cleanup script.' } },
+  { html: '<div>ZQ-H5 Steps: <form><input name="lastChild"><span is="x">do not </span></form>run this in production.</div>', marker: 'ZQ-H5', want: { text: 'ZQ-H5 Steps: do not run this in production.' } },
+  { html: '<div>ZQ-H6<img src="docs/flow.png" alt="Release flow: build --> test --> deploy" width="600"><form><input name="previousSibling"></form></div>', marker: 'ZQ-H6', want: { attr: 'alt', value: 'Release flow: build --> test --> deploy' } },
   // controls: the same blocks without the removed element or the removed attribute value are previewed, exactly
   { html: '<p>ZQ-OK Clean up with <code>rm -rf /<span> </span>tmp/build</code> before you merge.</p>', marker: 'ZQ-OK', want: { text: 'ZQ-OK Clean up with rm -rf / tmp/build before you merge.' } },
   { html: '<p>ZQ-OKT The <abbr title="continuous integration">CI</abbr> pipeline.</p>', marker: 'ZQ-OKT', want: { attr: 'title', value: 'continuous integration' } },
@@ -1231,8 +1239,8 @@ test('R124: a preview is drawn exactly as written (white space, titles and image
   }
   expect(await record(name, 'Show the HTML (each block that fell back)')).toBeLessThan(LIMIT_MS);
   console.log(`EXACT ${JSON.stringify(seenAs)}`);
-  // the eight blocks DOMPurify would change fall back; the two controls are previewed
-  expect(seenAs).toEqual([...Array.from({ length: 8 }, () => 'source'), 'drawn', 'drawn']);
+  // the eight blocks DOMPurify would change, and the six clobbering ones (H1-H6), fall back; the two controls are previewed
+  expect(seenAs).toEqual([...Array.from({ length: 14 }, () => 'source'), 'drawn', 'drawn']);
   await nothingBlocked();
 });
 
