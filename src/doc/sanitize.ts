@@ -4,7 +4,7 @@
 // relative links can be pointed at GitHub, exactly as Markdown links are).
 import createDOMPurify from 'dompurify';
 import { classifyHref, EXTERNAL_REL, githubBlobUrl, type LinkContext } from './links';
-import { inertHtml } from './trusted';
+import { inertDocument } from './trusted';
 import { isAllowedUrl } from './url';
 
 export { isAllowedUrl };
@@ -103,8 +103,8 @@ const BODY_MARKER = '<remove></remove>';
  * previewed (the Worker never clears one either). Linear in the block.
  */
 function expectedText(html: string): Expected | null {
-  // eslint-disable-next-line no-restricted-syntax -- R117: the sanitizer's own second, inert parse; only text is read from it, nothing of it is drawn
-  const doc = new DOMParser().parseFromString(inertHtml(BODY_MARKER + html) as string, 'text/html');
+  // R128: the parse (and the Trusted Types policy it needs) is in trusted.ts; only the inert document comes back.
+  const doc = inertDocument(BODY_MARKER + html);
   const body = doc.body as HTMLElement | null;
   if (body === null || body.nodeName !== 'BODY') return null;
   const parts: string[] = [];

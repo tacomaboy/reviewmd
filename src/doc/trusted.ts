@@ -44,15 +44,27 @@ export function workerScriptUrl(path: string): unknown {
  * R117: a second policy, `reviewmd-inert`, for one use only: the sanitizer's text check parses a block a second time
  * with DOMParser, into a document that is never put in the page, runs no script and loads nothing, and reads only its
  * text. DOMParser takes a TrustedHTML where Trusted Types are enforced, so the string goes through this policy. It
- * makes no script and no script address, and nothing it returns is ever given to a sink that draws.
+ * makes no script and no script address.
+ *
+ * R128: the policy's createHTML hands back its input unchanged, so a TrustedHTML it made would be accepted by every
+ * HTML sink once Trusted Types are enforced. Neither the policy nor anything it makes leaves this module: the one
+ * DOMParser call is here, and what is exported is the parsed, inert document. ESLint refuses createPolicy and
+ * createHTML everywhere else under src/ (eslint.config.js).
  */
 export const INERT_POLICY = 'reviewmd-inert';
 let inert: HtmlPolicy | null = null;
 
-/** `html` for DOMParser, for the sanitizer's text check only (see INERT_POLICY). */
-export function inertHtml(html: string): unknown {
+/**
+ * `html` parsed into a document of its own: never in the page, scripting off, nothing loaded. For the sanitizer's text
+ * check only (sanitize.ts reads the text and the titles of its body, and nothing of it is ever drawn).
+ */
+export function inertDocument(html: string): Document {
   const api = (globalThis as { trustedTypes?: TrustedTypesApi }).trustedTypes;
-  if (api === undefined) return html;
-  inert ??= api.createPolicy(INERT_POLICY, { createHTML: (input: string) => input });
-  return inert.createHTML(html);
+  let input: unknown = html;
+  if (api !== undefined) {
+    inert ??= api.createPolicy(INERT_POLICY, { createHTML: (text: string) => text });
+    input = inert.createHTML(html);
+  }
+  // eslint-disable-next-line no-restricted-syntax -- R117: the sanitizer's own second, inert parse; only text is read from it, nothing of it is drawn
+  return new DOMParser().parseFromString(input as string, 'text/html');
 }

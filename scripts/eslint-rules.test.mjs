@@ -75,6 +75,34 @@ describe('no HTML-string sinks under src/doc/', () => {
   });
 });
 
+// R128: Trusted Types policies are made in one module. The inert-parse policy's createHTML hands back its input, so
+// nothing outside src/doc/trusted.ts may make a policy or call createHTML.
+describe('Trusted Types policies are made only in src/doc/trusted.ts (R128)', () => {
+  const USES = {
+    'createPolicy': 'const p = trustedTypes.createPolicy("x", { createScriptURL: (s) => s });',
+    'a createHTML rule': 'const rules = { createHTML: (s) => s };',
+    'a createHTML call': 'const html = policy.createHTML(text);',
+    'window.trustedTypes.createPolicy': 'window.trustedTypes.createPolicy("reviewmd-inert", rules);',
+  };
+  test.each(Object.entries(USES))('%s is an error anywhere in src/ but trusted.ts', async (_n, code) => {
+    for (const file of ['src/doc/x.ts', 'src/doc/sanitize.ts', 'src/doc/renderer/nodes/x.ts', 'src/doc/parse-guard.ts', 'src/pr/x.tsx', 'src/x.ts']) {
+      const m = await messages(code, file);
+      expect(m.some((x) => /no-restricted-syntax/.test(x) && /trusted\.ts/.test(x)), `${file}: ${m.join(' | ')}`).toBe(true);
+    }
+  });
+
+  test('trusted.ts may, and the other rules still apply to it', async () => {
+    for (const code of Object.values(USES)) expect((await messages(code, 'src/doc/trusted.ts')).filter((x) => /trusted\.ts/.test(x))).toEqual([]);
+    expect((await messages('el.innerHTML = x;', 'src/doc/trusted.ts')).some((x) => /no-restricted-syntax/.test(x))).toBe(true);
+    expect((await messages('const t = s as GuardedText;', 'src/doc/trusted.ts')).some((x) => /GuardedText/.test(x))).toBe(true);
+  });
+
+  test('the real trusted.ts and sanitize.ts lint clean', async () => {
+    const results = await eslint.lintFiles(['src/doc/trusted.ts', 'src/doc/sanitize.ts']);
+    expect(results.flatMap((r) => r.messages.map((m) => `${r.filePath}: ${m.message}`))).toEqual([]);
+  });
+});
+
 // N5: GuardedText (text that has been through the parse guard, R95) is made only by parse-guard.ts.
 describe('GuardedText is minted only by the parse guard (N5)', () => {
   const CASTS = {

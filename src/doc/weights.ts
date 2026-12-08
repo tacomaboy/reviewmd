@@ -48,6 +48,9 @@ const isInlineAtom = (node: PmNode) => node.isAtom && !node.isText;
 /** The DOM levels `node` adds below its parent's content, down to its own content or, for a leaf, its deepest node. */
 function levelsOf(node: PmNode): number {
   if (node.isText) return 1 + node.marks.length;
+  // R128: highlighting wraps a code block's text in a span, a level the plain block does not draw. Whether a block
+  // will be highlighted is decided later (and off this thread), so every block that names a language counts it.
+  if (node.type.name === 'code_block' && typeof node.attrs.language === 'string' && node.attrs.language !== '') return LEVELS.code_block! + 1;
   const own = isSoftBreak(node) ? SOFT_BREAK_LEVELS : (LEVELS[node.type.name] ?? 1);
   return node.isInline ? own + node.marks.length : own;
 }

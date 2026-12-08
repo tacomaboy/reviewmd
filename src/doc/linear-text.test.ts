@@ -39,11 +39,31 @@ const SHAPES: Array<[string, string]> = [
   ['lines with a stray backslash', 'a \\ b\n'],
 ];
 
-describe('R122: one long paragraph costs the parser linear work', () => {
+// R128: what this fixes is the merging of neighbouring text tokens. It is counted here in entries moved by splices; that
+// count says nothing about the parser's other quadratic work (see linear-text.ts), which is why a line with a stray `]`
+// passes this test and is still slow.
+describe('R122: merging the text tokens of one long paragraph costs the parser linear work', () => {
   // Quadratic work moves four times as much for twice the lines (measured before the fix: 3.9 to 4.0 times).
   test.each(SHAPES)('%s: twice the lines, about twice the entries moved by splices (not four times)', (_name, line) => {
     const at = (n: number) => movedBySplices(() => parseMdast(lines(line, n)));
     expect(at(4000) / at(2000)).toBeLessThan(2.5);
+  });
+
+  // R128: strings (titles, addresses, fence info, the text on a `$$` line) merge their tokens the same way. A run of
+  // `& ` alone is one token run and could never show it; a failed `&` next to a real reference makes one run each.
+  const STRINGS: Array<[string, (n: number) => string]> = [
+    ['a link title', (n) => '[a](/b "' + '& &amp; '.repeat(n) + '")\n'],
+    ['a definition title', (n) => '[a]\n\n[a]: /b "' + '& &amp; '.repeat(n) + '"\n'],
+    ['a link address', (n) => '[a](/' + '&amp;x&y'.repeat(n) + ')\n'],
+    ['fence info', (n) => '```x ' + '& &amp; '.repeat(n) + '\ncode\n```\n'],
+    ['the text on a $$ line', (n) => '$$ ' + '& &amp; '.repeat(n) + '\nx\n$$\n'],
+  ];
+  test.each(STRINGS)('%s: twice the length, about twice the entries moved by splices (not four times)', (_name, make) => {
+    const at = (n: number) => movedBySplices(() => parseMdast(make(n)));
+    expect(at(1024) / at(512)).toBeLessThan(2.5);
+  });
+  test.each(STRINGS)('%s: the syntax tree is the one the parser built before', (_name, make) => {
+    for (const n of [1, 3, 40]) for (const t of endings(make(n))) expect(JSON.stringify(parseMdast(t))).toBe(JSON.stringify(reference(t)));
   });
 
   test('the same holds for the parser the Worker uses', async () => {
@@ -54,10 +74,6 @@ describe('R122: one long paragraph costs the parser linear work', () => {
     expect(parse(text).textContent.length).toBe(text.length - 1); // every line, joined by its soft breaks' spaces
   });
 
-  test('a long link title is linear as it is (string content needs no help)', () => {
-    const at = (n: number) => movedBySplices(() => parseMdast('[a](/b "' + '& '.repeat(n) + '")\n'));
-    expect(at(4000) / at(2000)).toBeLessThan(2.5);
-  });
 });
 
 const CASES: Record<string, string> = {
@@ -89,6 +105,22 @@ describe('R122: the syntax tree is unchanged, positions included', () => {
     expect(names.length).toBeGreaterThan(10);
     for (const name of names) for (const t of endings(corpusText(name))) expect(same(t), name).toBe(true);
   });
+
+  test('R128: 3,000 random titles, addresses, fence infos and $$ lines of references and stray characters', () => {
+    const alphabet = ['a', ' ', '&', '&amp;', '&#35;', '&x;', '\\', '\\&', '\\"', '<', '>', '(', ')', '[', ']', '*', '_', '`', '.', '/', ':', '#', 'é', '\t', "'"];
+    let seed = 20261208;
+    const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const wrap = [(s: string) => `[a](/b "${s}")\n`, (s: string) => `[a]\n\n[a]: /b '${s}'\n`, (s: string) => `[a](<${s}>)\n`, (s: string) => `[a](${s})\n`, (s: string) => '```' + s + '\ncode\n```\n', (s: string) => `$$ ${s}\nx\n$$\n`];
+    const different: string[] = [];
+    for (let i = 0; i < 3000; i++) {
+      let s = '';
+      const length = 1 + Math.floor(random() * 24);
+      for (let k = 0; k < length; k++) s += alphabet[Math.floor(random() * alphabet.length)];
+      const text = wrap[i % wrap.length]!(s);
+      if (!same(text)) different.push(text);
+    }
+    expect(different).toEqual([]);
+  }, 120_000);
 
   test('4,000 random strings of Markdown punctuation and words', () => {
     const alphabet = ['a', 'b', ' ', ' ', '\n', '\n\n', '&', '&amp;', '<', '>', '[', ']', '(', ')', '!', '*', '_', '`', '~', '\\', '@', '.', 'www.', 'http://', ':', '/', '-', '+', '#', '|', '$', '1', '  \n', '\t', 'é', '^', '"', "'"];

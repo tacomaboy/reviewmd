@@ -81,8 +81,11 @@ const byteLength = (s: string) => new TextEncoder().encode(s).length;
  * path, aborting included, and anything it says out of turn, in the wrong shape, twice, or late is ignored.
  */
 export function guardParse(text: string, opts: GuardOptions = {}): Promise<GuardResult> {
-  // A string's length in UTF-16 units is at most its byte length, and at least a third of it: only measure bytes when it could matter.
-  const bytes = text.length * 3 > MAX_DOC_BYTES ? byteLength(text) : text.length;
+  // A string's length in UTF-16 units is at most its length in bytes, so a longer one is too large without being
+  // measured. R128: every other text is measured in bytes (linear, at most 3 MiB to encode): the parse timer below is
+  // sized by them, whatever the script (300,000 CJK characters are 900,000 bytes, and get 3,758 ms).
+  if (text.length > MAX_DOC_BYTES) return Promise.resolve({ status: 'too_large' });
+  const bytes = byteLength(text);
   if (bytes > MAX_DOC_BYTES) return Promise.resolve({ status: 'too_large' });
   // R121: a fresh random key for the Source hash, so texts that collide cannot be prepared ahead.
   const seed = opts.seed === undefined ? crypto.getRandomValues(new Uint32Array(1))[0]! : opts.seed >>> 0;

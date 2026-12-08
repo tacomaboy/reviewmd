@@ -66,19 +66,30 @@ describe('workerScriptUrl', () => {
     expect(Object.keys(created[0]!.rules)).toEqual(['createScriptURL']);
   });
 
-  test('R117: the sanitizer\'s inert parse gets its own policy, "reviewmd-inert", with createHTML only; it never makes a script address', async () => {
-    const created: Array<{ name: string; rules: Record<string, unknown> }> = [];
+  test('R117/R128: the sanitizer\'s inert parse has its own policy, "reviewmd-inert", with createHTML only; what the policy makes goes to DOMParser and nowhere else', async () => {
+    const created: Array<{ name: string; rules: Record<string, (s: string) => string> }> = [];
+    const parsed: unknown[][] = [];
     vi.stubGlobal('location', { origin: ORIGIN, href: `${ORIGIN}/#/` });
-    vi.stubGlobal('trustedTypes', { createPolicy: (name: string, rules: Record<string, unknown>) => { created.push({ name, rules }); return rules; } });
+    // A stand-in TrustedHTML: an object only the policy makes.
+    vi.stubGlobal('trustedTypes', { createPolicy: (name: string, rules: Record<string, (s: string) => string>) => { created.push({ name, rules }); return { createHTML: (s: string) => ({ trustedHtml: rules.createHTML!(s) }) }; } });
+    vi.stubGlobal('DOMParser', class { parseFromString(input: unknown, type: string) { parsed.push([input, type]); return { inert: 'document' }; } });
     vi.resetModules();
     const fresh = await import('./trusted');
     expect(fresh.INERT_POLICY).toBe('reviewmd-inert');
-    expect(fresh.inertHtml('<p>x</p>')).toBe('<p>x</p>');
-    expect(fresh.inertHtml('<b>y</b>')).toBe('<b>y</b>');
+    expect(fresh.inertDocument('<p>x</p>')).toEqual({ inert: 'document' });
+    expect(fresh.inertDocument('<b>y</b>')).toEqual({ inert: 'document' });
+    expect(parsed).toEqual([[{ trustedHtml: '<p>x</p>' }, 'text/html'], [{ trustedHtml: '<b>y</b>' }, 'text/html']]);
     expect(created.map((c) => c.name)).toEqual(['reviewmd-inert']); // made once, and only when first needed
     expect(Object.keys(created[0]!.rules)).toEqual(['createHTML']);
     vi.stubGlobal('trustedTypes', undefined);
-    expect(fresh.inertHtml('<i>z</i>')).toBe('<i>z</i>');
+    expect(fresh.inertDocument('<i>z</i>')).toEqual({ inert: 'document' });
+    expect(parsed.at(-1)).toEqual(['<i>z</i>', 'text/html']);
+  });
+
+  test('R128: the module hands out no way to turn a string into TrustedHTML: its exports are the Worker address check and the inert parse', async () => {
+    vi.resetModules();
+    const fresh = await import('./trusted');
+    expect(Object.keys(fresh).sort()).toEqual(['INERT_POLICY', 'WORKER_POLICY', 'inertDocument', 'isAllowedWorkerUrl', 'workerScriptUrl']);
   });
 
   test('without Trusted Types the same check still applies', () => {

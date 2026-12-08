@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { MAX_DOC_DEPTH, type DocJson } from '../guard-protocol';
 import type { GuardedText } from '../parse-guard';
 import { guarded, guardInProcess } from '../test-support/inprocess-worker';
+import { parseChecked } from '../guard-work';
 import { drawnWeight } from '../weights';
 import { createReviewEditor, type ReviewEditor } from './editor';
 import { createDocParser } from './schema';
@@ -246,6 +247,22 @@ describe('R120: weights and depth match what is drawn', () => {
   test.each(DEPTHS)('%s: depth is counted in drawn DOM levels', async (_n, md) => {
     const { ed } = await open(md);
     expect(drawnWeight(ed.doc).depth).toBe(domDepth(ed.view.dom));
+  });
+
+  // R128: highlighting wraps a code block's text in a span, one level more than the plain block draws.
+  test('R128: a fence with a language is counted with the span highlighting draws', async () => {
+    const md = '> ```js\n> const a = 1;\n> ```\n';
+    const { ed } = await open(md);
+    expect(ed.view.dom.querySelector('pre code span[class^="hljs-"]')).not.toBeNull();
+    // the Worker's count, made on the document before it is highlighted, is the depth the highlighted document draws
+    const counted = parseChecked(await createDocParser(), md);
+    expect(counted.ok && counted.depth).toBe(domDepth(ed.view.dom));
+    const quoted = (quotes: number) => '>'.repeat(quotes) + ' ```js\n' + '>'.repeat(quotes) + ' const a = 1;\n' + '>'.repeat(quotes) + ' ```\n';
+    const at = await open(quoted(MAX_DOC_DEPTH - 4));
+    expect(domDepth(at.ed.view.dom)).toBe(MAX_DOC_DEPTH);
+    expect((await guardInProcess(quoted(MAX_DOC_DEPTH - 3))).status).toBe('too_complex'); // it would draw 81 levels
+    // without a language nothing is highlighted, and the block is counted as it was
+    expect((await guardInProcess(quoted(MAX_DOC_DEPTH - 3).replace('```js', '```'))).status).toBe('ok');
   });
 
   test('a previewed raw HTML block is never deeper than the cap: deep previews in deep containers are not cleared', async () => {

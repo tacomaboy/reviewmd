@@ -9,6 +9,17 @@ const GUARDED_TEXT = [
   { selector: "TSTypeAssertion[typeAnnotation.typeName.name=/^(GuardedText|GuardedSource)$/]", message: 'Only parse-guard.ts makes GuardedText or GuardedSource (R95, R112): pass the result of guardParse along instead.' },
 ];
 
+// R128: Trusted Types policies are made in src/doc/trusted.ts and nowhere else. Its inert-parse policy's createHTML hands
+// back its input, so neither a policy nor a createHTML call may exist outside that module.
+const TT_MESSAGE = 'Trusted Types policies are made and used only in src/doc/trusted.ts (R91, R128).';
+const TRUSTED_TYPES = [
+  { selector: "CallExpression[callee.property.name='createPolicy']", message: TT_MESSAGE },
+  { selector: "CallExpression[callee.name='createPolicy']", message: TT_MESSAGE },
+  { selector: "MemberExpression[property.name='createHTML']", message: TT_MESSAGE },
+  { selector: "Property[key.name='createHTML']", message: TT_MESSAGE },
+  { selector: "Property[key.value='createHTML']", message: TT_MESSAGE },
+];
+
 // Renderers build DOM nodes or editor decorations, never HTML strings (spec 8.6). Reading innerHTML is fine; writing, or
 // any call that parses a string into markup, is not.
 const SINKS = [
@@ -63,20 +74,25 @@ export default tseslint.config(
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/**/*.test.{ts,tsx}', 'src/doc/parse-guard.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT] },
+    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...TRUSTED_TYPES] },
   },
   {
     // No HTML-string sinks in src/doc (SINKS above). Test files may use them to inspect or to attack the renderer.
     files: ['src/doc/**/*.{ts,tsx}'],
     ignores: ['src/doc/**/*.test.{ts,tsx}'],
     rules: {
-      'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS],
+      'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS, ...TRUSTED_TYPES],
     },
   },
   {
     // parse-guard.ts is where GuardedText is made: the src/doc sink rules apply to it, the N5 rule does not.
     files: ['src/doc/parse-guard.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...SINKS] },
+    rules: { 'no-restricted-syntax': ['error', ...SINKS, ...TRUSTED_TYPES] },
+  },
+  {
+    // R128: trusted.ts is where Trusted Types policies are made; every other rule for src/doc applies to it.
+    files: ['src/doc/trusted.ts'],
+    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS] },
   },
   { languageOptions: { globals: { console: 'readonly', process: 'readonly', URL: 'readonly', URLSearchParams: 'readonly', fetch: 'readonly', setTimeout: 'readonly', TextDecoder: 'readonly', clearTimeout: 'readonly' } } },
 );
