@@ -84,6 +84,23 @@ export const SOURCE_SYNTAX_BUDGET_MS = 150;
  * between paragraphs the parser can be stopped, so many such paragraphs cost one budget plus at most one more step.
  */
 export const SOURCE_SYNTAX_RUN_CHARS = 8000;
+/**
+ * R126: the Source view draws one element per syntax token on every line near the screen, and CodeMirror does not wrap
+ * lines, so a few lines can hold hundreds of thousands of tokens. The Worker counts, for every line, the syntax tree
+ * nodes that cover it (each token CodeMirror draws on a line belongs to one of them), and answers "plain" when any run
+ * of SOURCE_WINDOW_LINES consecutive lines holds more than SOURCE_WINDOW_TOKENS. The window is what a tall screen can
+ * make CodeMirror draw at once: the lines on screen and those within 1,000 px above and below, 19.6 px each, so a
+ * 2,160 px tall window draws at most (2,160 + 2,000) / 19.6 = 212 lines (122 were drawn at the top of a file).
+ *
+ * The cap, measured in the e2e browser on a 2,160 px tall window with the costliest shape found (`[](b)` links: six
+ * nodes draw five elements; emphasis, code spans, entities and HTML tags cost less per node): the first Source view
+ * took 279 ms for 48,922 drawn elements, 596–624 ms for 97,000 and 1,256 ms for 195,000 (about 6 ms per 1,000), and
+ * coming back to a view that was put away about 40% of that. 50,000 nodes draw at most 41,700 elements: about 270 ms
+ * on that machine, under the 500 ms R126 asks for (itself a third of the 1,500 ms bar). Ordinary Markdown holds 4–25
+ * nodes a line (1,000–6,000 per window; the densest corpus file is far below a quarter of the cap).
+ */
+export const SOURCE_WINDOW_LINES = 250;
+export const SOURCE_WINDOW_TOKENS = 50_000;
 
 /**
  * R103/R110: a raw HTML block is previewable only if it is at most 20,000 characters, names none of the select family,

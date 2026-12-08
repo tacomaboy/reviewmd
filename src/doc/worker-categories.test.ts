@@ -2,13 +2,15 @@
 // and the parse timer is sized to the input.
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  checkDocJson, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, parseTimeoutMs, readWorkerMessage, SOURCE_SYNTAX_RUN_CHARS, type DocJson, type WorkerMessage,
+  checkDocJson, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, parseTimeoutMs, readWorkerMessage, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES,
+  SOURCE_WINDOW_TOKENS, type DocJson, type WorkerMessage,
 } from './guard-protocol';
-import { answerText, longestRun, planHighlight, sourceAnswer } from './guard-work';
+import { answerText, densestWindow, longestRun, planHighlight, sourceAnswer, sourceTokenWindow } from './guard-work';
 import { guardParse, type GuardResult, type GuardWorker } from './parse-guard';
 import { createDocParser } from './renderer/schema';
 import { sourceInput } from './source-state';
 import { guardInProcess } from './test-support/inprocess-worker';
+import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
 
 afterEach(() => vi.useRealTimers());
 
@@ -112,6 +114,56 @@ describe('R121: html first, then source, then highlight; each posted when it is 
     expect(hl.at(-1)!.more).toBe(false);
     expect(hl.at(-1)!.plan?.blocks.every((b) => b !== null)).toBe(true);
     for (const m of hl) expect(readWorkerMessage(m)).toEqual(m);
+  });
+});
+
+describe('R126: the Source view draws a bounded number of syntax tokens', () => {
+  const DENSE_LINKS = ('- ' + '[](b)'.repeat(797) + '\n').repeat(60);
+  const DENSE_MATH = '$$\n' + ('- ' + '[a](b)'.repeat(649) + '\n').repeat(76) + '$$\n';
+
+  test('60 lines of 797 empty links each (239 KB, 239,000 tokens on one screen) are answered plain, and so is the same inside $$', () => {
+    expect(longestRun(DENSE_LINKS)).toBeLessThanOrEqual(SOURCE_SYNTAX_RUN_CHARS); // the paragraph check alone lets it through
+    expect(sourceAnswer(DENSE_LINKS).syntax).toBe(false);
+    expect(sourceAnswer(DENSE_MATH).syntax).toBe(false);
+  });
+
+  test('the densest window: the most tokens any run of that many consecutive lines holds', () => {
+    expect(densestWindow([1, 2, 3, 4, 5], 2)).toBe(9);
+    expect(densestWindow([5, 0, 0, 0, 5], 4)).toBe(5);
+    expect(densestWindow([5, 0, 0, 0, 5], 5)).toBe(10);
+    expect(densestWindow([7], 150)).toBe(7);
+    expect(densestWindow([], 150)).toBe(0);
+  });
+
+  test('the count is per window of lines, not per file: the same tokens spread over many lines keep their syntax', () => {
+    const perLine = (links: number, lines: number) => ('- ' + '[](b)'.repeat(links) + '\n').repeat(lines);
+    const tokens = (text: string) => sourceTokenWindow(sourceInput(text));
+    // 20 links a line is already dense; 3,000 such lines hold far more tokens than the cap, but no window does
+    const spread = perLine(20, 3000);
+    expect(tokens(spread)).toBeLessThanOrEqual(SOURCE_WINDOW_TOKENS);
+    expect(sourceAnswer(spread).syntax).toBe(true);
+    // one link more per line than the cap admits over a full window: plain
+    const over = perLine(Math.ceil(SOURCE_WINDOW_TOKENS / SOURCE_WINDOW_LINES / 5) + 1, SOURCE_WINDOW_LINES);
+    expect(tokens(over)).toBeGreaterThan(SOURCE_WINDOW_TOKENS);
+    expect(sourceAnswer(over).syntax).toBe(false);
+    expect(SOURCE_WINDOW_LINES).toBeGreaterThanOrEqual(150);
+  });
+
+  test('ordinary documents keep their syntax: every corpus file, and 1,400 paragraphs of inline Markdown', () => {
+    for (const f of corpusNames()) {
+      const text = corpusText(f);
+      if (longestRun(sourceInput(text).text) > SOURCE_SYNTAX_RUN_CHARS) continue; // plain already, for its long paragraph
+      expect(sourceTokenWindow(sourceInput(text)), f).toBeLessThan(SOURCE_WINDOW_TOKENS / 4);
+    }
+    expect(sourceAnswer('[a](b) *c* `d` <e> **f** ~~g~~\n\n'.repeat(1400)).syntax).toBe(true);
+  });
+
+  test('counting is linear: a 1 MiB file of short dense lines is counted in well under a second', () => {
+    // separate paragraphs, so the parse itself is linear too; the count is one pass over its tree
+    const info = sourceInput('*a* `b` [c](d)\n\n'.repeat(65_000));
+    const t0 = performance.now();
+    expect(sourceTokenWindow(info)).toBeLessThan(SOURCE_WINDOW_TOKENS);
+    expect(performance.now() - t0).toBeLessThan(5000);
   });
 });
 

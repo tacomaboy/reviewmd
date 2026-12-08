@@ -3,6 +3,7 @@ import { Compartment, type Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { useEffect, useRef } from 'react';
 import type { GuardedSource } from './parse-guard';
+import { putAway } from './put-away';
 import { sourceState } from './source-state';
 
 export { sourceInput, sourceState, type SourceStateOptions } from './source-state';
@@ -40,8 +41,9 @@ export type SourceViewProps = { source: GuardedSource; theme: 'light' | 'dark'; 
 /**
  * Read-only CodeMirror 6 over the file's text. CodeMirror is mounted in a shadow root: there it adds its styles as a
  * constructable stylesheet, which the page's `style-src 'self'` allows, where a <style> element would be blocked.
- * The view is built once per guarded file and kept while hidden (R105, R112); a theme change reconfigures one compartment and never
- * rebuilds it (R96).
+ * The view is built once per guarded file and kept, with its layout, while it is not shown (R105, R112, R126: `hidden`
+ * puts it away with a class, not the hidden attribute); a theme change reconfigures one compartment and never rebuilds
+ * it (R96).
  */
 export function SourceView({ source, theme, hidden }: SourceViewProps) {
   const host = useRef<HTMLDivElement>(null);
@@ -59,5 +61,5 @@ export function SourceView({ source, theme, hidden }: SourceViewProps) {
     const cur = view.current;
     if (cur) cur.view.dispatch({ effects: cur.themes.reconfigure(themeExtension(theme)) });
   }, [theme]);
-  return <div data-role="source-view" data-syntax={source.syntax ? 'markdown' : 'plain'} hidden={hidden} ref={host} />;
+  return <div data-role="source-view" data-syntax={source.syntax ? 'markdown' : 'plain'} {...putAway(hidden === true)} ref={host} />;
 }

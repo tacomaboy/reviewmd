@@ -115,9 +115,12 @@ describe('DocumentView', () => {
     expect(sv).not.toBeNull();
     expect(sv!.shadowRoot?.querySelector('.cm-editor')).not.toBeNull();
     expect(sv!.shadowRoot?.querySelector('.cm-content')?.textContent).toContain('line two');
-    expect(host.querySelector('[data-role="doc-body"]')!.hasAttribute('hidden')).toBe(true);
+    // R126: the view that is not shown keeps its layout: it is put away with a class (and made inert), never `hidden`
+    const body = host.querySelector('[data-role="doc-body"]')!;
+    expect([body.classList.contains('rmd-view-off'), body.hasAttribute('inert'), body.getAttribute('aria-hidden'), body.hasAttribute('hidden')]).toEqual([true, true, 'true', false]);
+    expect([sv!.classList.contains('rmd-view-off'), sv!.hasAttribute('inert'), sv!.hasAttribute('hidden')]).toEqual([false, false, false]);
     await act(async () => { btn('Rendered').click(); });
-    expect(host.querySelector('[data-role="doc-body"]')!.hasAttribute('hidden')).toBe(false);
+    expect([body.classList.contains('rmd-view-off'), body.hasAttribute('inert'), body.getAttribute('aria-hidden'), body.hasAttribute('hidden')]).toEqual([false, false, null, false]);
   });
 
   test('the Worker could not be loaded (load_failed): the "couldn\'t load" message with Try again, which runs the guard again', async () => {
@@ -179,7 +182,7 @@ describe('DocumentView', () => {
     expect(cm).not.toBeNull();
     for (const [mode, hidden] of [['Rendered', true], ['Source', false], ['Rendered', true], ['Source', false]] as const) {
       await act(async () => { btn(mode).click(); });
-      expect(sv()!.hasAttribute('hidden'), mode).toBe(hidden);
+      expect([sv()!.classList.contains('rmd-view-off'), sv()!.hasAttribute('inert'), sv()!.getAttribute('aria-hidden') === 'true', sv()!.hasAttribute('hidden')], mode).toEqual([hidden, hidden, hidden, false]);
       expect(sv()!.shadowRoot!.querySelector('.cm-editor')).toBe(cm);
     }
   });

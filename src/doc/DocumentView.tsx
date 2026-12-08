@@ -3,6 +3,7 @@ import type { Gateway, PrRef } from '../../shared/gateway/types';
 import './doc.css';
 import { EXTERNAL_REL, githubFileUrl } from './links';
 import { guardParse, plainSource, type GuardedSource, type GuardedText } from './parse-guard';
+import { putAway } from './put-away';
 import { createReviewEditor, DocumentTooComplex, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
 import { SourceView } from './SourceView';
 
@@ -89,7 +90,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   const doc = ready?.doc ?? null;
   const source = ready?.source ?? null;
   const renderer = mermaid ?? noMermaid;
-  // R105/R112: the Source view is built the first time it is asked for, then kept (hidden) for this guarded file. Each
+  // R105/R112: the Source view is built the first time it is asked for, then kept (put away, R126) for this guarded file. Each
   // guard answer is a new object, so reopening a file (or another file with the same text) builds nothing until asked.
   const [sourceFor, setSourceFor] = useState<GuardedSource | null>(null);
   // R114: the notice's "Show the source", remembered for the notice it was asked on (another file starts closed).
@@ -159,7 +160,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
         <button type="button" aria-pressed={mode === 'source'} onClick={() => setMode('source')}>Source</button>
       </div>
       {drawFailed ? <p role="alert">ReviewMD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
-      <div data-role="doc-body" ref={body} hidden={mode !== 'rendered'} />
+      <div data-role="doc-body" ref={body} {...putAway(mode !== 'rendered')} />
       {ready !== null && (mode === 'source' || sourceFor === ready.source) ? <SourceView source={ready.source} theme={theme} hidden={mode !== 'source'} /> : null}
     </div>
   );

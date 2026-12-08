@@ -27,6 +27,12 @@ describe('doc.css', () => {
     expect(rule('.rmd-chip-body pre')).toContain('contain-intrinsic-size: auto');
   });
 
+  test('R126: the view that is not shown is put away with content-visibility, which keeps its layout; nothing here uses display: none', () => {
+    const r = rule('.doc .rmd-view-off');
+    expect(r).toContain('content-visibility: hidden');
+    expect(css).not.toMatch(/display:\s*none/);
+  });
+
   test('a preview scrolls sideways inside its chip, painting and taking clicks only inside its box', () => {
     const r = rule(".rmd-chip [data-role='html-preview']");
     expect(r).toContain('overflow-x: auto');

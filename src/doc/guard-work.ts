@@ -8,7 +8,7 @@ import { codeBlocksOf, htmlBlocksOf, languageOf } from './code-blocks';
 import {
   DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MARGIN_MS, HIGHLIGHT_MAX_RANGES,
   HIGHLIGHT_POST_EVERY_MS, HIGHLIGHT_SLOW_GRAMMARS, HIGHLIGHT_USUAL_MS_PER_CHAR2, HIGHLIGHT_WORST_MS_PER_CHAR2, HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_WORKER_BUDGET_MS,
-  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, splitsPair,
+  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES, SOURCE_WINDOW_TOKENS, splitsPair,
   type DocJson, type HighlightPlan, type WorkerMessage,
 } from './guard-protocol';
 import { githubShape } from './renderer/github-shape';
@@ -432,15 +432,73 @@ function startsBlock(text: string, start: number, at: number): boolean {
   return false;
 }
 
+type SourceTree = NonNullable<ReturnType<typeof ensureSyntaxTree>>;
+
+/** R126: the largest sum of any `window` consecutive entries of `counts`. A sliding sum: linear. */
+export function densestWindow(counts: ArrayLike<number>, window: number): number {
+  let sum = 0;
+  let max = 0;
+  for (let i = 0; i < counts.length; i++) {
+    sum += counts[i]!;
+    if (i >= window) sum -= counts[i - window]!;
+    if (sum > max) max = sum;
+  }
+  return max;
+}
+
+/**
+ * R126: for each of the state's lines (as CodeMirror splits them), how many syntax tree nodes cover it. Every token
+ * CodeMirror draws on a line is the text of one node on that line, or the text between a node's children there, so
+ * this bounds what the line can draw (a node that spans many lines counts on each, as it is drawn on each). One pass
+ * over the tree; a node's lines are recorded as a start and an end, then summed, so a node costs the same however
+ * many lines it covers. Linear in the tree and the lines.
+ */
+function nodesPerLine(state: ReturnType<typeof sourceState>, tree: SourceTree): Int32Array {
+  const doc = state.doc;
+  const marks = new Int32Array(doc.lines + 2);
+  let line = doc.line(1);
+  tree.iterate({
+    enter: (node) => {
+      if (node.type.isTop) return;
+      // Nodes are entered in the order they start, so the line only ever moves forward.
+      while (node.from > line.to && line.number < doc.lines) line = doc.line(line.number + 1);
+      const end = node.to > node.from ? node.to - 1 : node.to;
+      const last = end <= line.to ? line.number : doc.lineAt(end).number;
+      marks[line.number - 1]!++;
+      marks[last]!--;
+    },
+  });
+  const counts = new Int32Array(doc.lines);
+  let open = 0;
+  for (let i = 0; i < counts.length; i++) {
+    open += marks[i]!;
+    counts[i] = open;
+  }
+  return counts;
+}
+
+/**
+ * R126: the most syntax tree nodes any SOURCE_WINDOW_LINES consecutive lines of this input hold, on its finished syntax
+ * tree (however long that takes: the Worker asks only through sourceSyntaxCleared, which bounds the parse first).
+ */
+export function sourceTokenWindow(info: SourceInfo): number {
+  const state = sourceState(info, { syntax: true });
+  const tree = ensureSyntaxTree(state, state.doc.length, 60_000);
+  return tree === null ? Infinity : densestWindow(nodesPerLine(state, tree), SOURCE_WINDOW_LINES);
+}
+
 /**
  * R105: true when the Source view's own EditorState for this input (sourceState, the same lines and parser the view will
- * have) finishes its whole syntax tree within 150 ms. Building the state is inside the timed region (R121).
+ * have) finishes its whole syntax tree within 150 ms. Building the state is inside the timed region (R121). R126: and
+ * no window of lines the view can draw at once holds more syntax tokens than SOURCE_WINDOW_TOKENS. The count walks a
+ * tree that was built inside the budget, once, so it is bounded by the same budget's worth of nodes.
  */
 export function sourceSyntaxCleared(info: SourceInfo, now: () => number = () => performance.now()): boolean {
   const t0 = now();
   const state = sourceState(info, { syntax: true });
   const tree = ensureSyntaxTree(state, state.doc.length, SOURCE_SYNTAX_BUDGET_MS);
-  return tree !== null && now() - t0 <= SOURCE_SYNTAX_BUDGET_MS;
+  if (tree === null || now() - t0 > SOURCE_SYNTAX_BUDGET_MS) return false;
+  return densestWindow(nodesPerLine(state, tree), SOURCE_WINDOW_LINES) <= SOURCE_WINDOW_TOKENS;
 }
 
 export type AnswerOptions = { now?: () => number; /** R121: the page's random key for the Source hash. */ seed?: number };

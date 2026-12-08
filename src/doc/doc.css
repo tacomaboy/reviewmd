@@ -3,6 +3,9 @@
 .doc-toolbar { display: flex; gap: 0.25rem; margin-bottom: 0.75rem; }
 .doc-notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
 .doc-toolbar button[aria-pressed='true'] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+/* R126: the view that is not shown (Rendered or Source) keeps its layout: its content is skipped, not removed, so it
+   takes no room (its box is empty), is not painted, cannot be focused or found, and coming back to it lays nothing out. */
+.doc .rmd-view-off { content-visibility: hidden; }
 
 .doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: break-word; }
 .doc .ProseMirror h1, .doc .ProseMirror h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
