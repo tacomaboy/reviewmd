@@ -64,6 +64,8 @@ const LOSSY: Array<[string, string, string[]]> = [
   ['E49: head > title', '<head><title>ZQ49</title></head>', ['ZQ49']],
   ['a partial hide inside a normal block', '<div><p>Setup is described below.</p><div is="x">PARTIAL-HIDDEN do not merge before the key is rotated.</div><p>That is all.</p></div>', ['Setup is described below.', 'PARTIAL-HIDDEN', 'That is all.']],
   ['a partial hide inside <details>', '<details><summary>Steps</summary><p>One.</p><div is="x">PARTIAL-HIDDEN two.</div><p>Three.</p></details>', ['Steps', 'One.', 'PARTIAL-HIDDEN', 'Three.']],
+  // R129 (reverify3 allowlist #0, case 7)
+  ['noscript at the start of a block', '<noscript>\nNOSCRIPT-TEXT run the migration <b>first</b>\n</noscript>\n<p>after-noscript</p>', ['NOSCRIPT-TEXT', 'first', 'after-noscript']],
 ];
 
 describe('R117: previews never silently lose text', () => {

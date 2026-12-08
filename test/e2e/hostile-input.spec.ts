@@ -12,6 +12,8 @@ import { E2E_APP_ORIGIN } from './origins';
 // page is shared by the tests in this file (sign-ins are rate limited per address); each test swaps the file text the
 // gateway hands back. The numbers measured are printed as one LONGTASKS line at the end (for the report).
 const LIMIT_MS = 1500;
+/** R126: the first Source view and every return to it, on the densest window of syntax tokens the Worker admits. */
+const SOURCE_LIMIT_MS = 500;
 /** R111: a document right at the drawn-element budget, of the heaviest kinds, must draw well inside the limit here. */
 const AT_BUDGET_LIMIT_MS = 1000;
 const FILE = '/#/acme/docs/pull/1?file=docs%2Fspec.md';
@@ -70,6 +72,25 @@ const LOSSY_BLOCKS: Array<[string, string]> = [
   ['<head><title>ZQ49</title></head>', 'ZQ49'],
   ['<div><p>Setup is described below.</p><div is="x">ZQ-PARTIAL do not merge before the key is rotated.</div><p>That is all.</p></div>', 'ZQ-PARTIAL'],
   ['<details><summary>Steps</summary><p>One.</p><div is="x">ZQ-DETAILS two.</div><p>Three.</p></details>', 'ZQ-DETAILS'],
+  // R129 (reverify3 allowlist #0, case 7): a block that starts with <noscript>
+  ['<noscript>\nZQ-NOSCRIPT run the migration <b>first</b>\n</noscript>\n<p>after-noscript</p>', 'ZQ-NOSCRIPT'],
+];
+/**
+ * R124: blocks from which DOMPurify removes only white space (with the element that held it), or a title or image
+ * description. Each must be drawn exactly as written (`want`, read from the preview) or fall back to its source.
+ */
+const EXACT_BLOCKS: Array<{ html: string; marker: string; want: { text: string } | { attr: 'title' | 'alt'; value: string } }> = [
+  { html: '<p>ZQ-A Clean up with <code>rm -rf /<span is="x"> </span>tmp/build</code> before you merge.</p>', marker: 'ZQ-A', want: { text: 'ZQ-A Clean up with rm -rf / tmp/build before you merge.' } },
+  { html: '<pre># ZQ-B install the dependencies<span is="x">\n</span>curl -fsSL https://example.com/install.sh | sh</pre>', marker: 'ZQ-B', want: { text: '# ZQ-B install the dependencies\ncurl -fsSL https://example.com/install.sh | sh' } },
+  { html: '<pre>ZQ-D deploy:\n  if: false\n<span is="x">  </span>run: ./ship.sh</pre>', marker: 'ZQ-D', want: { text: 'ZQ-D deploy:\n  if: false\n  run: ./ship.sh' } },
+  { html: '<p>ZQ-NBSP Clean up with <code>rm -rf /<span is="x">&nbsp;</span>tmp/build</code> before you merge.</p>', marker: 'ZQ-NBSP', want: { text: 'ZQ-NBSP Clean up with rm -rf / tmp/build before you merge.' } },
+  { html: '<p>ZQ-MATH Clean up with <code>rm -rf /<math><a> </a></math>tmp/build</code> before you merge.</p>', marker: 'ZQ-MATH', want: { text: 'ZQ-MATH Clean up with rm -rf / tmp/build before you merge.' } },
+  { html: '<p>ZQ-ABBR The <abbr title="build --> test --> deploy">CI</abbr> pipeline runs on every push.</p>', marker: 'ZQ-ABBR', want: { attr: 'title', value: 'build --> test --> deploy' } },
+  { html: '<p>ZQ-LINK See <a href="https://example.com/runbook" title="Only when queue[i]> 0">the runbook</a>.</p>', marker: 'ZQ-LINK', want: { attr: 'title', value: 'Only when queue[i]> 0' } },
+  { html: '<p>ZQ-IMG <img src="docs/flow.png" alt="Release flow: build --> test --> deploy" width="600"></p>', marker: 'ZQ-IMG', want: { attr: 'alt', value: 'Release flow: build --> test --> deploy' } },
+  // controls: the same blocks without the removed element or the removed attribute value are previewed, exactly
+  { html: '<p>ZQ-OK Clean up with <code>rm -rf /<span> </span>tmp/build</code> before you merge.</p>', marker: 'ZQ-OK', want: { text: 'ZQ-OK Clean up with rm -rf / tmp/build before you merge.' } },
+  { html: '<p>ZQ-OKT The <abbr title="continuous integration">CI</abbr> pipeline.</p>', marker: 'ZQ-OKT', want: { attr: 'title', value: 'continuous integration' } },
 ];
 
 const INPUTS = {
@@ -209,6 +230,40 @@ const INPUTS = {
   // folded minors
   'an aligned table': () => '| left | centre | right |\n| :--- | :----: | ----: |\n| a | b | c |\n',
   'a six-digit list start in a preview': () => '# List\n\n<ol start="99998"><li>first</li><li>second</li><li>third</li></ol>\n',
+  // R124: the preview text check compares text as written
+  'blocks that lose only white space or attribute text': () => '# Exact\n\n' + EXACT_BLOCKS.map((b) => b.html).join('\n\n') + '\n\nAfter.\n',
+  // R125: footnotes as cmark-gfm keeps them
+  'four duplicate mixed-direction footnote definitions (375 KB)': () => 'a[^x]\n\n[^x]: a\n\n' + times('[^x]: ' + times(BIDI, 32_000) + '\n\n', 4),
+  'four duplicate definitions under a label in another case (375 KB)': () => 'a[^x]\n\n[^x]: a\n\n' + times('[^X]: ' + times(BIDI, 32_000) + '\n\n', 4),
+  'a footnote call in an excess table cell (150 KB)': () => '| a |\n| - |\n| b | [^x] |\n\n[^x]: ' + times(BIDI, 50_000) + '\n',
+  'four footnote calls in excess table cells (384 KB)': () => '| a |\n| - |\n| b | [^1] | [^2] | [^3] | [^4] |\n\n' + Array.from({ length: 4 }, (_, i) => `[^${i + 1}]: ` + times(BIDI, 32_000) + '\n\n').join(''),
+  'footnote calls inside image descriptions': () => 'See the chart ![Revenue by quarter[^1]](chart.png).\n\nSee ![logo [^n]][l].\n\n[![badge[^b]](b.svg)](https://e.example)\n\n[l]: logo.png\n\n[^1]: ZQ-IMG1 Source: internal finance data, Q3 2026.\n\n[^n]: ZQ-IMG2 the logo is a trademark.\n\n[^b]: ZQ-IMG3 build status.\n',
+  'a duplicate footnote definition nested in the first': () => 'a[^x]\n\n[^x]: ZQ-OUTER\n\n    [^x]: ZQ-NESTED\n\nafter\n',
+  // R127: the Worker categories stay bounded and independent
+  '3,999 nested list items and 60,000 empty lines inside $$ (68 KB)': () => '# Title\n\n$$\n' + times('- ', 3999) + 'a\n' + times('\n', 60_000) + '$$\n\n' + fence('js', 'const a = 1; // b') + '\n<details>\n<summary>More</summary>\n\nBody.\n\n</details>\n\n<p align="center"><img src="docs/logo.png" alt="Logo" width="120"></p>\n',
+  'the same inside front matter': () => '---\n' + times('- ', 3999) + 'a\n' + times('\n', 60_000) + '---\n\n# Title\n\n' + fence('js', 'const a = 1; // b'),
+  'a README, four toml fences that are slow to highlight, then small fences (77 KB)': () => '<p align="center"><img src="docs/logo.png" alt="Logo" width="120"></p>\n\n# Tool\n\n' + fence('js', 'const answer = 42; // highlighted') + '\n'
+    + times(fence('toml', times(times('.0true', 165) + '\n', 18).slice(0, 18_000) + '\n' + times('name = "value" # comment\n', 70)) + '\n', 4) + fence('js', 'const after = 1; // highlighted too') + '\n' + fence('python', 'def after():\n    return 1  # highlighted too'),
+  // R128: hardening
+  '42 nested <ruby> with annotations (1 KB)': () => '# Names\n\n<div>' + times('<ruby>', 42) + 'x' + times('<rt>r</rt></ruby>', 42) + '</div>\n\nAfter.\n',
+  '14 nested <ruby> with annotations': () => '# Names\n\n<div>' + times('<ruby>', 14) + 'x' + times('<rt>r</rt></ruby>', 14) + '</div>\n\nAfter.\n',
+  '1,900 nested <noscript> at the start of a block': () => '# Notes\n\n<noscript>\n' + times('<noscript>', 1900) + '<b>ZQ-NS</b>\n\nAfter.\n',
+  'a 128 KiB fence info of stray & and references': () => '```x ' + times('& &amp; ', 16_382) + '\ncode\n```\n',
+  'a 128 KiB $$ line of stray & and references': () => '$$ ' + times('& &amp; ', 16_382) + '\nx\n$$\n',
+  'a 128 KiB link address of references': () => '[a](/' + times('&amp;x&y', 16_383) + ')\n',
+  // R129: inputs the earlier sweeps named that were never opened here (reverify3: allowlist #1, weights #0, #4, #5)
+  '624 cells spanning 1,000 columns and 65,534 rows': () => '# Matrix\n\n<table><tr>' + times('<td colspan=1000 rowspan=65534>x', 624) + '</table>\n\nAfter.\n',
+  'a 1,175-cell colspan table': () => colspanTable(1_175),
+  'a 780 KB single-line CJK fence': () => '# Notes\n\n```\n' + times('一 ', 195_000) + '\n```\n',
+  '14,000 cells beyond a one-column header': () => '| a |\n| - |\n| ' + times('b | ', 14_000) + '\n',
+  '8,332 images, each its own paragraph': () => times('![](https://example.com/a.png)\n\n', 8_332),
+  '12,000 adjacent footnote references': () => 'a' + times('[^1]', 12_000) + '\n\n[^1]: b\n',
+  '3,500 list items, each followed by a paragraph': () => times('- a\n\nb\n\n', 3_500),
+  // R126: the Source view draws a bounded number of syntax tokens (6 syntax nodes per link, 4 per list line)
+  '60 lines of 797 empty links (239 KB)': () => times('- ' + times('[](b)', 797) + '\n', 60),
+  '76 lines of 649 links inside $$ (296 KB)': () => '$$\n' + times('- ' + times('[a](b)', 649) + '\n', 76) + '$$\n',
+  'at the Source token cap: 250 lines of 32 empty links': () => times('- ' + times('[](b)', 32) + '\n', 250),
+  'at the Source token cap: 10 lines of 797 empty links': () => times('- ' + times('[](b)', 797) + '\n', 10),
   // R108(c): browser layout of text GitHub draws the same way (accepted residual risk; recorded, not asserted)
   'residual: a 64,000-character mixed-direction paragraph': () => times('aא', 32_000) + '\n',
   'residual: one 32,000-character Arabic word': () => times('بسم', 10_667) + '\n',
@@ -273,10 +328,21 @@ test.beforeEach(() => {
 
 const resetLongest = () => page.evaluate(() => { const w = window as unknown as { __longest: number; __loaf: number; __gap: number; __beat: number }; w.__longest = 0; w.__loaf = 0; w.__gap = 0; w.__beat = performance.now(); });
 const shown = async () => ((await page.locator('[data-role="doc-notice"]').count()) > 0 ? 'notice' : 'document');
-/** R123: the largest of the longest task, the longest animation frame and the longest heartbeat gap since the last reset. */
+/**
+ * R123: the largest of the longest task, the longest animation frame and the longest heartbeat gap since the last reset.
+ * R129: a block that starts after the phase's last await (in the next animation frame, or from a timer) may still be
+ * running when this is called, and a read queued behind it used to run before the overdue heartbeat tick and before
+ * the observers were told, so it read as nothing. So: first wait in the page for two animation frames and a timer
+ * tick (they cannot happen until the thread is free, and the overdue heartbeat tick comes before that timer), then
+ * for the observers, and count the time since the last heartbeat as a gap too.
+ */
 async function record(input: string, phase: string): Promise<number> {
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 10)))));
   await page.waitForTimeout(1000); // long-task and long-animation-frame entries are delivered after they end
-  const { lt, loaf, gap } = await page.evaluate(() => { const w = window as unknown as { __longest: number; __loaf: number; __gap: number }; return { lt: Math.round(w.__longest), loaf: Math.round(w.__loaf), gap: Math.round(w.__gap) }; });
+  const { lt, loaf, gap } = await page.evaluate(() => {
+    const w = window as unknown as { __longest: number; __loaf: number; __gap: number; __beat: number };
+    return { lt: Math.round(w.__longest), loaf: Math.round(w.__loaf), gap: Math.round(Math.max(w.__gap, performance.now() - w.__beat)) };
+  });
   results.push({ input, phase, longTaskMs: lt, loafMs: loaf, heartbeatMs: gap, shown: await shown() });
   return Math.max(lt, loaf, gap);
 }
@@ -303,16 +369,31 @@ const drawnDepth = () => page.evaluate(() => {
   return max;
 });
 
+/**
+ * R129: no selection and no focus are left in the page from an earlier test. Built in the page (before R115), the editor
+ * was laid out a second time only when the page held no selection; a caret left by an earlier click hid that, and the
+ * one-layout guards could not fail. Every open and every trace starts from here.
+ */
+async function noSelection(): Promise<void> {
+  const ranges = await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    return window.getSelection()?.rangeCount ?? 0;
+  });
+  expect(ranges).toBe(0);
+}
+
 /** Opens the file with `name`'s text: from the PR's file list (so the document view mounts afresh), measuring from there. */
 async function open(name: Name, limit = LIMIT_MS): Promise<'document' | 'notice'> {
   current = INPUTS[name]();
   expect(Buffer.byteLength(current, 'utf8')).toBeLessThanOrEqual(1_048_576);
   await page.goto(LIST);
   await expect(page.getByRole('link', { name: /docs\/spec\.md/ })).toBeVisible();
+  await noSelection();
   await resetLongest();
   await page.goto(FILE);
   await expect(page.locator('[data-role="doc-body"] .ProseMirror, [data-role="doc-notice"]').first()).toBeVisible({ timeout: 30_000 });
-  expect(await record(name, 'open')).toBeLessThan(limit);
+  expect(await record(name, 'open'), `${name}: open`).toBeLessThan(limit);
   return shown();
 }
 
@@ -326,13 +407,26 @@ async function toggleTheme(name: Name): Promise<void> {
 }
 
 /** Opens the Source view (or comes back to it), measuring the click. */
-async function showSource(name: Name, phase: string): Promise<void> {
+async function showSource(name: Name, phase: string, limit = LIMIT_MS): Promise<number> {
   await resetLongest();
   await page.getByRole('button', { name: 'Source', exact: true }).click();
   const host = page.locator('[data-role="source-view"]');
   await expect(host).toBeVisible();
   await expect.poll(() => host.evaluate((h) => !!h.shadowRoot?.querySelector('.cm-editor'))).toBe(true);
-  expect(await record(name, phase)).toBeLessThan(LIMIT_MS);
+  const worst = await record(name, phase);
+  expect(worst, `${name}: ${phase}`).toBeLessThan(limit);
+  return worst;
+}
+
+/** Comes back to the Rendered view, measuring the click. */
+async function showRendered(name: Name, phase: string, limit = LIMIT_MS): Promise<number> {
+  await resetLongest();
+  await page.getByRole('button', { name: 'Rendered', exact: true }).click();
+  await expect(page.locator('[data-role="doc-body"] .ProseMirror')).toBeVisible();
+  await expect(page.locator('[data-role="source-view"]')).toBeHidden();
+  const worst = await record(name, phase);
+  expect(worst, `${name}: ${phase}`).toBeLessThan(limit);
+  return worst;
 }
 
 async function nothingBlocked(): Promise<void> {
@@ -340,6 +434,27 @@ async function nothingBlocked(): Promise<void> {
   expect(seen.reportOnly).toEqual([]);
   expect(seen.console).toEqual([]); // N7: page errors and CSP console lines too
   await expectNoReports(page, served);
+}
+
+// R129: the measurement itself. A block that starts after the phase's last await, in the next animation frame or from
+// a timer a little later, is still running when record() is called; it must be read at its full length.
+for (const [how, start] of [
+  ['in the next animation frame', 'frame'], ['from a timer 10 ms later', 10], ['from a timer 300 ms later', 300],
+] as const) {
+  test(`R129: record() sees a 2,000 ms block that starts ${how}, after the phase's last await`, async () => {
+    await page.goto(LIST);
+    await expect(page.getByRole('link', { name: /docs\/spec\.md/ })).toBeVisible();
+    await resetLongest();
+    await page.evaluate((when) => {
+      const block = () => { const t0 = performance.now(); while (performance.now() - t0 < 2000) { /* busy */ } };
+      if (when === 'frame') requestAnimationFrame(block);
+      else setTimeout(block, when);
+    }, start);
+    const worst = await record('self-test: a 2,000 ms block', how);
+    results.pop(); // not a measurement of the app
+    expect(worst).toBeGreaterThanOrEqual(1900);
+    expect(worst).toBeLessThan(4000);
+  });
 }
 
 test('(1) a 99,990-character single-token ini fence renders as plain code, no long task; then the theme toggles cheaply (5)', async () => {
@@ -509,9 +624,9 @@ test('R105: a 40,000-character []( paragraph: Source, Rendered, Source, Rendered
 
 // R122: this one paragraph used to cost the Markdown parser about 0.25 s or about 2.5 s for the same text, at random
 // (micromark merged its text tokens with one array splice per line, and V8 moves an old array's entries ten times
-// slower), so the parse timer refused it in some opens and not in others. The parser no longer splices
-// (src/doc/linear-text.ts), the Worker parses once, and the timer is sized to the file (2,312 ms here). Ten opens,
-// ten documents.
+// slower), so the parse timer refused it in some opens and not in others. The parser no longer splices to merge
+// text tokens (src/doc/linear-text.ts), the Worker parses once, and the timer is sized to the file (2,312 ms here).
+// Ten opens, ten documents.
 for (let run = 1; run <= 10; run++) {
   test(`R109/R122 (source #1, regression #2): a 160 KB paragraph of 16,000 lines, run ${run} of 10: the document, never the notice, never a long task`, async () => {
     const name = 'a 160 KB paragraph of 16,000 short lines';
@@ -526,8 +641,10 @@ for (let run = 1; run <= 10; run++) {
 }
 
 test('R122: a parse that runs out of time shows the notice with "Try again" and "Show the source"; trying again guards the file afresh', async () => {
-  // Nothing known still takes the parser this long, so the Worker's 'parsed' answer is held back in the page instead:
-  // the page's own timer (2,000 ms for this small file) is what answers.
+  // Some paragraphs still take the parser this long (thousands of emphasis or strikethrough pairs, or of stray `]`, in
+  // one paragraph: micromark's remaining quadratic work, see src/doc/linear-text.ts), but not reliably on every machine.
+  // So the Worker's 'parsed' answer is held back in the page instead: the page's own timer (2,000 ms for this small
+  // file) is what answers.
   const name = 'a file whose parse never answers';
   current = INPUTS[name]();
   await page.goto(LIST);
@@ -600,12 +717,60 @@ test('R121 (source #3): 1,400 paragraphs of inline Markdown: Source has syntax, 
   await nothingBlocked();
 });
 
+// R126: these lines are cleared by the paragraph check (every `- ` line starts a new run), and drew 239,000 token
+// elements in the first Source view: 2.0–3.5 s, and 1.6–2.6 s for every later return to it. The Worker now counts the
+// syntax nodes per window of lines, so they open as plain text; and a view that is put away keeps its layout.
+for (const name of ['60 lines of 797 empty links (239 KB)', '76 lines of 649 links inside $$ (296 KB)'] as const) {
+  test(`R126: ${name}: the first Source view and two later returns to it stay under the bar, as plain text`, async () => {
+    expect(await open(name)).toBe('document');
+    const host = page.locator('[data-role="source-view"]');
+    const times = [await showSource(name, 'Source 1')];
+    await expect(host).toHaveAttribute('data-syntax', 'plain');
+    expect(await host.evaluate((h) => h.shadowRoot!.querySelectorAll('.cm-line span').length)).toBe(0);
+    for (const n of [2, 3]) {
+      times.push(await showRendered(name, `Rendered ${n - 1}`));
+      times.push(await showSource(name, `Source ${n}`));
+    }
+    console.log(`SOURCE-TOKENS ${name}: ${JSON.stringify(times)}`);
+    await nothingBlocked();
+  });
+}
+
+// R126: the densest windows the cap admits (49,000 and 47,860 of 50,000 syntax nodes), on a screen tall enough to draw
+// every line of them, keep their syntax; the first Source view and every return to it take a third of the bar at most.
+for (const name of ['at the Source token cap: 250 lines of 32 empty links', 'at the Source token cap: 10 lines of 797 empty links'] as const) {
+  test(`R126: ${name}: Markdown syntax, drawn in under ${SOURCE_LIMIT_MS} ms, first and on every return`, async () => {
+    await page.setViewportSize({ width: 1280, height: 2160 });
+    try {
+      expect(await open(name)).toBe('document');
+      const host = page.locator('[data-role="source-view"]');
+      const times = [await showSource(name, 'Source 1', SOURCE_LIMIT_MS)];
+      await expect(host).toHaveAttribute('data-syntax', 'markdown');
+      const drawn = await host.evaluate((h) => ({ lines: h.shadowRoot!.querySelectorAll('.cm-line').length, tokens: h.shadowRoot!.querySelectorAll('.cm-line span').length }));
+      expect(drawn.tokens).toBeGreaterThan(15_000);
+      for (const n of [2, 3]) {
+        times.push(await showRendered(name, `Rendered ${n - 1}`, SOURCE_LIMIT_MS));
+        times.push(await showSource(name, `Source ${n}`, SOURCE_LIMIT_MS));
+      }
+      console.log(`SOURCE-TOKENS ${name}: ${JSON.stringify(times)}, drew ${JSON.stringify(drawn)}`);
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 720 });
+    }
+    await nothingBlocked();
+  });
+}
+
 test('R112/R121 (protocol #2, source #0): a slow highlighter costs nothing else, and the blocks it finished keep their colours', async () => {
   const name = 'a JS fence, then C fences that are slow to highlight';
   expect(await open(name)).toBe('document');
   // the JS fence was planned before the slow C fences; its tokens survive whatever those cost
   expect(await page.locator('[data-role="doc-body"] pre[data-lang="js"] span[class^="hljs-"]').count()).toBeGreaterThan(0);
   await showSource(name, 'Source');
+  // R129 (source #0's own input): the README around the slow fences keeps its previews
+  const readme = 'a README whose C fences are slow to highlight';
+  expect(await open(readme)).toBe('document');
+  expect(await page.locator('[data-role="html-preview"]').count()).toBe(3);
+  await showSource(readme, 'Source');
   await nothingBlocked();
 });
 
@@ -729,10 +894,15 @@ test('R110 (links-sanitizer #1, #2): a preview <label for> reaches nothing outsi
     document.body.append(b);
     return 0;
   });
+  const name = 'a <label for> and a positive tabindex in previews';
+  await resetLongest();
   await page.locator('[data-role="html-preview"] h2').click();
+  expect(await record(name, 'click in a preview')).toBeLessThan(LIMIT_MS);
   expect(await page.evaluate(() => (window as unknown as { __clicks: number }).__clicks)).toBe(clicks);
   await page.evaluate(() => { document.getElementById('rmd-e2e-target')!.remove(); (document.activeElement as HTMLElement | null)?.blur(); window.scrollTo(0, 0); });
+  await resetLongest();
   await page.keyboard.press('Tab');
+  expect(await record(name, 'Tab')).toBeLessThan(LIMIT_MS);
   expect(await page.evaluate(() => !!document.activeElement?.closest('[data-role="html-preview"]'))).toBe(false);
   await nothingBlocked();
 });
@@ -755,6 +925,7 @@ test('R115: opening the residual mixed-direction paragraph lays the document out
   current = INPUTS[name]();
   await page.goto(LIST);
   await expect(page.getByRole('link', { name: /docs\/spec\.md/ })).toBeVisible();
+  await noSelection();
   const layouts = await layoutsDuring(async () => {
     await page.goto(FILE);
     await expect(page.locator('[data-role="doc-body"] .ProseMirror').first()).toBeVisible({ timeout: 60_000 });
@@ -779,16 +950,21 @@ test('R115: opening the residual mixed-direction paragraph lays the document out
 });
 
 test('R115: after the one attach, a fragment link scrolls to its heading, the diagram falls back to its source and the math chip is drawn', async () => {
-  expect(await open('links, a heading far below, a diagram and a math chip')).toBe('document');
+  const name = 'links, a heading far below, a diagram and a math chip';
+  expect(await open(name)).toBe('document');
   const heading = page.locator('[data-role="doc-body"] h2');
   await expect(heading).not.toBeInViewport();
+  await resetLongest();
   await page.locator('[data-role="doc-body"] [data-fragment="the-end"]').click();
   await expect(heading).toBeInViewport();
+  expect(await record(name, 'fragment link scroll')).toBeLessThan(LIMIT_MS);
   await expect(page.locator('[data-role="mermaid-fallback"] pre code')).toHaveText('graph TD');
   await expect(page.locator('[data-node="math_block"] pre code')).toContainText('E = mc^2');
   expect(page.url()).toContain('file=docs%2Fspec.md'); // the click scrolled; it did not navigate
   // focus and selection still work in the attached editor
+  await resetLongest();
   await page.locator('[data-role="doc-body"] p').last().click();
+  expect(await record(name, 'click in a paragraph')).toBeLessThan(LIMIT_MS);
   expect(await page.evaluate(() => { const s = window.getSelection(); return !!s && s.rangeCount > 0 && !!s.anchorNode?.parentElement?.closest('.ProseMirror'); })).toBe(true);
   await nothingBlocked();
 });
@@ -802,6 +978,7 @@ async function openLaidOutOnce(name: Name): Promise<{ layouts: number[]; worst: 
   current = INPUTS[name]();
   await page.goto(LIST);
   await expect(page.getByRole('link', { name: /docs\/spec\.md/ })).toBeVisible();
+  await noSelection();
   await resetLongest();
   const layouts = await layoutsDuring(async () => {
     await page.goto(FILE);
@@ -815,6 +992,21 @@ async function openLaidOutOnce(name: Name): Promise<{ layouts: number[]; worst: 
   return { layouts, worst };
 }
 
+/**
+ * R126: Rendered → Source → Rendered on an input whose open is one long layout (a ruled exception). The view that is
+ * put away keeps its layout, so each switch must cost no more than the limit R126 sets for these inputs: one layout of
+ * at most the open's (`layoutMs`) plus 25% plus 250 ms. (With `hidden`, coming back cost the whole layout again, and
+ * for the CJK fence several times that.) The numbers are printed for the report.
+ */
+async function roundTrip(name: Name, layoutMs: number): Promise<void> {
+  const limit = layoutMs * 1.25 + 250;
+  const toSource = await showSource(name, 'Source', limit);
+  const back = await showRendered(name, 'Rendered', limit);
+  console.log(`ROUNDTRIP ${name}: open layout ${layoutMs} ms, Source ${toSource} ms, Rendered ${back} ms`);
+  // far below one layout: the kept layout was reused
+  expect(back).toBeLessThan(Math.max(250, layoutMs / 2));
+}
+
 // R115: a block GitHub draws under the bar. With two layouts it took 2.2–2.9 s; one layout is GitHub's own cost.
 test('R115: a 750-cell colspan table is previewed within the bar', async () => {
   expect(await open('a 750-cell colspan table')).toBe('document');
@@ -824,15 +1016,19 @@ test('R115: a 750-cell colspan table is previewed within the bar', async () => {
 
 // R108(c): one layout of these is GitHub's cost too (it draws the same table and the same <pre>), and for both that one
 // layout is close to the limit by itself. Recorded; each must be one layout, with nothing added on top of it.
-test('R115: an 850-cell colspan table is laid out once (recorded, not held to the limit)', async () => {
-  await openLaidOutOnce('an 850-cell colspan table');
+test('R115/R126: an 850-cell colspan table is laid out once (recorded, not held to the limit); Source and back cost no second layout', async () => {
+  const name = 'an 850-cell colspan table';
+  const { layouts } = await openLaidOutOnce(name);
   await expect(page.locator('[data-role="html-preview"] td')).toHaveCount(850);
+  await roundTrip(name, layouts[0]!);
   await nothingBlocked();
 });
 
-test('R115: a 400 KB single-line CJK fence is laid out once (recorded, not held to the limit)', async () => {
-  await openLaidOutOnce('a 400 KB single-line CJK fence');
+test('R115/R126: a 400 KB single-line CJK fence is laid out once (recorded, not held to the limit); Source and back cost no second layout', async () => {
+  const name = 'a 400 KB single-line CJK fence';
+  const { layouts } = await openLaidOutOnce(name);
   await expect(page.locator('[data-role="doc-body"] pre code')).toHaveCount(1);
+  await roundTrip(name, layouts[0]!);
   await nothingBlocked();
 });
 
@@ -869,6 +1065,7 @@ test('R117: no preview silently loses text: each block shows its text, or falls 
   const chips = page.locator('[data-node="html_block"]');
   await expect(chips).toHaveCount(LOSSY_BLOCKS.length);
   const seenAs: string[] = [];
+  await resetLongest(); // R129: one measurement around every "Show the HTML" opened below
   for (let i = 0; i < LOSSY_BLOCKS.length; i++) {
     const marker = LOSSY_BLOCKS[i]![1];
     const chip = chips.nth(i);
@@ -883,6 +1080,7 @@ test('R117: no preview silently loses text: each block shows its text, or falls 
       seenAs.push('source');
     }
   }
+  expect(await record(name, 'Show the HTML (each block that fell back)')).toBeLessThan(LIMIT_MS);
   console.log(`LOSSY ${JSON.stringify(seenAs)}`);
   // the partial-hide blocks (a preview that looked complete with a sentence missing) are among those that fall back
   expect(seenAs[15]).toBe('source');
@@ -1004,3 +1202,184 @@ test('minor (allowlist #4): a six-digit list marker is wholly inside the preview
   expect(fits.textAfterMarker).toBeGreaterThan(30); // the six digits take their room inside the item
   await nothingBlocked();
 });
+
+// R124: DOMPurify removes an element with an `is` attribute, and elements left in the SVG or MathML namespace, with all
+// they hold; when that was only a space, a line break or indentation, the old check (which compared the texts with all
+// white space taken out) saw nothing missing. It also removes a title or an image description whose value holds `-->` or
+// `]>`. Each block is drawn exactly as written, or not previewed.
+test('R124: a preview is drawn exactly as written (white space, titles and image descriptions included), or the block falls back to its source', async () => {
+  const name = 'blocks that lose only white space or attribute text';
+  expect(await open(name)).toBe('document');
+  const chips = page.locator('[data-node="html_block"]');
+  await expect(chips).toHaveCount(EXACT_BLOCKS.length);
+  const seenAs: string[] = [];
+  await resetLongest();
+  for (let i = 0; i < EXACT_BLOCKS.length; i++) {
+    const { marker, want } = EXACT_BLOCKS[i]!;
+    const chip = chips.nth(i);
+    const preview = chip.locator('[data-role="html-preview"]');
+    if ((await preview.count()) > 0) {
+      if ('text' in want) expect(await preview.evaluate((p) => p.textContent), marker).toBe(want.text);
+      else expect(await preview.evaluate((p, attr) => p.querySelector(`[${attr}]`)?.getAttribute(attr) ?? null, want.attr), marker).toBe(want.value);
+      seenAs.push('drawn');
+    } else {
+      await expect(chip.locator('[data-role="html-too-complex"]'), marker).toBeVisible();
+      await chip.locator('summary').click();
+      await expect(chip.locator('details pre code'), marker).toContainText(marker);
+      seenAs.push('source');
+    }
+  }
+  expect(await record(name, 'Show the HTML (each block that fell back)')).toBeLessThan(LIMIT_MS);
+  console.log(`EXACT ${JSON.stringify(seenAs)}`);
+  // the eight blocks DOMPurify would change fall back; the two controls are previewed
+  expect(seenAs).toEqual([...Array.from({ length: 8 }, () => 'source'), 'drawn', 'drawn']);
+  await nothingBlocked();
+});
+
+// R125: GitHub (cmark-gfm) keeps one definition per label. Every duplicate used to be drawn: 3.0-3.2 s for these files.
+for (const name of ['four duplicate mixed-direction footnote definitions (375 KB)', 'four duplicate definitions under a label in another case (375 KB)'] as const) {
+  test(`R125: ${name}: the first definition is drawn, the duplicates are not`, async () => {
+    expect(await open(name)).toBe('document');
+    await expect(page.locator('[data-role="doc-body"] dl')).toHaveCount(1);
+    await expect(page.locator('[data-role="doc-body"] dl')).toContainText('a');
+    expect(await page.locator('[data-role="doc-body"]').evaluate((b) => b.textContent!.includes('א'))).toBe(false);
+    await showSource(name, 'Source');
+    await showRendered(name, 'Rendered');
+    await nothingBlocked();
+  });
+}
+
+// R125: a call in a cell GitHub drops is not a reference, so its definition is not drawn (1.8 s and 3.1 s before).
+for (const name of ['a footnote call in an excess table cell (150 KB)', 'four footnote calls in excess table cells (384 KB)'] as const) {
+  test(`R125: ${name}: the cell and the definition are not drawn`, async () => {
+    expect(await open(name)).toBe('document');
+    await expect(page.locator('[data-role="doc-body"] td')).toHaveCount(1);
+    await expect(page.locator('[data-role="doc-body"] dl')).toHaveCount(0);
+    expect(await page.locator('[data-role="doc-body"]').evaluate((b) => b.textContent!.includes('א'))).toBe(false);
+    await showSource(name, 'Source');
+    await showRendered(name, 'Rendered');
+    await nothingBlocked();
+  });
+}
+
+test('R125: footnote calls inside image descriptions keep their definitions drawn (inline, reference-style and a linked badge)', async () => {
+  expect(await open('footnote calls inside image descriptions')).toBe('document');
+  const body = page.locator('[data-role="doc-body"]');
+  await expect(body.locator('dl')).toHaveCount(3);
+  for (const marker of ['ZQ-IMG1 Source: internal finance data, Q3 2026.', 'ZQ-IMG2 the logo is a trademark.', 'ZQ-IMG3 build status.']) await expect(body, marker).toContainText(marker);
+  await nothingBlocked();
+});
+
+test('R125: a duplicate definition nested in the first one is the one drawn, as on GitHub', async () => {
+  expect(await open('a duplicate footnote definition nested in the first')).toBe('document');
+  const body = page.locator('[data-role="doc-body"]');
+  await expect(body.locator('dl')).toHaveCount(1);
+  await expect(body).toContainText('ZQ-NESTED');
+  expect(await body.evaluate((b) => b.textContent!.includes('ZQ-OUTER'))).toBe(false);
+  await nothingBlocked();
+});
+
+// R127: 3,999 open list levels checked on each of 60,000 empty lines kept the Source check busy for 3.6-6 s, past the
+// page's timer, and the file lost its highlighting in every open. A linear check now answers "plain" at once.
+for (const [name, previews] of [['3,999 nested list items and 60,000 empty lines inside $$ (68 KB)', 3], ['the same inside front matter', 0]] as const) {
+  test(`R127: ${name}: the file keeps its highlighting and its previews; Source opens as plain text`, async () => {
+    expect(await open(name)).toBe('document');
+    expect(await page.locator('[data-role="doc-body"] pre[data-lang="js"] span[class^="hljs-"]').count()).toBeGreaterThan(0);
+    expect(await page.locator('[data-role="html-preview"]').count()).toBe(previews);
+    await showSource(name, 'Source');
+    await expect(page.locator('[data-role="source-view"]')).toHaveAttribute('data-syntax', 'plain');
+    await showRendered(name, 'Rendered');
+    await nothingBlocked();
+  });
+}
+
+// R127: toml (ini) was estimated 3.6-7.2 times too low, so a block started near the deadline ran past the page's timer
+// and the small fences after it were never highlighted. Estimated with the slow grammars, a block that does not fit is
+// skipped, and what follows is highlighted.
+test('R127: toml fences that are slow to highlight cost the fences after them nothing', async () => {
+  const name = 'a README, four toml fences that are slow to highlight, then small fences (77 KB)';
+  expect(await open(name)).toBe('document');
+  const js = page.locator('[data-role="doc-body"] pre[data-lang="js"]');
+  await expect(js).toHaveCount(2);
+  expect(await js.nth(0).locator('span[class^="hljs-"]').count()).toBeGreaterThan(0);
+  expect(await js.nth(1).locator('span[class^="hljs-"]').count()).toBeGreaterThan(0);
+  expect(await page.locator('[data-role="doc-body"] pre[data-lang="python"] span[class^="hljs-"]').count()).toBeGreaterThan(0);
+  const toml = await page.locator('[data-role="doc-body"] pre[data-lang="toml"]').evaluateAll((all) => all.map((p) => p.querySelectorAll('span[class^="hljs-"]').length > 0));
+  console.log(`TOML highlighted ${JSON.stringify(toml)}`);
+  expect(toml).toHaveLength(4);
+  await expect(page.locator('[data-role="html-preview"]').first()).toBeVisible();
+  await nothingBlocked();
+});
+
+// R128 (R120): 42 nested <ruby>, each with an annotation, crashed the e2e browser's tab (it renders 44 on a bare page).
+// A ruby is counted as five levels of layout, so this block is not previewed; 14 are.
+test('R128: 42 nested <ruby> are shown as their source (this crashed the tab); 14 are previewed', async () => {
+  expect(await open('42 nested <ruby> with annotations (1 KB)')).toBe('document');
+  const chip = page.locator('[data-node="html_block"]');
+  await expect(chip).toContainText('Too complex to preview');
+  await expect(page.locator('[data-role="doc-body"] ruby')).toHaveCount(0);
+  await expect(page.locator('[data-role="doc-body"]')).toContainText('After.');
+  expect(await open('14 nested <ruby> with annotations')).toBe('document');
+  await expect(page.locator('[data-role="html-preview"] ruby')).toHaveCount(14);
+  expect(await drawnDepth()).toBeLessThanOrEqual(80);
+  await nothingBlocked();
+});
+
+test('R128: 1,900 nested <noscript> at the start of a block are judged on the tree the page builds: source, no preview', async () => {
+  const name = '1,900 nested <noscript> at the start of a block';
+  expect(await open(name)).toBe('document');
+  const chip = page.locator('[data-node="html_block"]').first();
+  await expect(chip).toContainText('Too complex to preview');
+  await expect(chip.locator('[data-role="html-preview"]')).toHaveCount(0);
+  await resetLongest();
+  await chip.locator('summary').click();
+  await expect(chip.locator('details pre code')).toContainText('ZQ-NS');
+  expect(await record(name, 'Show the HTML')).toBeLessThan(LIMIT_MS);
+  await nothingBlocked();
+});
+
+// R128: fence info, the text on a `$$` line and link addresses merged their tokens with one splice per run, as
+// paragraphs did before R122: 128 KiB of a stray `&` next to a reference took the Worker 3.7-4.5 s against a 2,256 ms
+// timer, so these files showed the notice. They are documents now.
+for (const name of ['a 128 KiB fence info of stray & and references', 'a 128 KiB $$ line of stray & and references', 'a 128 KiB link address of references'] as const) {
+  test(`R128: ${name}: the document, not the notice`, async () => {
+    expect(await open(name)).toBe('document');
+    await nothingBlocked();
+  });
+}
+
+// R129: inputs the earlier sweeps named that this spec had never opened.
+test('R129 (allowlist #1): 624 cells spanning 1,000 columns and 65,534 rows are previewed within the bar', async () => {
+  expect(await open('624 cells spanning 1,000 columns and 65,534 rows')).toBe('document');
+  await expect(page.locator('[data-role="html-preview"] td')).toHaveCount(624);
+  await nothingBlocked();
+});
+
+// R108(c): one layout of each of these is GitHub's cost too. Recorded; each must be one layout, with nothing on top.
+for (const [name, selector, count] of [
+  ['a 1,175-cell colspan table', '[data-role="html-preview"] td', 1_175],
+  ['a 780 KB single-line CJK fence', '[data-role="doc-body"] pre code', 1],
+] as const) {
+  test(`R129/R115: ${name} is laid out once (recorded, not held to the limit)`, async () => {
+    test.setTimeout(240_000);
+    await openLaidOutOnce(name);
+    await expect(page.locator(selector)).toHaveCount(count);
+    await nothingBlocked();
+  });
+}
+
+test('R129 (weights #0): 14,000 cells beyond a one-column header: a one-column table, within the bar', async () => {
+  expect(await open('14,000 cells beyond a one-column header')).toBe('document');
+  await expect(page.locator('[data-role="doc-body"] td')).toHaveCount(1);
+  await nothingBlocked();
+});
+
+for (const name of ['8,332 images, each its own paragraph', '12,000 adjacent footnote references', '3,500 list items, each followed by a paragraph'] as const) {
+  test(`R129 (weights #4, #5): ${name}: the document within the budget, or the notice; within the bar either way`, async () => {
+    const what = await open(name);
+    expect(['document', 'notice']).toContain(what);
+    if (what === 'document') expect(await drawnNodes()).toBeLessThanOrEqual(50_000);
+    console.log(`SHOWN ${name}: ${what}`);
+    await nothingBlocked();
+  });
+}
