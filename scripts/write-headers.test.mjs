@@ -15,9 +15,9 @@ describe('renderHeaders', () => {
     expect(out).toMatch(/\/sandbox\/\*[\s\S]*! Cross-Origin-Resource-Policy/);
   });
 
-  test('R91: the app policy lets the parse Worker policy (reviewmd-worker) through Trusted Types, and nothing else new', () => {
+  test('R91/R117: the app policy lets the parse Worker policy (reviewmd-worker) and the sanitizer\'s inert-parse policy (reviewmd-inert) through Trusted Types, and nothing else new', () => {
     const out = renderHeaders(template('../public/_headers.template'), vars);
-    expect(out).toMatch(/trusted-types reviewmd-worker dompurify ProseMirrorClipboard\r?\n/);
+    expect(out).toMatch(/trusted-types reviewmd-worker reviewmd-inert dompurify ProseMirrorClipboard\r?\n/);
   });
 
   test('N8: no policy name the app never creates is allowed (reviewmd-html is gone)', () => {

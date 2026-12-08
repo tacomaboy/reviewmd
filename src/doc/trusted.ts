@@ -3,7 +3,11 @@
 // through this policy, which hands out exactly one kind of file: this origin's /assets/parse-worker*.js (and, only in a dev
 // build, the dev server's /src/doc/parse-worker.ts). Anything else throws.
 type Policy = { createScriptURL(input: string): unknown };
-type TrustedTypesApi = { createPolicy(name: string, rules: { createScriptURL(input: string): string }): Policy };
+type HtmlPolicy = { createHTML(input: string): unknown };
+type TrustedTypesApi = {
+  createPolicy(name: string, rules: { createScriptURL(input: string): string }): Policy;
+  createPolicy(name: string, rules: { createHTML(input: string): string }): HtmlPolicy;
+};
 
 export const WORKER_POLICY = 'reviewmd-worker';
 
@@ -34,4 +38,21 @@ export function workerScriptUrl(path: string): unknown {
   if (api === undefined) return check(path);
   policy ??= api.createPolicy(WORKER_POLICY, { createScriptURL: check });
   return policy.createScriptURL(path);
+}
+
+/**
+ * R117: a second policy, `reviewmd-inert`, for one use only: the sanitizer's text check parses a block a second time
+ * with DOMParser, into a document that is never put in the page, runs no script and loads nothing, and reads only its
+ * text. DOMParser takes a TrustedHTML where Trusted Types are enforced, so the string goes through this policy. It
+ * makes no script and no script address, and nothing it returns is ever given to a sink that draws.
+ */
+export const INERT_POLICY = 'reviewmd-inert';
+let inert: HtmlPolicy | null = null;
+
+/** `html` for DOMParser, for the sanitizer's text check only (see INERT_POLICY). */
+export function inertHtml(html: string): unknown {
+  const api = (globalThis as { trustedTypes?: TrustedTypesApi }).trustedTypes;
+  if (api === undefined) return html;
+  inert ??= api.createPolicy(INERT_POLICY, { createHTML: (input: string) => input });
+  return inert.createHTML(html);
 }

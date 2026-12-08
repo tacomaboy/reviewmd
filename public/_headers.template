@@ -1,6 +1,6 @@
 /*
   Content-Security-Policy: default-src 'none'; script-src {{APP_ORIGIN}}/assets/; style-src 'self'; img-src 'self' blob: data: https://camo.githubusercontent.com https://avatars.githubusercontent.com https://raw.githubusercontent.com https://user-images.githubusercontent.com; connect-src 'self' https://api.github.com; frame-src 'self' {{VAULT_ORIGIN}}; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'
-  Content-Security-Policy-Report-Only: require-trusted-types-for 'script'; trusted-types reviewmd-worker dompurify ProseMirrorClipboard
+  Content-Security-Policy-Report-Only: require-trusted-types-for 'script'; trusted-types reviewmd-worker reviewmd-inert dompurify ProseMirrorClipboard
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   Cross-Origin-Opener-Policy: same-origin

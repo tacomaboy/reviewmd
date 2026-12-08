@@ -66,6 +66,21 @@ describe('workerScriptUrl', () => {
     expect(Object.keys(created[0]!.rules)).toEqual(['createScriptURL']);
   });
 
+  test('R117: the sanitizer\'s inert parse gets its own policy, "reviewmd-inert", with createHTML only; it never makes a script address', async () => {
+    const created: Array<{ name: string; rules: Record<string, unknown> }> = [];
+    vi.stubGlobal('location', { origin: ORIGIN, href: `${ORIGIN}/#/` });
+    vi.stubGlobal('trustedTypes', { createPolicy: (name: string, rules: Record<string, unknown>) => { created.push({ name, rules }); return rules; } });
+    vi.resetModules();
+    const fresh = await import('./trusted');
+    expect(fresh.INERT_POLICY).toBe('reviewmd-inert');
+    expect(fresh.inertHtml('<p>x</p>')).toBe('<p>x</p>');
+    expect(fresh.inertHtml('<b>y</b>')).toBe('<b>y</b>');
+    expect(created.map((c) => c.name)).toEqual(['reviewmd-inert']); // made once, and only when first needed
+    expect(Object.keys(created[0]!.rules)).toEqual(['createHTML']);
+    vi.stubGlobal('trustedTypes', undefined);
+    expect(fresh.inertHtml('<i>z</i>')).toBe('<i>z</i>');
+  });
+
   test('without Trusted Types the same check still applies', () => {
     vi.stubGlobal('location', { origin: ORIGIN, href: `${ORIGIN}/` });
     vi.stubGlobal('trustedTypes', undefined);

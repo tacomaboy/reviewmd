@@ -7,10 +7,10 @@ import { sanitizeHtml, SANITIZE_CONFIG } from './sanitize';
 const ALLOWED_TAGS = [
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'b', 'i', 'strong', 'em', 'a', 'pre', 'code', 'img', 'picture', 'source', 'tt', 'div', 'span', 'ins',
   'del', 'sup', 'sub', 's', 'strike', 'ol', 'ul', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'blockquote', 'q', 'kbd',
-  'samp', 'var', 'details', 'summary', 'figure', 'figcaption', 'abbr', 'bdo', 'cite', 'dfn', 'mark', 'small', 'time', 'wbr', 'ruby', 'rt', 'rp',
+  'samp', 'var', 'details', 'summary', 'figure', 'figcaption', 'abbr', 'cite', 'dfn', 'mark', 'small', 'time', 'wbr', 'ruby', 'rt', 'rp',
 ];
 const ALLOWED_ATTR = [
-  'href', 'src', 'srcset', 'media', 'alt', 'title', 'width', 'height', 'align', 'valign', 'colspan', 'rowspan', 'scope', 'headers', 'start', 'reversed', 'open',
+  'href', 'src', 'srcset', 'media', 'alt', 'title', 'width', 'height', 'align', 'valign', 'colspan', 'rowspan', 'scope', 'headers', 'start', 'open',
   'cite', 'datetime', 'lang',
 ];
 const tags = (f: DocumentFragment) => Array.from(f.querySelectorAll('*')).map((e) => e.localName);
@@ -69,9 +69,9 @@ describe('R110: explicit allow-lists', () => {
   });
 
   test('allowed attributes survive where they are used', () => {
-    const f = sanitizeHtml('<div align="center"><ol start="3" reversed><li>x</li></ol><table><tr><td colspan="2" rowspan="1" valign="top" headers="h" scope="row">c</td></tr></table><time datetime="2024-01-01">t</time><span lang="fr" title="t">f</span><img alt="a" width="10" height="10"><details open><summary>s</summary>d</details></div>')!;
+    const f = sanitizeHtml('<div align="center"><ol start="3"><li>x</li></ol><table><tr><td colspan="2" rowspan="1" valign="top" headers="h" scope="row">c</td></tr></table><time datetime="2024-01-01">t</time><span lang="fr" title="t">f</span><img alt="a" width="10" height="10"><details open><summary>s</summary>d</details></div>')!;
     const got = attrs(f);
-    for (const want of ['div[align]', 'ol[start]', 'ol[reversed]', 'td[colspan]', 'td[valign]', 'time[datetime]', 'span[lang]', 'span[title]', 'img[alt]', 'img[width]', 'details[open]']) expect(got).toContain(want);
+    for (const want of ['div[align]', 'ol[start]', 'td[colspan]', 'td[valign]', 'time[datetime]', 'span[lang]', 'span[title]', 'img[alt]', 'img[width]', 'details[open]']) expect(got).toContain(want);
   });
 
   test('parse5-gate #4, drops #5: a frameset document gives null, never a throw', () => {

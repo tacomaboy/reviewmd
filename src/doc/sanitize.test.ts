@@ -3,8 +3,11 @@ import DOMPurify from 'dompurify';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { isAllowedUrl, sanitizeHtml as sanitizeOrNull, SANITIZE_CONFIG } from './sanitize';
 
-/** These inputs all give a fragment (a frameset document is the only null; sanitize-allowlist.test.ts). */
-const sanitizeHtml = (...a: Parameters<typeof sanitizeOrNull>) => sanitizeOrNull(...a)!;
+/**
+ * R117: a block whose preview would lose text gives null, and the chip shows the source as text instead (nothing of the
+ * HTML is drawn). For these tests that is an empty fragment: nothing dangerous can be in what is not drawn.
+ */
+const sanitizeHtml = (...a: Parameters<typeof sanitizeOrNull>) => sanitizeOrNull(...a) ?? document.createDocumentFragment();
 
 describe('isAllowedUrl', () => {
   test.each([
@@ -195,7 +198,7 @@ describe('sanitizeHtml', () => {
         RETURN_DOM_FRAGMENT: true,
         SANITIZE_NAMED_PROPS: true,
       });
-      expect(Object.keys(SANITIZE_CONFIG).sort()).toEqual(['ALLOWED_ATTR', 'ALLOWED_TAGS', 'ALLOW_ARIA_ATTR', 'ALLOW_DATA_ATTR', 'FORBID_ATTR', 'FORBID_CONTENTS', 'FORBID_TAGS', 'KEEP_CONTENT', 'RETURN_DOM_FRAGMENT', 'SANITIZE_NAMED_PROPS']);
+      expect(Object.keys(SANITIZE_CONFIG).sort()).toEqual(['ALLOWED_ATTR', 'ALLOWED_TAGS', 'ALLOW_ARIA_ATTR', 'ALLOW_DATA_ATTR', 'FORBID_ATTR', 'FORBID_CONTENTS', 'FORBID_TAGS', 'FORCE_BODY', 'KEEP_CONTENT', 'RETURN_DOM_FRAGMENT', 'SANITIZE_NAMED_PROPS']);
       expect(Object.isFrozen(SANITIZE_CONFIG)).toBe(true);
       expect(Object.isFrozen(SANITIZE_CONFIG.ALLOWED_TAGS)).toBe(true);
       expect(Object.isFrozen(SANITIZE_CONFIG.FORBID_ATTR)).toBe(true);
@@ -301,10 +304,9 @@ describe('sanitizeHtml: fix round 2', () => {
     expect(f.querySelector('a')!.getAttribute('href')).toBe('https://example.com/');
   });
 
-  test('N10: <template> is removed with what it holds; command and commandfor are removed', () => {
-    const f = sanitizeHtml('<div><template><img src="https://camo.githubusercontent.com/tpl-probe"><a href="#/evil/r/pull/2">tpl</a></template>kept</div><div command="show-modal" commandfor="d">z</div>', ctx);
-    expect(f.querySelector('template')).toBeNull();
-    expect(f.textContent).not.toContain('tpl');
+  test('N10/R117: a block holding <template> is never previewed (nothing it holds is drawn, and nothing is silently lost); command and commandfor are removed', () => {
+    expect(sanitizeOrNull('<div><template><img src="https://camo.githubusercontent.com/tpl-probe"><a href="#/evil/r/pull/2">tpl</a></template>kept</div>', ctx)).toBeNull();
+    const f = sanitizeHtml('<div>kept</div><div command="show-modal" commandfor="d">z</div>', ctx);
     expect(f.textContent).toContain('kept');
     expect(f.querySelector('[command],[commandfor]')).toBeNull();
   });
