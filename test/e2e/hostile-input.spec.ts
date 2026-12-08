@@ -203,7 +203,7 @@ const INPUTS = {
   'a 100k mixed-direction title attribute': () => '<div title="' + times(BIDI, 50_000) + '">x</div>\n',
   'a <select> and a 100k mixed-direction comment': () => '<div><select></select><!-- ' + times(BIDI, 50_000) + ' --></div>\n',
   'a 780 KB CJK title attribute': () => '# Notes\n\n<div title="' + times('一 ', 195_000) + '">x</div>\n',
-  'a <select><div> with 120,000 CJK attributes (780 KB)': () => '# Design\n\n<div><select><div ' + cjk(120_000) + '>x</div></select></div>\n',
+  'a <select><div> with 120,000 CJK attributes (480 KB)': () => '# Design\n\n<div><select><div ' + cjk(120_000) + '>x</div></select></div>\n',
   // R119: tables and footnotes as GitHub draws them
   '16,600 cells beyond a one-column header': () => '| a |\n| - |\n| ' + times('b | ', 16_600) + '\n',
   'a 32,000-character mixed-direction excess cell': () => '| a |\n| - |\n| a | ' + times(BIDI, 16_000) + ' |\n',
@@ -1092,7 +1092,7 @@ test('R117: no preview silently loses text: each block shows its text, or falls 
 // R118: a raw HTML block's source is not drawn until asked for, and then at most 20,000 characters of it.
 for (const name of [
   'a 100k mixed-direction HTML comment', 'a heading, then a 100k mixed-direction HTML comment', 'a 100k mixed-direction title attribute',
-  'a <select> and a 100k mixed-direction comment', 'a 780 KB CJK title attribute', 'a <select><div> with 120,000 CJK attributes (780 KB)',
+  'a <select> and a 100k mixed-direction comment', 'a 780 KB CJK title attribute', 'a <select><div> with 120,000 CJK attributes (480 KB)',
 ] as const) {
   test(`R118: ${name}: nothing of the source is drawn on open; opened, the first 20,000 characters`, async () => {
     expect(await open(name)).toBe('document');
