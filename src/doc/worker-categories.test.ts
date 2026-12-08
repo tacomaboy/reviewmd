@@ -2,10 +2,10 @@
 // and the parse timer is sized to the input.
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  checkDocJson, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, parseTimeoutMs, readWorkerMessage, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES,
+  checkDocJson, checkDocMap, DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, parseTimeoutMs, readWorkerMessage, SOURCE_NESTING_WORK, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES,
   SOURCE_WINDOW_TOKENS, type DocJson, type WorkerMessage,
 } from './guard-protocol';
-import { answerText, densestWindow, longestRun, planHighlight, sourceAnswer, sourceTokenWindow } from './guard-work';
+import { answerText, densestWindow, longestRun, nestingWork, planHighlight, sourceAnswer, sourceTokenWindow } from './guard-work';
 import { guardParse, type GuardResult, type GuardWorker } from './parse-guard';
 import { createDocParser } from './renderer/schema';
 import { sourceInput } from './source-state';
@@ -167,6 +167,85 @@ describe('R126: the Source view draws a bounded number of syntax tokens', () => 
   });
 });
 
+describe('R127: the Worker categories stay bounded and independent', () => {
+  const TAIL = '$$\n\n' + fence('js', 'const a = 1; // b') + '\n<details>\n<summary>More</summary>\n\nBody.\n\n</details>\n\n<p align="center"><img src="docs/logo.png" alt="Logo" width="120"></p>\n';
+  const DEEP_MATH = '# Title\n\n$$\n' + '- '.repeat(3999) + 'a\n' + '\n'.repeat(60_000) + TAIL;
+  const DEEP_FRONT = '---\n' + '- '.repeat(3999) + 'a\n' + '\n'.repeat(60_000) + '---\n\n' + fence('js', 'const a = 1; // b');
+  // an empty line between the items keeps every paragraph short, and the items nested
+  const DEEP_INDENT = '$$\n' + Array.from({ length: 600 }, (_, i) => ' '.repeat(2 * i) + '- a').join('\n\n') + '\n' + '\n'.repeat(60_000) + TAIL;
+
+  test('nesting work: for every line, the list and quote levels that can be open on it, summed', () => {
+    expect(nestingWork('a\nb\n')).toBe(0);
+    expect(nestingWork('- a\n')).toBe(1);
+    expect(nestingWork('- - - a\n\n\n')).toBe(9); // three levels stay open over the two empty lines
+    expect(nestingWork('> > 1. a\n')).toBe(3);
+    expect(nestingWork('- a\n  - b\n    - c\n')).toBe(1 + 2 + 3); // nesting by indentation counts too
+    expect(nestingWork('- - - a\n\nb\n\n\n')).toBe(6); // an unindented line after an empty one closes them all
+    expect(nestingWork('- - - a\nb\n\n')).toBe(9); // without the empty line before it, it may continue the paragraph
+    expect(nestingWork('\t- a\n')).toBe(3); // a tab indents four columns
+    expect(nestingWork('-a\n*b*\n1.x\n')).toBe(0); // not markers
+  });
+
+  test.each([['inside $$', DEEP_MATH], ['inside front matter', DEEP_FRONT], ['nested by indentation', DEEP_INDENT]])('3,999 open list levels and 60,000 empty lines %s: answered plain by the linear check, in no time', (_n, text) => {
+    expect(longestRun(text)).toBeLessThanOrEqual(SOURCE_SYNTAX_RUN_CHARS); // the paragraph check alone lets it through
+    expect(nestingWork(sourceInput(text).text)).toBeGreaterThan(SOURCE_NESTING_WORK);
+    const t0 = performance.now();
+    expect(sourceAnswer(text).syntax).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(150);
+  });
+
+  test('that file keeps its previews and its highlighting', async () => {
+    const out = await run(DEEP_MATH);
+    expect((out.find((m) => m.type === 'html') as Extract<WorkerMessage, { type: 'html' }>).cleared).toContain(true);
+    expect(lastHighlight(out).plan?.blocks.some((b) => b !== null && b.ranges.length > 0)).toBe(true);
+  });
+
+  test('ordinary nesting keeps its syntax: every corpus file, and a long list nested eight deep', () => {
+    for (const f of corpusNames()) expect(nestingWork(sourceInput(corpusText(f)).text), f).toBeLessThan(SOURCE_NESTING_WORK / 20);
+    const deep = Array.from({ length: 20_000 }, (_, i) => '  '.repeat(i % 8) + '- item\n').join('\n');
+    expect(nestingWork(deep)).toBeLessThan(SOURCE_NESTING_WORK);
+    expect(sourceAnswer('- a\n  - b\n    - c\n\n      text\n').syntax).toBe(true);
+  });
+
+  test('a source check that overruns does not cost the file its highlighting: the highlight deadline is not shrunk by it', async () => {
+    let t = 0;
+    const slowSource: typeof sourceAnswer = (raw, o) => { t += 3000; return sourceAnswer(raw, o); };
+    const out = await run(README, { now: () => t, work: { source: slowSource } });
+    expect(kinds(out)).toEqual(['parsed', 'html', 'source', 'highlight']);
+    expect(lastHighlight(out).plan?.blocks.some((b) => b !== null && b.ranges.length > 0)).toBe(true);
+  });
+
+  test('ini and toml are estimated with the slow grammars: a large block is not started late in the window', async () => {
+    const parse = await createDocParser();
+    const code = ('.0true'.repeat(165) + '\n').repeat(20).slice(0, 19_751);
+    const started = (lang: string) => planHighlight(parse(fence(lang, code)), { deadline: 700, now: () => 0 }).plan.blocks[0] !== null;
+    for (const lang of ['ini', 'toml']) expect(started(lang), lang).toBe(false);
+    expect(HIGHLIGHT_SLOW_GRAMMARS).toEqual(expect.arrayContaining(['ini', 'toml']));
+  });
+
+  test('a highlighter that throws after posting part of the plan: the last message carries that part, not nothing', async () => {
+    const text = fence('js', 'const a = 1;') + '\n' + fence('js', 'const b = 2;') + '\n' + fence('js', 'const c = 3;');
+    // every look at the clock costs 60 ms, so the plan so far is posted after each block; find when the first post happens
+    let t = 0;
+    let firstPostAt = 0;
+    answerText(await createDocParser(), text, (m) => { if (m.type === 'highlight' && firstPostAt === 0) firstPostAt = t; }, { now: () => (t += 60) });
+    expect(firstPostAt).toBeGreaterThan(0);
+    // the same run again, with a clock that breaks right after that first post
+    t = 0;
+    const out: WorkerMessage[] = [];
+    answerText(await createDocParser(), text, (m) => out.push(m), { now: () => { t += 60; if (t > firstPostAt + 60) throw new Error('the clock broke'); return t; } });
+    const hl = out.filter((m): m is Hl => m.type === 'highlight');
+    expect(hl.length).toBeGreaterThanOrEqual(2);
+    expect(hl[0]!.more).toBe(true);
+    const last = hl.at(-1)!;
+    expect(last.more).toBe(false);
+    expect(last.plan).toEqual(hl.at(-2)!.plan);
+    expect(last.weight).toBe(hl.at(-2)!.weight);
+    expect(last.plan?.blocks[0]).not.toBeNull();
+    expect(readWorkerMessage(last)).toEqual(last);
+  });
+});
+
 describe('R116: the document the Worker sends is bounded', () => {
   const TITLE_FLOOD = '[r]: /x "' + 'a'.repeat(64_000) + '"\n\n' + '[r] '.repeat(100);
 
@@ -208,6 +287,45 @@ describe('R116: the document the Worker sends is bounded', () => {
     const doc = (n: number) => ({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x', marks: marks(n) }] }] });
     expect(checkDocJson(doc(MAX_NODE_MARKS))).toBe(true);
     expect(checkDocJson(doc(MAX_NODE_MARKS + 1))).toBe(false);
+  });
+});
+
+describe('R128: hardening', () => {
+  const block = { from: 0, to: 1, startLine: 1, endLine: 1, pmPos: 0, pmSize: 1 };
+
+  test('checkDocMap counts a list before it walks it: five million blocks, or five million children, are refused without being read', () => {
+    let reads = 0;
+    const counted = <T,>(items: T[]) => new Proxy(items, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) reads++; return Reflect.get(target, key, receiver) as unknown; } });
+    expect(checkDocMap({ coarse: false, blocks: counted(new Array(5_000_000).fill(block)) })).toBe(false);
+    expect(reads).toBe(0);
+    expect(checkDocMap({ coarse: false, blocks: [{ ...block, children: counted(new Array(5_000_000).fill(block)) }] })).toBe(false);
+    expect(reads).toBe(0);
+    // within the budget it is read as before
+    expect(checkDocMap({ coarse: false, blocks: [{ ...block, children: [block, block] }, block] })).toBe(true);
+    expect(checkDocMap({ coarse: false, blocks: [{ ...block, children: [{ ...block, pmPos: -1 }] }] })).toBe(false);
+    expect(checkDocMap({ coarse: false, blocks: new Array(DRAW_BUDGET).fill(block) })).toBe(true);
+    expect(checkDocMap({ coarse: false, blocks: new Array(DRAW_BUDGET + 1).fill(block) })).toBe(false);
+  });
+
+  test('the parse timer follows the file\'s size in bytes, whatever its length in characters: 300,000 CJK characters (900,000 bytes) get 3,758 ms', async () => {
+    vi.useFakeTimers();
+    const worker: GuardWorker = { onmessage: null, onerror: null, postMessage: () => { queueMicrotask(() => worker.onmessage?.({ data: { type: 'ready' } })); }, terminate: () => {} };
+    const text = '一'.repeat(300_000);
+    expect(parseTimeoutMs(900_000)).toBe(3758);
+    const results: GuardResult[] = [];
+    void guardParse(text, { createWorker: () => worker }).then((r) => { results.push(r); });
+    await vi.advanceTimersByTimeAsync(3700);
+    expect(results).toEqual([]);
+    await vi.advanceTimersByTimeAsync(70);
+    expect(results.map((r) => r.status)).toEqual(['timeout']);
+  });
+
+  test('a text longer than 1 MiB in characters is too large without being measured in bytes', async () => {
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    expect((await guardParse('a'.repeat(1_048_577), { createWorker: () => { throw new Error('no Worker is made'); } })).status).toBe('too_large');
+    expect(encode).not.toHaveBeenCalled();
+    encode.mockRestore();
+    expect((await guardParse('一'.repeat(349_526), { createWorker: () => { throw new Error('no Worker is made'); } })).status).toBe('too_large'); // 1,048,578 bytes
   });
 });
 

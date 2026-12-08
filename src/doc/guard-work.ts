@@ -8,7 +8,7 @@ import { codeBlocksOf, htmlBlocksOf, languageOf } from './code-blocks';
 import {
   DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MARGIN_MS, HIGHLIGHT_MAX_RANGES,
   HIGHLIGHT_POST_EVERY_MS, HIGHLIGHT_SLOW_GRAMMARS, HIGHLIGHT_USUAL_MS_PER_CHAR2, HIGHLIGHT_WORST_MS_PER_CHAR2, HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_WORKER_BUDGET_MS,
-  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES, SOURCE_WINDOW_TOKENS, splitsPair,
+  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_NESTING_WORK, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES, SOURCE_WINDOW_TOKENS, splitsPair,
   type DocJson, type HighlightPlan, type WorkerMessage,
 } from './guard-protocol';
 import { githubShape } from './renderer/github-shape';
@@ -273,15 +273,32 @@ class TooComplex extends Error {}
 // duplicate-attribute check alone is quadratic in one tag's attributes).
 const HTML_CHUNK = 1024;
 
-function deepestElement(node: P5['parentNode'], depth: number): number {
+/**
+ * R128 (R120): the levels of layout Chromium builds for one element of a preview, where that is more than its one DOM
+ * level. Measured in the e2e browser (chrome-headless-shell) on a bare page, as the deepest nesting that still renders:
+ * div, blockquote, pre, figure, p, li, dd and headings 179-183 (ul > li 89 pairs, table > tbody > tr > td 95 tables,
+ * so each of their elements is one level or less); inline elements over 440; open details 91, and 73 inside 40 list
+ * levels (2 each); ruby with an annotation 44, and 29 inside 60 divs (4.2 each). Counted so, MAX_DOC_DEPTH keeps the
+ * same margin for these as for the rest. A closed details can be opened, so it counts as open.
+ */
+const LAYOUT_LEVELS: Readonly<Record<string, number>> = { ruby: 5, details: 2 };
+const oneLevel = () => 1;
+const layoutLevels = (name: string) => LAYOUT_LEVELS[name] ?? 1;
+
+/** The deepest element below `node`, each element counting `levels(its name)`; `skip` (and what it holds) is left out. */
+function deepestElement(node: P5['parentNode'], depth: number, levels: (name: string) => number, skip: P5['node'] | null): number {
   let max = depth;
   for (const child of node.childNodes) {
-    if (!defaultTreeAdapter.isElementNode(child)) continue;
-    max = Math.max(max, deepestElement(child, depth + 1));
-    if (child.nodeName === 'template') max = Math.max(max, deepestElement((child as P5['template']).content, depth + 1));
+    if (child === skip || !defaultTreeAdapter.isElementNode(child)) continue;
+    const at = depth + levels(child.nodeName);
+    max = Math.max(max, deepestElement(child, at, levels, skip));
+    if (child.nodeName === 'template') max = Math.max(max, deepestElement((child as P5['template']).content, at, levels, skip));
   }
   return max;
 }
+
+/** What DOMPurify's FORCE_BODY writes before the HTML on the page (R117), so the parser starts the block in the body. */
+const BODY_MARKER = '<remove></remove>';
 
 // R110, parse5-gate #0: Chromium's current parser builds the content of these differently from the specification parse5
 // implements (its customizable select keeps every tag), so parse5's count says nothing about them. Any start or end tag
@@ -294,10 +311,13 @@ const SELECT_FAMILY = /<\/?(?:select|option|optgroup|datalist)/i;
  * element (`<body>`/`<html>` attribute merging included) a 65th attribute, or runs past `timeLeft`. Previewable only if
  * it finished with no element deeper than 64. A block over 20,000 characters, or naming the select family, is not
  * parsed at all. R117: a block whose tree holds a `template` is never cleared (its content is outside the page's
- * text check). `nodes` is what it built, `depth` its deepest element (html is 1, body 2).
+ * text check). R128: the page's string starts with DOMPurify's FORCE_BODY marker, so this one does too: the block is
+ * built in the body, as on the page, and the caps describe that tree. The marker itself is not counted. `nodes` is
+ * what the block built, `depth` its deepest element (html is 1, body 2), and `layout` the same counted in layout
+ * levels (LAYOUT_LEVELS).
  */
-function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number; depth: number } {
-  if (html.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(html)) return { ok: false, spent: 0, nodes: 0, depth: 0 };
+function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number; depth: number; layout: number } {
+  if (html.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(html)) return { ok: false, spent: 0, nodes: 0, depth: 0, layout: 0 };
   const start = now();
   let nodes = 0;
   const count = () => { if (++nodes > HTML_MAX_NODES) throw new TooComplex(); };
@@ -307,12 +327,17 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
     const prev = at > 0 ? kids[at - 1] : undefined;
     return prev !== undefined && defaultTreeAdapter.isTextNode(prev);
   };
+  // The marker element, once parse5 has made it (the first element named as the marker, while the marker is written).
+  let marker: P5['node'] | null = null;
+  let writingMarker = false;
   const treeAdapter: TreeAdapter<P5> = {
     ...defaultTreeAdapter,
     createElement(tagName, namespaceURI, attrs) {
       count();
       if (attrs.length > HTML_MAX_ATTRS || tagName.toLowerCase() === 'template') throw new TooComplex();
-      return defaultTreeAdapter.createElement(tagName, namespaceURI, attrs);
+      const el = defaultTreeAdapter.createElement(tagName, namespaceURI, attrs);
+      if (writingMarker && marker === null && tagName === 'remove') marker = el;
+      return el;
     },
     createCommentNode(data) {
       count();
@@ -333,8 +358,14 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
   };
   let ok = false;
   let depth = 0;
+  let layout = 0;
   try {
     const parser = new Parser<P5>({ treeAdapter, scriptingEnabled: false });
+    writingMarker = true;
+    // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
+    parser.tokenizer.write(BODY_MARKER, false);
+    writingMarker = false;
+    if (marker !== null) nodes--; // html, head and body count as they always did; the marker does not
     let finished = true;
     for (let i = 0; i < html.length; i += HTML_CHUNK) {
       // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
@@ -344,14 +375,15 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
     if (finished) {
       // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
       parser.tokenizer.write('', true);
-      depth = deepestElement(parser.document, 0);
+      depth = deepestElement(parser.document, 0, oneLevel, marker);
+      layout = deepestElement(parser.document, 0, layoutLevels, marker);
       ok = depth <= HTML_MAX_DEPTH;
     }
   } catch {
     ok = false; // over a limit, or anything parse5 could not do: not previewed
   }
   const spent = now() - start;
-  return { ok: ok && spent <= timeLeft, spent, nodes, depth };
+  return { ok: ok && spent <= timeLeft, spent, nodes, depth, layout };
 }
 
 export type HtmlOptions = { budget?: number; now?: () => number };
@@ -360,7 +392,8 @@ export type HtmlOptions = { budget?: number; now?: () => number };
  * R103/R110: for each raw HTML block, in document order (htmlBlocksOf), whether the page may preview it: at most 20,000
  * characters, none of the select family, and parse5 (the HTML standard's tree builder) built it within the limits, the document's parse5 time so far is within 300 ms, and its
  * preview fits what is left of the drawn-element budget (R111) and, where the block sits, the depth cap (R120: the
- * chip's level, the preview box, and the preview's own levels down to its text). `weight` is what the previews add.
+ * chip's level, the preview box, and the preview's own levels down to its text; R128: counted in layout levels, so a
+ * ruby is five and a details two). `weight` is what the previews add.
  */
 export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: boolean[]; weight: number } {
   const now = o.now ?? (() => performance.now());
@@ -370,11 +403,11 @@ export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: bool
   const levels = htmlBlockLevels(doc);
   const cleared = htmlBlocksOf(doc).map((node, i) => {
     if (used >= HTML_WORKER_BUDGET_MS) return false;
-    const { ok, spent, nodes, depth } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
+    const { ok, spent, nodes, layout } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
     used += spent;
     const extra = PREVIEW_EXTRA + nodes;
     // parse5's html and body are not drawn; the preview's elements start below the chip, its body and the preview box.
-    const deepest = (levels[i] ?? MAX_DOC_DEPTH) + PREVIEW_LEVELS + Math.max(0, depth - 2);
+    const deepest = (levels[i] ?? MAX_DOC_DEPTH) + PREVIEW_LEVELS + Math.max(0, layout - 2);
     if (!ok || extra > budgetLeft || deepest > MAX_DOC_DEPTH) return false;
     budgetLeft -= extra;
     weight += extra;
@@ -430,6 +463,64 @@ function startsBlock(text: string, start: number, at: number): boolean {
     return i - at <= 6 && (i >= text.length || after(i) || text.charCodeAt(i) === 10 || text.charCodeAt(i) === 13);
   }
   return false;
+}
+
+/**
+ * R127: how much work the open list and quote levels can make for the Source view's Markdown parser: for every line,
+ * the levels that can be open on it, summed. The parser checks every open level on every line, and it reads a run of
+ * empty lines in a single step that cannot be stopped, so 3,999 nested list items followed by 60,000 empty lines kept
+ * it busy for seconds while the paragraph check saw nothing long.
+ *
+ * A line can open at most one level per marker at its start (`>`, a bullet, a number) and, by indentation, one per
+ * two columns before them (a nested item sits at least two columns in; a tab counts four). After an empty line, a line
+ * closes every level deeper than that; without one it may continue what is open (so the larger number stands), and
+ * empty lines leave everything open. This never tracks fences or other state a parser could disagree about, so it
+ * never undercounts. Linear.
+ */
+export function nestingWork(text: string): number {
+  const blankAt = (i: number, end: number) => i >= end || (text.charCodeAt(i) === 13 && i + 1 === end);
+  const spaceAt = (i: number, end: number) => i >= end || text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9 || text.charCodeAt(i) === 13;
+  let work = 0;
+  let open = 0;
+  let afterBlank = true;
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf('\n', start);
+    const end = nl === -1 ? text.length : nl;
+    let i = start;
+    let indent = 0;
+    for (; i < end; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 32) indent++;
+      else if (c === 9) indent += 4;
+      else break;
+    }
+    const blank = blankAt(i, end);
+    if (!blank) {
+      let levels = indent >> 1;
+      for (;;) {
+        const c = text.charCodeAt(i);
+        let next = -1;
+        if (c === 62 /* > */) next = i + 1;
+        else if ((c === 45 || c === 42 || c === 43) && spaceAt(i + 1, end)) next = i + 1; // - * +
+        else if (c >= 48 && c <= 57) {
+          let j = i;
+          while (j < end && j - i < 9 && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
+          const d = text.charCodeAt(j);
+          if ((d === 46 || d === 41) && spaceAt(j + 1, end)) next = j + 1; // 1. or 1)
+        }
+        if (next === -1 || i >= end) break;
+        levels++;
+        i = next;
+        while (i < end && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i++;
+      }
+      open = afterBlank ? levels : Math.max(open, levels);
+    }
+    work += open;
+    afterBlank = blank;
+    start = nl === -1 ? text.length : nl + 1;
+  }
+  return work;
 }
 
 type SourceTree = NonNullable<ReturnType<typeof ensureSyntaxTree>>;
@@ -501,16 +592,23 @@ export function sourceSyntaxCleared(info: SourceInfo, now: () => number = () => 
   return densestWindow(nodesPerLine(state, tree), SOURCE_WINDOW_LINES) <= SOURCE_WINDOW_TOKENS;
 }
 
-export type AnswerOptions = { now?: () => number; /** R121: the page's random key for the Source hash. */ seed?: number };
+export type AnswerOptions = {
+  now?: () => number;
+  /** R121: the page's random key for the Source hash. */
+  seed?: number;
+  /** For tests: stands in for the Source check (to make it slow). */
+  work?: { source?: typeof sourceAnswer };
+};
 
 /**
  * R112/R121: the Source answer for the raw text the page sent: cleared or not, for the string of this length and seeded
- * hash. A text whose longest paragraph could be over SOURCE_SYNTAX_RUN_CHARS is answered "plain" by a linear check,
- * without the Markdown state ever being built.
+ * hash. A text whose longest paragraph could be over SOURCE_SYNTAX_RUN_CHARS, or (R127) whose open list and quote
+ * levels add up to more than SOURCE_NESTING_WORK over its lines, is answered "plain" by a linear check, without the
+ * Markdown state ever being built.
  */
 export function sourceAnswer(raw: string, o: AnswerOptions = {}): Extract<WorkerMessage, { type: 'source' }> {
   const info = sourceInput(raw);
-  const syntax = longestRun(info.text) <= SOURCE_SYNTAX_RUN_CHARS && attempt(() => sourceSyntaxCleared(info, o.now), false);
+  const syntax = longestRun(info.text) <= SOURCE_SYNTAX_RUN_CHARS && nestingWork(info.text) <= SOURCE_NESTING_WORK && attempt(() => sourceSyntaxCleared(info, o.now), false);
   return { type: 'source', syntax, length: info.text.length, hash: fnv1a(info.text, o.seed ?? 0) };
 }
 
@@ -521,9 +619,10 @@ const attempt = <T,>(work: () => T, fallback: T): T => { try { return work(); } 
  * Everything the Worker says about one text (R109, R111, R116, R121): 'parsed' with the document as JSON and its source
  * map (or without them, and nothing more, when it is over the drawn-element budget, too deep, or carries too much
  * attribute text). A document that cannot be posted (the browser could not copy it) is answered at once as a failed
- * parse. Then each category as soon as it is done: 'html' first (hard-bounded: at most 300 ms), 'source' (a linear check,
+ * parse. Then each category as soon as it is done: 'html' first (hard-bounded: at most 300 ms), 'source' (linear checks,
  * then at most about 150 ms), and 'highlight' last, posted again as blocks finish and stopping before the page's
- * answers timer runs out. A slow category costs the ones before it nothing.
+ * answers timer runs out. A slow category costs the ones before it nothing, and (R127) an earlier category that
+ * overruns takes nothing from highlighting's own window; if highlighting throws, the last plan it posted stands.
  */
 export function answerText(parse: DocParser | ((markdown: string) => PmNode), text: string, post: (m: WorkerMessage) => void, o: AnswerOptions = {}): void {
   const now = o.now ?? (() => performance.now());
@@ -541,13 +640,24 @@ export function answerText(parse: DocParser | ((markdown: string) => PmNode), te
   if (over) return;
   // An answer that cannot be posted keeps its conservative default on the page.
   const say = (m: WorkerMessage) => { try { post(m); } catch { /* nothing to add */ } };
-  const deadline = now() + EXTRAS_TIMEOUT_MS - HIGHLIGHT_MARGIN_MS;
+  const parsedAt = now();
+  const deadline = parsedAt + EXTRAS_TIMEOUT_MS - HIGHLIGHT_MARGIN_MS;
   let budget = DRAW_BUDGET - r.weight;
   const html = attempt(() => htmlClearance(r.doc, { budget, now }), null);
   say({ type: 'html', cleared: html?.cleared ?? null, weight: html?.weight ?? 0 });
   budget -= html?.weight ?? 0;
-  say(attempt(() => sourceAnswer(text, { now, seed: o.seed }), { type: 'source', syntax: false, length: 0, hash: 0 }));
-  const progress = (plan: HighlightPlan, weight: number) => say({ type: 'highlight', plan, weight, more: true });
-  const hl = attempt(() => planHighlight(r.doc, { budget, deadline, now, progress }), null);
+  say(attempt(() => (o.work?.source ?? sourceAnswer)(text, { now, seed: o.seed }), { type: 'source', syntax: false, length: 0, hash: 0 }));
+  // R127: if highlighting throws part of the way, what it had posted stands.
+  let last: { plan: HighlightPlan; weight: number } | null = null;
+  const progress = (plan: HighlightPlan, weight: number) => {
+    last = { plan, weight };
+    say({ type: 'highlight', plan, weight, more: true });
+  };
+  const hl = attempt(() => {
+    // R127: highlighting keeps the window it was planned to have. Time the earlier categories took beyond their own
+    // limits (300 ms for previews, 150 ms for the Source check) is not taken from it: its deadline moves by that much.
+    const overrun = Math.max(0, now() - parsedAt - (HTML_WORKER_BUDGET_MS + SOURCE_SYNTAX_BUDGET_MS));
+    return planHighlight(r.doc, { budget, deadline: deadline + overrun, now, progress });
+  }, null) ?? (last as { plan: HighlightPlan; weight: number } | null);
   say({ type: 'highlight', plan: hl?.plan ?? null, weight: hl?.weight ?? 0, more: false });
 }

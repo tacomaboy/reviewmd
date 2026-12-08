@@ -61,14 +61,17 @@ export const HIGHLIGHT_MARGIN_MS = 300;
 /**
  * R121: lowlight's cost on hostile text grows with the square of a block's length, at a rate that depends on the grammar.
  * A block is started only if this estimate of its worst case, length² × its grammar's milliseconds per character², still
- * fits before the deadline. Measured in Node on 18,749 characters of prose, of one-letter words and of 998-character
- * lines, for every grammar the highlighter knows: C#, C++, Arduino and C take 0.84–1.08 s (2.4–3.1e-6 per character²;
- * the other names below are theirs too); of the rest the slowest are Java at 124 ms (3.5e-7), ini at 70 ms and
- * TypeScript at 50 ms, and every other grammar is under 35 ms (1e-7). The slow four are estimated at 4e-6, the rest
- * at 5e-7. An estimate that turns out low costs at most the margin above (HIGHLIGHT_MARGIN_MS) of the answers timer:
- * the blocks posted before it are kept either way.
+ * fits before the deadline. R127: measured in Node for every grammar the highlighter knows, on the worst of about
+ * 7,300 repeated units (every one, two and three character string over 19 letters, digits and punctuation marks,
+ * and some words), found at 3,000 characters and timed at 19,990 in lines of at most 990: Arduino and C take 0.82 s
+ * (2.1e-6 per character²), ini (toml is its other name) 0.71 s on `.0true` (1.8e-6; 1.45 s, 3.6e-6, was measured for
+ * it on another run), C++ 0.66 s and C# 0.63 s; of the rest the slowest are shell at 86 ms (2.1e-7), Java at 80 ms
+ * and JavaScript at 70 ms, and every other grammar is under 40 ms (1e-7). Prose alone had put ini at 70 ms. The slow
+ * five are estimated at 4e-6, the rest at 5e-7 (more than twice the worst found). An estimate that turns out low
+ * lets a block run past the deadline by the difference, not by a fixed margin: the page then keeps the blocks posted
+ * before its timer, and the blocks after the slow one stay plain.
  */
-export const HIGHLIGHT_SLOW_GRAMMARS: readonly string[] = ['arduino', 'ino', 'c', 'h', 'cpp', 'cc', 'c++', 'h++', 'hpp', 'hh', 'hxx', 'cxx', 'csharp', 'cs', 'c#'];
+export const HIGHLIGHT_SLOW_GRAMMARS: readonly string[] = ['arduino', 'ino', 'c', 'h', 'cpp', 'cc', 'c++', 'h++', 'hpp', 'hh', 'hxx', 'cxx', 'csharp', 'cs', 'c#', 'ini', 'toml'];
 export const HIGHLIGHT_WORST_MS_PER_CHAR2 = 4e-6;
 export const HIGHLIGHT_USUAL_MS_PER_CHAR2 = 5e-7;
 /** R121: the plan so far is posted again once this long has passed since the last post, so finished blocks survive a slow one. */
@@ -81,9 +84,19 @@ export const SOURCE_SYNTAX_BUDGET_MS = 150;
  * over this many characters, the Worker answers "plain" without building the Markdown state at all. Measured in Node
  * (the same engine as the Worker) on the worst known text, `[](` repeated in one paragraph: 4,000 characters take
  * 14 ms, 8,000 take 50 ms, 16,000 take 195 ms and 32,000 take 756 ms. 8,000 leaves a 3x margin under the 150 ms budget;
- * between paragraphs the parser can be stopped, so many such paragraphs cost one budget plus at most one more step.
+ * between paragraphs the parser can be stopped, so many such paragraphs cost one budget plus at most one more step
+ * (a run of empty lines under open list levels is one step too: SOURCE_NESTING_WORK below bounds that).
  */
 export const SOURCE_SYNTAX_RUN_CHARS = 8000;
+/**
+ * R127: the same parser reads a run of empty lines in one step that cannot be stopped either, and checks every open
+ * list level on each of them. The Worker adds up, over the lines, the list and quote levels that can be open on each
+ * (nestingWork in guard-work.ts) and answers "plain" above this. Measured in Node: `- ` nested 100 deep before 60,000
+ * empty lines (a sum of 6,000,000) takes 151 ms, 300 deep 434 ms, 1,000 deep before 20,000 lines 488 ms, and the same
+ * depths reached by indentation about half that: about 25 ms per million. 2,000,000 is about 50 ms, a third of the
+ * 150 ms budget. Ordinary files are far below it: a 20,000-line list nested eight deep adds up to 160,000.
+ */
+export const SOURCE_NESTING_WORK = 2_000_000;
 /**
  * R126: the Source view draws one element per syntax token on every line near the screen, and CodeMirror does not wrap
  * lines, so a few lines can hold hundreds of thousands of tokens. The Worker counts, for every line, the syntax tree
@@ -268,21 +281,29 @@ export function checkDocJson(x: unknown): x is DocJson {
 
 const BLOCK_KEYS = ['from', 'to', 'startLine', 'endLine', 'pmPos', 'pmSize'] as const;
 
-/** R109: true when `x` is a source map's blocks as sourcemap.ts builds them (whole numbers; children nest at most `MAX_DOC_DEPTH`). */
+/**
+ * R109: true when `x` is a source map's blocks as sourcemap.ts builds them (whole numbers; children nest at most
+ * `MAX_DOC_DEPTH`; at most `DRAW_BUDGET` blocks in all). R128: as in checkDocJson, a list is measured against the budget
+ * before any of it is walked, so a list of millions of entries is refused without being read.
+ */
 export function checkDocMap(x: unknown): x is DocMap {
   if (!isRecord(x) || typeof own(x, 'coarse') !== 'boolean') return false;
   const blocks = own(x, 'blocks');
   if (!Array.isArray(blocks)) return false;
-  const stack: Array<[unknown, number]> = blocks.map((b) => [b, 1]);
-  let count = 0;
+  let queued = blocks.length;
+  if (queued > DRAW_BUDGET) return false;
+  const stack: Array<[unknown, number]> = [];
+  for (let i = 0; i < blocks.length; i++) stack.push([blocks[i], 1]);
   while (stack.length > 0) {
     const [b, depth] = stack.pop()!;
-    if (!isRecord(b) || ++count > DRAW_BUDGET || depth > MAX_DOC_DEPTH) return false;
+    if (!isRecord(b) || depth > MAX_DOC_DEPTH) return false;
     for (const k of BLOCK_KEYS) if (!isIndex(own(b, k))) return false;
     const children = own(b, 'children');
     if (children !== undefined) {
       if (!Array.isArray(children)) return false;
-      for (const c of children) stack.push([c, depth + 1]);
+      queued += children.length;
+      if (queued > DRAW_BUDGET) return false;
+      for (let i = 0; i < children.length; i++) stack.push([children[i], depth + 1]);
     }
   }
   return true;
