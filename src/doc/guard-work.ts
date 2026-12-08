@@ -7,64 +7,21 @@ import { defaultTreeAdapter, Parser, type DefaultTreeAdapterMap, type TreeAdapte
 import { codeBlocksOf, htmlBlocksOf, languageOf } from './code-blocks';
 import {
   DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MARGIN_MS, HIGHLIGHT_MAX_RANGES,
-  HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_WORKER_BUDGET_MS, MAX_DOC_DEPTH, SOURCE_SYNTAX_BUDGET_MS, splitsPair,
+  HIGHLIGHT_POST_EVERY_MS, HIGHLIGHT_SLOW_GRAMMARS, HIGHLIGHT_USUAL_MS_PER_CHAR2, HIGHLIGHT_WORST_MS_PER_CHAR2, HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_WORKER_BUDGET_MS,
+  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, splitsPair,
   type DocJson, type HighlightPlan, type WorkerMessage,
 } from './guard-protocol';
-import { parseMdast, type SourceInfo } from './source';
+import { githubShape } from './renderer/github-shape';
+import type { DocParser } from './renderer/schema';
+import { parseMdast, type MdastRoot, type SourceInfo } from './source';
 import { sourceInput, sourceState } from './source-state';
 import { buildSourceMap, type SourceMap } from './sourcemap';
+import { drawnWeight, htmlBlockLevels, PREVIEW_EXTRA, PREVIEW_LEVELS } from './weights';
 
 const lowlight = createLowlight(common);
+const SLOW_GRAMMARS = new Set(HIGHLIGHT_SLOW_GRAMMARS);
 
-/**
- * R111: the DOM nodes (elements and text nodes) each node type's view draws for the node itself; its content is counted
- * node by node. renderer/weights.test.ts measures these against the real node views. A raw HTML block is counted here as
- * shown without a preview; a preview adds `PREVIEW_EXTRA` plus what parse5 built (htmlClearance).
- */
-export const DRAWN: Readonly<Record<string, number>> = {
-  doc: 1, paragraph: 1, heading: 1, blockquote: 1, code_block: 2, hr: 1, image: 2, hardbreak: 1, html: 2,
-  bullet_list: 1, ordered_list: 1, list_item: 1, table: 2, table_header_row: 1, table_row: 1, table_header: 1, table_cell: 1,
-  footnote_definition: 4, footnote_reference: 2,
-  alert: 4, front_matter: 7, math_block: 7, mermaid: 7, html_block: 9,
-};
-/** A node type not in the table above (none today) is counted generously. */
-const UNKNOWN_WEIGHT = 10;
-/** A previewed raw HTML block draws the preview box and the "Show the HTML" disclosure in place of the plain note. */
-export const PREVIEW_EXTRA = 2;
-/** What each column of a table adds to the weight, beyond its cells (see drawnWeight). */
-export const TABLE_COLUMN_WEIGHT = 3;
-
-/**
- * R111: what the page draws for this document (every node at its view's weight, every mark on a text node as one more
- * element), and how deeply it nests (the document's children are at depth 1). ProseMirror also adds a trailing break to
- * an empty textblock, to one whose last line is empty, and to one that ends in an inline node other than text; after an
- * inline node it cannot edit into (an image, inline HTML, a footnote reference) Chromium gets a separator image as well.
- * Linear, iterative.
- */
-export function drawnWeight(doc: PmNode): { weight: number; depth: number } {
-  let weight = 0;
-  let depth = 0;
-  const stack: Array<[PmNode, number]> = [[doc, 0]];
-  while (stack.length > 0) {
-    const [node, d] = stack.pop()!;
-    if (d > depth) depth = d;
-    if (node.isText) {
-      weight += 1 + node.marks.length;
-      continue;
-    }
-    weight += DRAWN[node.type.name] ?? UNKNOWN_WEIGHT;
-    // Table layout resolves the width of every column, at a cost beyond the cells' elements: measured in Chromium, one row
-    // of 16,665 columns took 0.76–1.5 s where 7,140 rows of 2 columns (about as many elements) took 0.23 s.
-    if (node.type.name === 'table') weight += TABLE_COLUMN_WEIGHT * (node.firstChild?.childCount ?? 0);
-    if (node.isTextblock) {
-      const last = node.lastChild;
-      if (last === null || last.type.name === 'hardbreak' || (last.isText && (last.text ?? '').endsWith('\n'))) weight += 1;
-      else if (!last.isText) weight += 2;
-    }
-    node.forEach((child) => stack.push([child, d + 1]));
-  }
-  return { weight, depth };
-}
+export { DRAWN, drawnWeight, PREVIEW_EXTRA, TABLE_COLUMN_WEIGHT } from './weights';
 
 type MdText = { type: string; value?: unknown; meta?: unknown; children?: MdText[] };
 // mdast nodes whose text the reader sees, one way or another (R106). Math's `meta` is the text on its opening `$$` line.
@@ -72,17 +29,16 @@ const TEXT_BEARING = new Set(['text', 'inlineCode', 'code', 'html', 'math', 'inl
 // Document nodes that show their original Markdown (the chips), and what other leaves stand for in the text.
 const SOURCE_LEAVES = new Set(['front_matter', 'html_block', 'mermaid', 'math_block']);
 
-const ALERT_MARKER = /\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i;
-/** The first line of `s`, line ending included. */
-const firstLine = (s: string) => { const eol = s.indexOf('\n'); return eol === -1 ? s : s.slice(0, eol + 1); };
 
 /**
  * R106, no silent drops: true when every character of the Markdown's text-bearing values (text, inline code, code,
  * HTML, math, front matter) appears, in order, in the document's text stream plus what each chip shows. R113: a chip is
  * matched by its own `value` (from the same mdast node, so with the same tab expansion and U+FFFD; a Mermaid fence's info
- * string, which the reader never sees, is not part of it), and a math chip also by its opening line (the meta). An alert
- * stands for its source up to and including its marker line (an empty `>` line may come first), a line break for its
- * line ending (Milkdown drops the \r of a CRLF soft break). Greedy subsequence matching: linear in the two texts.
+ * string, which the reader never sees, is not part of it), and a math chip also by the text on its opening line (its
+ * `meta`, as the same mdast node has it: character references decoded). An alert stands for its marker line as the
+ * mdast text had it (`marker`), a line break for its line ending (Milkdown drops the \r of a CRLF soft break). R119: the
+ * tree is the one githubShape has shaped, so table cells and footnote definitions GitHub hides are not looked for.
+ * Greedy subsequence matching: linear in the two texts.
  */
 export function coversText(root: unknown, doc: PmNode): boolean {
   const hay: string[] = [];
@@ -90,14 +46,10 @@ export function coversText(root: unknown, doc: PmNode): boolean {
     const name = node.type.name;
     if (node.isText) hay.push(node.text ?? '');
     else if (SOURCE_LEAVES.has(name)) {
-      if (name === 'math_block') hay.push(firstLine(String(node.attrs.source ?? '')));
+      if (name === 'math_block') hay.push(String(node.attrs.meta ?? ''));
       hay.push(String(node.attrs.value ?? ''));
-    } else if (name === 'alert') {
-      const source = String(node.attrs.source ?? '');
-      const m = ALERT_MARKER.exec(source);
-      const end = m === null ? -1 : source.indexOf('\n', m.index);
-      hay.push(m === null ? firstLine(source) : end === -1 ? source : source.slice(0, end + 1));
-    } else if (name === 'hardbreak') hay.push('\r\n'); // a line break, however the file ends its lines
+    } else if (name === 'alert') hay.push(String(node.attrs.marker ?? ''));
+    else if (name === 'hardbreak') hay.push('\r\n'); // a line break, however the file ends its lines
     else if (node.isLeaf && typeof node.attrs.value === 'string') hay.push(node.attrs.value); // inline HTML, shown as text
     return SOURCE_LEAVES.has(name) ? false : undefined;
   });
@@ -124,21 +76,40 @@ export function coversText(root: unknown, doc: PmNode): boolean {
   return true;
 }
 
-export type Checked = { ok: true; doc: PmNode; info: SourceInfo; map: SourceMap; weight: number; depth: number };
+export type Checked = { ok: true; doc: PmNode; info: SourceInfo; map: SourceMap; weight: number; depth: number; chars: number };
+
+/** R116: the characters of every string attribute value in the document (addresses, titles, alt text, chip sources). Linear. */
+export function attrChars(doc: PmNode): number {
+  let chars = 0;
+  const add = (attrs: Record<string, unknown>) => { for (const k in attrs) { const v = attrs[k]; if (typeof v === 'string') chars += v.length; } };
+  doc.descendants((node) => {
+    add(node.attrs);
+    for (const mark of node.marks) add(mark.attrs);
+  });
+  return chars;
+}
 
 /**
  * Runs the editor's own pipeline (text, syntax tree, document, source map). ok: false if anything throws, including a
  * dropped node (R98), or if the document lost any of the Markdown's text (R106). `weight` and `depth` are what the page
- * would have to draw (R111).
+ * would have to draw (R111, R120); `chars` is its string attribute text (R116). R122: the Markdown is parsed once (the
+ * parser hands back the tree it built the document from); a plain parse function, as tests pass, gets a second parse.
+ * R119: the tree is shaped as GitHub draws it before the source map and the coverage check read it.
  */
-export function parseChecked(parse: (markdown: string) => PmNode, text: string): Checked | { ok: false } {
+export function parseChecked(parse: DocParser | ((markdown: string) => PmNode), text: string): Checked | { ok: false } {
   try {
     const info = sourceInput(text);
-    const root = parseMdast(info.text);
-    const doc = parse(info.text);
-    const map = buildSourceMap(info, root, doc);
+    let root: unknown;
+    let doc: PmNode;
+    if ('withTree' in parse) ({ doc, root } = parse.withTree(info.text));
+    else {
+      root = parseMdast(info.text);
+      doc = parse(info.text);
+    }
+    githubShape(root);
+    const map = buildSourceMap(info, root as MdastRoot, doc);
     if (!coversText(root, doc)) return { ok: false };
-    return { ok: true, doc, info, map, ...drawnWeight(doc) };
+    return { ok: true, doc, info, map, ...drawnWeight(doc), chars: attrChars(doc) };
   } catch {
     return { ok: false };
   }
@@ -189,9 +160,17 @@ function snapToCodePoints(code: string, ranges: Array<[number, number, number]>)
 export type HighlightOptions = {
   /** Drawn elements the highlighting may add (R111): each range's span, plus the text nodes the ranges split the code into. */
   budget?: number;
-  /** R112: no block is started once `now()` has passed this. */
+  /**
+   * R112/R121: no block is started once `now()` has passed this, and none whose worst case (length² × its grammar's
+   * measured rate, see HIGHLIGHT_SLOW_GRAMMARS) would run past it.
+   */
   deadline?: number;
   now?: () => number;
+  /**
+   * R121: called with the plan so far (later blocks null) when a block finishes and 50 ms have passed since the last
+   * call, and before a block whose worst case is 50 ms or more is started, if anything has finished since the last call.
+   */
+  progress?: (plan: HighlightPlan, weight: number) => void;
 };
 
 /**
@@ -199,8 +178,9 @@ export type HighlightOptions = {
  * its language is one the highlighter knows, it is at most 20,000 characters and no line is over 1,000. Highlighting
  * stops for the rest of the document once the next block would take it past 200,000 highlighted characters, 30,000
  * ranges or the drawn-element budget (each range draws a span, and splits the text into more text nodes; R101, R111), or
- * once the deadline has passed (R112). Each run of text takes its innermost hljs-* class; no range boundary splits a
- * surrogate pair.
+ * once the deadline has passed (R112). R121: a block whose worst-case cost would cross the deadline is skipped (shown
+ * plain) without being started; smaller blocks after it are still tried. Each run of text takes its innermost hljs-*
+ * class; no range boundary splits a surrogate pair.
  */
 export function planHighlight(doc: PmNode, o: HighlightOptions = {}): { plan: HighlightPlan; weight: number } {
   const now = o.now ?? (() => performance.now());
@@ -217,13 +197,28 @@ export function planHighlight(doc: PmNode, o: HighlightOptions = {}): { plan: Hi
   let budgetLeft = o.budget ?? DRAW_BUDGET - drawnWeight(doc).weight;
   let added = 0;
   let stopped = false;
-  const blocks = codeBlocksOf(doc).map(({ node }): HighlightPlan['blocks'][number] => {
+  const all = codeBlocksOf(doc);
+  const blocks: HighlightPlan['blocks'] = new Array<HighlightPlan['blocks'][number]>(all.length).fill(null);
+  let posted = o.progress ? now() : 0;
+  // R121: blocks finished since the plan was last posted.
+  let unposted = false;
+  const postSoFar = () => {
+    o.progress!({ classes: classes.slice(), blocks: blocks.slice() }, added);
+    posted = now();
+    unposted = false;
+  };
+  const one = ({ node }: { node: PmNode }): HighlightPlan['blocks'][number] => {
     if (stopped) return null;
     const code = node.textContent;
     const lang = languageOf(node.attrs.language);
     if (lang === null || !lowlight.registered(lang)) return null;
     if (code.length > HIGHLIGHT_BLOCK_CHARS || hasLongLine(code, HIGHLIGHT_LINE_CHARS)) return null;
-    if (code.length > charsLeft || now() > deadline) { stopped = true; return null; }
+    const startedAt = now();
+    if (code.length > charsLeft || startedAt > deadline) { stopped = true; return null; }
+    const worstCase = code.length * code.length * (SLOW_GRAMMARS.has(lang) ? HIGHLIGHT_WORST_MS_PER_CHAR2 : HIGHLIGHT_USUAL_MS_PER_CHAR2);
+    if (startedAt + worstCase > deadline) return null;
+    // What is finished is posted before a block that may be slow is started, so it survives whatever that block costs.
+    if (o.progress && unposted && worstCase >= HIGHLIGHT_POST_EVERY_MS) postSoFar();
     let tree: Hast;
     try { tree = lowlight.highlight(lang, code) as unknown as Hast; } catch { return null; }
     const raw: Array<[number, number, number]> = [];
@@ -258,7 +253,12 @@ export function planHighlight(doc: PmNode, o: HighlightOptions = {}): { plan: Hi
     budgetLeft -= extra;
     added += extra;
     return { len: code.length, ranges };
-  });
+  };
+  for (let i = 0; i < all.length && !stopped; i++) {
+    blocks[i] = one(all[i]!);
+    if (blocks[i] !== null) unposted = true;
+    if (o.progress && unposted && i + 1 < all.length && now() - posted >= HIGHLIGHT_POST_EVERY_MS) postSoFar();
+  }
   return { plan: { classes, blocks }, weight: added };
 }
 
@@ -293,10 +293,11 @@ const SELECT_FAMILY = /<\/?(?:select|option|optgroup|datalist)/i;
  * off), stopping as soon as it creates a 2,001st node (elements, comments and text nodes all count; R110), gives an
  * element (`<body>`/`<html>` attribute merging included) a 65th attribute, or runs past `timeLeft`. Previewable only if
  * it finished with no element deeper than 64. A block over 20,000 characters, or naming the select family, is not
- * parsed at all. `nodes` is what it built.
+ * parsed at all. R117: a block whose tree holds a `template` is never cleared (its content is outside the page's
+ * text check). `nodes` is what it built, `depth` its deepest element (html is 1, body 2).
  */
-function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number } {
-  if (html.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(html)) return { ok: false, spent: 0, nodes: 0 };
+function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number; depth: number } {
+  if (html.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(html)) return { ok: false, spent: 0, nodes: 0, depth: 0 };
   const start = now();
   let nodes = 0;
   const count = () => { if (++nodes > HTML_MAX_NODES) throw new TooComplex(); };
@@ -310,7 +311,7 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
     ...defaultTreeAdapter,
     createElement(tagName, namespaceURI, attrs) {
       count();
-      if (attrs.length > HTML_MAX_ATTRS) throw new TooComplex();
+      if (attrs.length > HTML_MAX_ATTRS || tagName.toLowerCase() === 'template') throw new TooComplex();
       return defaultTreeAdapter.createElement(tagName, namespaceURI, attrs);
     },
     createCommentNode(data) {
@@ -331,6 +332,7 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
     },
   };
   let ok = false;
+  let depth = 0;
   try {
     const parser = new Parser<P5>({ treeAdapter, scriptingEnabled: false });
     let finished = true;
@@ -342,13 +344,14 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
     if (finished) {
       // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
       parser.tokenizer.write('', true);
-      ok = deepestElement(parser.document, 0) <= HTML_MAX_DEPTH;
+      depth = deepestElement(parser.document, 0);
+      ok = depth <= HTML_MAX_DEPTH;
     }
   } catch {
     ok = false; // over a limit, or anything parse5 could not do: not previewed
   }
   const spent = now() - start;
-  return { ok: ok && spent <= timeLeft, spent, nodes };
+  return { ok: ok && spent <= timeLeft, spent, nodes, depth };
 }
 
 export type HtmlOptions = { budget?: number; now?: () => number };
@@ -356,19 +359,23 @@ export type HtmlOptions = { budget?: number; now?: () => number };
 /**
  * R103/R110: for each raw HTML block, in document order (htmlBlocksOf), whether the page may preview it: at most 20,000
  * characters, none of the select family, and parse5 (the HTML standard's tree builder) built it within the limits, the document's parse5 time so far is within 300 ms, and its
- * preview fits what is left of the drawn-element budget (R111). `weight` is what the previews add.
+ * preview fits what is left of the drawn-element budget (R111) and, where the block sits, the depth cap (R120: the
+ * chip's level, the preview box, and the preview's own levels down to its text). `weight` is what the previews add.
  */
 export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: boolean[]; weight: number } {
   const now = o.now ?? (() => performance.now());
   let budgetLeft = o.budget ?? DRAW_BUDGET - drawnWeight(doc).weight;
   let used = 0;
   let weight = 0;
-  const cleared = htmlBlocksOf(doc).map((node) => {
+  const levels = htmlBlockLevels(doc);
+  const cleared = htmlBlocksOf(doc).map((node, i) => {
     if (used >= HTML_WORKER_BUDGET_MS) return false;
-    const { ok, spent, nodes } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
+    const { ok, spent, nodes, depth } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
     used += spent;
     const extra = PREVIEW_EXTRA + nodes;
-    if (!ok || extra > budgetLeft) return false;
+    // parse5's html and body are not drawn; the preview's elements start below the chip, its body and the preview box.
+    const deepest = (levels[i] ?? MAX_DOC_DEPTH) + PREVIEW_LEVELS + Math.max(0, depth - 2);
+    if (!ok || extra > budgetLeft || deepest > MAX_DOC_DEPTH) return false;
     budgetLeft -= extra;
     weight += extra;
     return true;
@@ -377,8 +384,57 @@ export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: bool
 }
 
 /**
+ * R121: the length of the longest stretch of the text that the Source view's Markdown parser could read as one
+ * paragraph: consecutive lines (split on \n) with no empty line between them. A line that starts a bullet list item
+ * or an ATX heading always ends the paragraph before it, so it starts a new stretch. Lines are never split more finely
+ * than CodeMirror splits them, and nothing here tracks fences or other state a parser could disagree about, so this
+ * never undercounts. Linear.
+ */
+export function longestRun(text: string): number {
+  let longest = 0;
+  let run = 0;
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf('\n', start);
+    const end = nl === -1 ? text.length : nl + 1;
+    let i = start;
+    while (i < end && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9 || text.charCodeAt(i) === 13 || text.charCodeAt(i) === 10)) i++;
+    if (i === end) run = 0; // an empty line
+    else {
+      if (startsBlock(text, start, i)) run = 0;
+      run += end - start;
+      if (run > longest) longest = run;
+    }
+    start = end;
+  }
+  return longest;
+}
+
+/** True when the line at `start`, whose first character that is not a space is at `at`, starts a bullet item or an ATX heading. */
+function startsBlock(text: string, start: number, at: number): boolean {
+  if (at - start > 3) return false;
+  for (let i = start; i < at; i++) if (text.charCodeAt(i) !== 32) return false; // only spaces may indent it
+  const c = text.charCodeAt(at);
+  const after = (i: number) => { const n = text.charCodeAt(i); return n === 32 || n === 9; };
+  if (c === 45 || c === 42 || c === 43) {
+    // "- x": a marker, a space, and something after it
+    if (!after(at + 1)) return false;
+    let i = at + 2;
+    while (after(i)) i++;
+    const n = text.charCodeAt(i);
+    return i < text.length && n !== 10 && n !== 13;
+  }
+  if (c === 35) {
+    let i = at;
+    while (text.charCodeAt(i) === 35) i++;
+    return i - at <= 6 && (i >= text.length || after(i) || text.charCodeAt(i) === 10 || text.charCodeAt(i) === 13);
+  }
+  return false;
+}
+
+/**
  * R105: true when the Source view's own EditorState for this input (sourceState, the same lines and parser the view will
- * have) finishes its whole syntax tree within 150 ms.
+ * have) finishes its whole syntax tree within 150 ms. Building the state is inside the timed region (R121).
  */
 export function sourceSyntaxCleared(info: SourceInfo, now: () => number = () => performance.now()): boolean {
   const t0 = now();
@@ -387,35 +443,53 @@ export function sourceSyntaxCleared(info: SourceInfo, now: () => number = () => 
   return tree !== null && now() - t0 <= SOURCE_SYNTAX_BUDGET_MS;
 }
 
-/** R112: the Source answer for the raw text the page sent: cleared or not, for the string of this length and hash. */
-export function sourceAnswer(raw: string, now: () => number = () => performance.now()): Extract<WorkerMessage, { type: 'source' }> {
+export type AnswerOptions = { now?: () => number; /** R121: the page's random key for the Source hash. */ seed?: number };
+
+/**
+ * R112/R121: the Source answer for the raw text the page sent: cleared or not, for the string of this length and seeded
+ * hash. A text whose longest paragraph could be over SOURCE_SYNTAX_RUN_CHARS is answered "plain" by a linear check,
+ * without the Markdown state ever being built.
+ */
+export function sourceAnswer(raw: string, o: AnswerOptions = {}): Extract<WorkerMessage, { type: 'source' }> {
   const info = sourceInput(raw);
-  const syntax = attempt(() => sourceSyntaxCleared(info, now), false);
-  return { type: 'source', syntax, length: info.text.length, hash: fnv1a(info.text) };
+  const syntax = longestRun(info.text) <= SOURCE_SYNTAX_RUN_CHARS && attempt(() => sourceSyntaxCleared(info, o.now), false);
+  return { type: 'source', syntax, length: info.text.length, hash: fnv1a(info.text, o.seed ?? 0) };
 }
 
 /** A category's answer, or its conservative default if working it out threw. */
 const attempt = <T,>(work: () => T, fallback: T): T => { try { return work(); } catch { return fallback; } };
 
 /**
- * Everything the Worker says about one text, in order (R109, R111, R112): 'parsed' with the document as JSON and its
- * source map (or without them, and nothing more, when it is over the drawn-element budget or too deep); then 'source'
- * (at most 150 ms of work), 'html' (at most 300 ms), and 'highlight' last, which stops between blocks before the
- * page's answers timer runs out, so a slow highlighter costs nothing else.
+ * Everything the Worker says about one text (R109, R111, R116, R121): 'parsed' with the document as JSON and its source
+ * map (or without them, and nothing more, when it is over the drawn-element budget, too deep, or carries too much
+ * attribute text). A document that cannot be posted (the browser could not copy it) is answered at once as a failed
+ * parse. Then each category as soon as it is done: 'html' first (hard-bounded: at most 300 ms), 'source' (a linear check,
+ * then at most about 150 ms), and 'highlight' last, posted again as blocks finish and stopping before the page's
+ * answers timer runs out. A slow category costs the ones before it nothing.
  */
-export function answerText(parse: (markdown: string) => PmNode, text: string, post: (m: WorkerMessage) => void, now: () => number = () => performance.now()): void {
+export function answerText(parse: DocParser | ((markdown: string) => PmNode), text: string, post: (m: WorkerMessage) => void, o: AnswerOptions = {}): void {
+  const now = o.now ?? (() => performance.now());
   const r = parseChecked(parse, text);
   if (!r.ok) { post({ type: 'parsed', ok: false }); return; }
-  const over = r.weight > DRAW_BUDGET || r.depth > MAX_DOC_DEPTH;
-  const doc = over ? null : (r.doc.toJSON() as DocJson);
-  post({ type: 'parsed', ok: true, weight: r.weight, depth: r.depth, doc, map: over ? null : { coarse: r.map.coarse, blocks: r.map.blocks } });
+  const over = r.weight > DRAW_BUDGET || r.depth > MAX_DOC_DEPTH || r.chars > MAX_ATTR_CHARS;
+  try {
+    const doc = over ? null : (r.doc.toJSON() as DocJson);
+    post({ type: 'parsed', ok: true, weight: r.weight, depth: r.depth, chars: r.chars, doc, map: over ? null : { coarse: r.map.coarse, blocks: r.map.blocks } });
+  } catch {
+    // R116: "Data cannot be cloned, out of memory" and the like: say so now instead of leaving the page to its timer.
+    post({ type: 'parsed', ok: false });
+    return;
+  }
   if (over) return;
+  // An answer that cannot be posted keeps its conservative default on the page.
+  const say = (m: WorkerMessage) => { try { post(m); } catch { /* nothing to add */ } };
   const deadline = now() + EXTRAS_TIMEOUT_MS - HIGHLIGHT_MARGIN_MS;
-  post(attempt(() => sourceAnswer(text, now), { type: 'source', syntax: false, length: 0, hash: 0 }));
   let budget = DRAW_BUDGET - r.weight;
   const html = attempt(() => htmlClearance(r.doc, { budget, now }), null);
-  post({ type: 'html', cleared: html?.cleared ?? null, weight: html?.weight ?? 0 });
+  say({ type: 'html', cleared: html?.cleared ?? null, weight: html?.weight ?? 0 });
   budget -= html?.weight ?? 0;
-  const hl = attempt(() => planHighlight(r.doc, { budget, deadline, now }), null);
-  post({ type: 'highlight', plan: hl?.plan ?? null, weight: hl?.weight ?? 0 });
+  say(attempt(() => sourceAnswer(text, { now, seed: o.seed }), { type: 'source', syntax: false, length: 0, hash: 0 }));
+  const progress = (plan: HighlightPlan, weight: number) => say({ type: 'highlight', plan, weight, more: true });
+  const hl = attempt(() => planHighlight(r.doc, { budget, deadline, now, progress }), null);
+  say({ type: 'highlight', plan: hl?.plan ?? null, weight: hl?.weight ?? 0, more: false });
 }

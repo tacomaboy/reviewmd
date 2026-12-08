@@ -1,5 +1,5 @@
 import type { MarkViewConstructor } from '@milkdown/kit/prose/view';
-import { classifyHref, EXTERNAL_REL, githubBlobUrl, type LinkContext } from '../../links';
+import { classifyHref, EXTERNAL_REL, githubBlobUrl, type HrefKind, type LinkContext } from '../../links';
 
 /**
  * A link in the document. External links open in a new tab without a referrer or opener. A relative link opens that file
@@ -11,11 +11,26 @@ import { classifyHref, EXTERNAL_REL, githubBlobUrl, type LinkContext } from '../
 /** The fragment links this module drew for Markdown links: the only elements the editor scrolls for (N3). */
 export const markdownFragmentLinks = new WeakSet<Element>();
 
+type Resolved = { kind: HrefKind; target: string | null };
+
+/**
+ * One factory per document. R116: each distinct address is classified and resolved once and remembered, so a reference
+ * definition with a long relative path costs its length once, however many times it is used (resolving it per use cost
+ * uses × path length on the main thread).
+ */
 export function linkView(ctx: LinkContext | undefined): MarkViewConstructor {
+  const resolved = new Map<string, Resolved>();
+  const resolve = (href: string): Resolved => {
+    let r = resolved.get(href);
+    if (r === undefined) {
+      const kind = classifyHref(href);
+      r = { kind, target: kind === 'relative' ? (ctx ? githubBlobUrl(ctx, href) : null) : kind === 'refused' ? null : href };
+      resolved.set(href, r);
+    }
+    return r;
+  };
   return (mark) => {
-    const href = String(mark.attrs.href);
-    const kind = classifyHref(href);
-    const target = kind === 'relative' ? (ctx ? githubBlobUrl(ctx, href) : null) : kind === 'refused' ? null : href;
+    const { kind, target } = resolve(String(mark.attrs.href));
     if (target === null) {
       const span = document.createElement('span');
       span.setAttribute('data-role', 'inert-link');

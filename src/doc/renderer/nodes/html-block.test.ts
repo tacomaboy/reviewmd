@@ -10,13 +10,14 @@ const previewed = (dom: HTMLElement) => dom.querySelector('[data-role="html-prev
 
 // R103: the page previews only what the Worker cleared, and stops once 300 ms of sanitizing has been spent on the document.
 describe('htmlBlockView', () => {
-  test('a block the Worker did not clear is never sanitized: its source is shown with a plain note', async () => {
+  test('a block the Worker did not clear is never sanitized: a plain note, and its source behind the closed disclosure (R118)', async () => {
     const doc = (await createDocParser())('<p>a</p>\n');
     let calls = 0;
     const dom = draw(htmlBlockView(undefined, () => false, () => { calls++; return 0; }), doc.child(0));
     expect(previewed(dom)).toBe(false);
     expect(dom.querySelector('[data-role="html-too-complex"]')?.textContent).toContain('Too complex to preview');
-    expect(dom.querySelector('pre code')?.textContent).toBe('<p>a</p>');
+    expect(dom.querySelector('pre')).toBeNull();
+    expect(dom.querySelector('details summary')?.textContent).toBe('Show the HTML');
     expect(calls).toBe(0);
   });
 

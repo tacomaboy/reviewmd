@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
 import './doc.css';
 import { EXTERNAL_REL, githubFileUrl } from './links';
-import { guardParse, type GuardedSource, type GuardedText } from './parse-guard';
-import { createReviewEditor, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
+import { guardParse, plainSource, type GuardedSource, type GuardedText } from './parse-guard';
+import { createReviewEditor, DocumentTooComplex, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
 import { SourceView } from './SourceView';
 
 export type DocumentViewProps = {
@@ -23,7 +23,9 @@ type Phase =
   | { s: 'error' }
   // ci-lazy-e2e #0: the parse Worker's script did not load (after a deploy its old address is gone): only a reload helps.
   | { s: 'stale' }
-  | { s: 'blocked'; why: 'too_large' | 'complicated' }
+  | { s: 'blocked'; why: 'too_large' }
+  // R114: a file that cannot be drawn is still readable as plain text. R122: a parse that ran out of time may be tried again.
+  | { s: 'blocked'; why: 'complicated'; source: GuardedSource; again: boolean }
   // N6: which file (and commit) the guarded text belongs to, so a switch never builds one file's text with another's links.
   | { s: 'ready'; path: string; headOid: string; doc: GuardedText; source: GuardedSource };
 
@@ -75,7 +77,8 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
       // The Worker never loaded in time (slow network): the same "couldn't load" state, with Try again.
       else if (r.status === 'load_failed') setPhase({ s: 'error' });
       else if (r.status === 'script_failed') setPhase({ s: 'stale' });
-      else setPhase({ s: 'blocked', why: r.status === 'too_large' ? 'too_large' : 'complicated' });
+      else if (r.status === 'too_large') setPhase({ s: 'blocked', why: 'too_large' });
+      else if ('source' in r) setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout' });
     })();
     return () => { live = false; stop.abort(); };
     // pr is an object; its parts are what identify it
@@ -89,6 +92,8 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   // R105/R112: the Source view is built the first time it is asked for, then kept (hidden) for this guarded file. Each
   // guard answer is a new object, so reopening a file (or another file with the same text) builds nothing until asked.
   const [sourceFor, setSourceFor] = useState<GuardedSource | null>(null);
+  // R114: the notice's "Show the source", remembered for the notice it was asked on (another file starts closed).
+  const [noticeSource, setNoticeSource] = useState<GuardedSource | null>(null);
   useEffect(() => {
     if (mode === 'source' && source !== null) setSourceFor(source);
   }, [mode, source]);
@@ -100,9 +105,15 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     setDrawFailed(false);
     createEditor(el, { doc, theme: themeNow.current, mermaid: renderer, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
-      () => { if (live) setDrawFailed(true); },
+      (e: unknown) => {
+        if (!live) return;
+        // R116: the page's own count says this document is over the limits: the same notice, with the source on offer.
+        if (e instanceof DocumentTooComplex && source !== null) setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false });
+        else setDrawFailed(true);
+      },
     );
     return () => { live = false; editor?.destroy(); el.replaceChildren(); };
+    // `source` belongs to the same guard answer as `doc`
   }, [doc, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
@@ -125,11 +136,20 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     );
   }
   if (phase.s === 'blocked') {
+    const plain = phase.why === 'complicated' ? phase.source : null;
+    const shown = plain !== null && noticeSource === plain;
     return (
-      <div className="panel" role="alert" data-role="doc-notice">
-        <p>{phase.why === 'too_large' ? 'This file is too large to show here.' : 'This file is too complicated to show here.'}</p>
-        <p><a href={gitHubUrl} target="_blank" rel={EXTERNAL_REL}>Open it on GitHub</a></p>
-      </div>
+      <>
+        <div className="panel" role="alert" data-role="doc-notice">
+          <p>{phase.why === 'too_large' ? 'This file is too large to show here.' : 'This file is too complicated to show here. You can still read it as plain text.'}</p>
+          <p className="doc-notice-actions">
+            {phase.why === 'complicated' && phase.again ? <button type="button" onClick={retry}>Try again</button> : null}
+            {plain !== null && !shown ? <button type="button" onClick={() => setNoticeSource(plain)}>Show the source</button> : null}
+            <a href={gitHubUrl} target="_blank" rel={EXTERNAL_REL}>Open it on GitHub</a>
+          </p>
+        </div>
+        {plain !== null && shown ? <div className="doc" data-theme={theme}><SourceView source={plain} theme={theme} /></div> : null}
+      </>
     );
   }
   return (

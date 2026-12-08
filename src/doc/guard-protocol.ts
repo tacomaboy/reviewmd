@@ -1,34 +1,55 @@
-// What the main thread and the parse Worker agree on (R96, R104, R109, R111, R112). No imports: the Worker bundle stays
-// small, and both sides validate every message against these shapes; anything else is ignored.
+// What the main thread and the parse Worker agree on (R96, R104, R109, R111, R112, R116, R121, R122). No imports: the
+// Worker bundle stays small, and both sides validate every message against these shapes; anything else is ignored.
 //
 //   worker → { type: 'ready' }                       once its parser is built (the page may have sent the text already)
-//   page   → { text }
-//   worker → { type: 'parsed', ok: false }           the parser threw, or would have dropped content (R98, R106, R113)
-//   worker → { type: 'parsed', ok: true, weight, depth, doc, map }
+//   page   → { text, seed }                          seed: a random 32-bit number that keys the Source hash (R121)
+//   worker → { type: 'parsed', ok: false }           the parser threw, would have dropped content (R98, R106, R113), or
+//                                                    the document could not be posted (R116)
+//   worker → { type: 'parsed', ok: true, weight, depth, chars, doc, map }
 //                                                    weight = the DOM elements and text nodes the page will draw (R111);
-//                                                    depth = how deeply the document nests; doc = the ProseMirror document
-//                                                    as JSON and map = its source map (R109), both null when the weight or
-//                                                    depth is over the limit (and then nothing follows)
-//   worker → { type: 'source', syntax, length, hash }  then one answer per category, cheapest first (R112): whether the
-//   worker → { type: 'html', cleared, weight }           Source view may use Markdown syntax, for the string of `length`
-//   worker → { type: 'highlight', plan, weight }         and FNV-1a `hash` it parsed; which raw HTML blocks may be
-//                                                        previewed; the code highlighting plan. `weight` = what each adds.
+//                                                    depth = how deep that DOM goes (R120); chars = the characters of
+//                                                    string attribute values in the document (R116); doc = the
+//                                                    ProseMirror document as JSON and map = its source map (R109), both
+//                                                    null when any of the three is over its limit (and then nothing follows)
+//   worker → { type: 'html', cleared, weight }           then one answer per category, each posted as soon as it is done
+//   worker → { type: 'source', syntax, length, hash }    (R121): which raw HTML blocks may be previewed (hard-bounded, so
+//   worker → { type: 'highlight', plan, weight, more }   first); whether the Source view may use Markdown syntax, for the
+//                                                        string of `length` and seeded FNV-1a `hash` it checked; and the
+//                                                        code highlighting plan so far, repeated as blocks finish, the
+//                                                        last one with more: false. `weight` = what each adds.
 //
-// Timers on the page: load 15,000 ms until 'ready'; parse 2,000 ms from 'ready' until 'parsed'; answers 2,000 ms from
-// 'parsed'. A category that has not arrived by then takes its conservative default: no highlighting, no previews, plain
-// Source view. An answer whose payload is malformed takes that default too.
+// Timers on the page: load 15,000 ms until 'ready'; parse 2,000 ms + 2 ms per KiB of the file from 'ready' until 'parsed'
+// (R122); answers 2,000 ms from 'parsed'. A category that has not arrived by then takes its conservative default (no
+// previews, plain Source view; highlighting keeps the blocks that did arrive). A malformed payload takes that default too.
 
 export const MAX_DOC_BYTES = 1_048_576;
 export const LOAD_TIMEOUT_MS = 15_000;
+/** R122: the parse limit for a file of 0 bytes; each KiB of the file adds PARSE_TIMEOUT_PER_KIB_MS. */
 export const PARSE_TIMEOUT_MS = 2000;
+export const PARSE_TIMEOUT_PER_KIB_MS = 2;
+/**
+ * R122: how long the Worker may take to parse a file of `bytes` bytes: 2,000 ms plus 2 ms per KiB (4,048 ms at 1 MiB).
+ * The parse runs off the main thread, so a longer limit costs only waiting; a fixed one refused large ordinary files at random.
+ */
+export const parseTimeoutMs = (bytes: number): number => PARSE_TIMEOUT_MS + Math.ceil((Math.max(0, bytes) / 1024) * PARSE_TIMEOUT_PER_KIB_MS);
 export const EXTRAS_TIMEOUT_MS = 2000;
 
 /**
  * R111: a document whose drawing would take more than this many DOM elements and text nodes (each node view counted as
- * what it really draws, highlight spans and previews included) is "too complicated". So is one nested deeper than 100.
+ * what it really draws, highlight spans and previews included) is "too complicated".
  */
 export const DRAW_BUDGET = 50_000;
-export const MAX_DOC_DEPTH = 100;
+/**
+ * R120: so is one whose drawn DOM goes more than this many levels below the editor's root (weights.ts counts the levels
+ * each node view draws). Measured in Playwright's chrome-headless-shell, the e2e browser, inside the built app's
+ * document view (nine ancestors above the editor's root): nested quotes, lists, dl/dd and plain divs all render 170
+ * levels deep, and the tab crashes at 176 (lists) to 180 (the others). 80 leaves a 2x margin.
+ */
+export const MAX_DOC_DEPTH = 80;
+/** R116: the most characters of string attribute values (addresses, titles, alt text, sources) a sent document may hold. */
+export const MAX_ATTR_CHARS = 4 * 1024 * 1024;
+/** R116: the most marks one node may carry: the number of mark types the schema has (renderer/attach-once.test.ts). */
+export const MAX_NODE_MARKS = 6;
 
 /** Highlighting limits: per block (length, longest line) and per document, in characters; and ranges per document (R101). */
 export const HIGHLIGHT_BLOCK_CHARS = 20_000;
@@ -37,8 +58,32 @@ export const HIGHLIGHT_DOC_CHARS = 200_000;
 export const HIGHLIGHT_MAX_RANGES = 30_000;
 /** R112: the Worker stops highlighting this long before the page's answers timer would run out. */
 export const HIGHLIGHT_MARGIN_MS = 300;
+/**
+ * R121: lowlight's cost on hostile text grows with the square of a block's length, at a rate that depends on the grammar.
+ * A block is started only if this estimate of its worst case, length² × its grammar's milliseconds per character², still
+ * fits before the deadline. Measured in Node on 18,749 characters of prose, of one-letter words and of 998-character
+ * lines, for every grammar the highlighter knows: C#, C++, Arduino and C take 0.84–1.08 s (2.4–3.1e-6 per character²;
+ * the other names below are theirs too); of the rest the slowest are Java at 124 ms (3.5e-7), ini at 70 ms and
+ * TypeScript at 50 ms, and every other grammar is under 35 ms (1e-7). The slow four are estimated at 4e-6, the rest
+ * at 5e-7. An estimate that turns out low costs at most the margin above (HIGHLIGHT_MARGIN_MS) of the answers timer:
+ * the blocks posted before it are kept either way.
+ */
+export const HIGHLIGHT_SLOW_GRAMMARS: readonly string[] = ['arduino', 'ino', 'c', 'h', 'cpp', 'cc', 'c++', 'h++', 'hpp', 'hh', 'hxx', 'cxx', 'csharp', 'cs', 'c#'];
+export const HIGHLIGHT_WORST_MS_PER_CHAR2 = 4e-6;
+export const HIGHLIGHT_USUAL_MS_PER_CHAR2 = 5e-7;
+/** R121: the plan so far is posted again once this long has passed since the last post, so finished blocks survive a slow one. */
+export const HIGHLIGHT_POST_EVERY_MS = 50;
 /** R105/R112: the Source view gets Markdown syntax only if the Worker finished the same text's syntax tree within this. */
 export const SOURCE_SYNTAX_BUDGET_MS = 150;
+/**
+ * R121: the Source view's Markdown parser reads one paragraph's inline syntax in a single step that cannot be stopped,
+ * at a cost that grows with the square of its length. When the longest run of lines with no empty line between them is
+ * over this many characters, the Worker answers "plain" without building the Markdown state at all. Measured in Node
+ * (the same engine as the Worker) on the worst known text, `[](` repeated in one paragraph: 4,000 characters take
+ * 14 ms, 8,000 take 50 ms, 16,000 take 195 ms and 32,000 take 756 ms. 8,000 leaves a 3x margin under the 150 ms budget;
+ * between paragraphs the parser can be stopped, so many such paragraphs cost one budget plus at most one more step.
+ */
+export const SOURCE_SYNTAX_RUN_CHARS = 8000;
 
 /**
  * R103/R110: a raw HTML block is previewable only if it is at most 20,000 characters, names none of the select family,
@@ -69,14 +114,14 @@ export type DocJson = { type: string; attrs?: DocAttrs; content?: DocJson[]; mar
 export type MapBlock = { from: number; to: number; startLine: number; endLine: number; pmPos: number; pmSize: number; children?: MapBlock[] };
 export type DocMap = { coarse: boolean; blocks: MapBlock[] };
 
-export type GuardRequest = { text: string };
+export type GuardRequest = { text: string; seed: number };
 export type WorkerMessage =
   | { type: 'ready' }
   | { type: 'parsed'; ok: false }
-  | { type: 'parsed'; ok: true; weight: number; depth: number; doc: DocJson | null; map: DocMap | null }
+  | { type: 'parsed'; ok: true; weight: number; depth: number; chars: number; doc: DocJson | null; map: DocMap | null }
   | { type: 'source'; syntax: boolean; length: number; hash: number }
   | { type: 'html'; cleared: boolean[] | null; weight: number }
-  | { type: 'highlight'; plan: HighlightPlan | null; weight: number };
+  | { type: 'highlight'; plan: HighlightPlan | null; weight: number; more: boolean };
 
 export const HLJS_CLASS = /^hljs-[a-z0-9_-]{1,40}$/;
 const MAX_CLASSES = 512;
@@ -90,9 +135,13 @@ const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 /** True when offset `i` of `s` falls between the two halves of a surrogate pair. */
 export const splitsPair = (s: string, i: number): boolean => i > 0 && i < s.length && isHigh(s.charCodeAt(i - 1)) && isLow(s.charCodeAt(i));
 
-/** FNV-1a, 32 bits, over UTF-16 code units (R112: the Source view's text, as both sides built it). Linear. */
-export function fnv1a(s: string): number {
-  let h = 0x811c9dc5;
+/**
+ * FNV-1a, 32 bits, over UTF-16 code units (R112: the Source view's text, as both sides built it), keyed by `seed`
+ * (R121): the page picks the seed at random for each file, so two texts that collide cannot be prepared ahead. Linear.
+ */
+export function fnv1a(s: string, seed = 0): number {
+  // The seed replaces the starting state (with seed 0 this is plain FNV-1a).
+  let h = (0x811c9dc5 ^ seed) >>> 0;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
     h = Math.imul(h, 0x01000193) >>> 0;
@@ -161,27 +210,39 @@ function onlyKeys(o: Record<string, unknown>, allowed: Set<string>): boolean {
 /**
  * R109: true when `x` has the shape of a ProseMirror document's JSON: a 'doc' node; every node a type name with plain
  * attribute values, a list of content, a list of marks (each a type name with plain attribute values) and text only as a
- * string; at most `DRAW_BUDGET` nodes and `MAX_DOC_DEPTH` levels below the document. Iterative and linear. The schema
+ * string; at most `DRAW_BUDGET` nodes and `MAX_DOC_DEPTH` levels below the document. R116: a content list is measured
+ * against the node budget before any of it is walked; a node carries at most `MAX_NODE_MARKS` marks; and the string
+ * attribute values of the whole document add up to at most `MAX_ATTR_CHARS` characters. Iterative and linear. The schema
  * then decides what the names and values may be (Node.fromJSON and doc.check() on the page).
  */
 export function checkDocJson(x: unknown): x is DocJson {
   if (!isRecord(x) || own(x, 'type') !== 'doc') return false;
   const stack: Array<[unknown, number]> = [[x, 0]];
   let nodes = 0;
+  let queued = 1;
+  let chars = 0;
+  const attrChars = (attrs: unknown): boolean => {
+    if (!isAttrs(attrs)) return false;
+    if (attrs !== undefined) for (const v of Object.values(attrs as Record<string, unknown>)) if (typeof v === 'string') chars += v.length;
+    return chars <= MAX_ATTR_CHARS;
+  };
   while (stack.length > 0) {
     const [n, depth] = stack.pop()!;
-    if (!isRecord(n) || !onlyKeys(n, NODE_KEYS) || !isName(own(n, 'type')) || !isAttrs(own(n, 'attrs'))) return false;
+    if (!isRecord(n) || !onlyKeys(n, NODE_KEYS) || !isName(own(n, 'type')) || !attrChars(own(n, 'attrs'))) return false;
     if (++nodes > DRAW_BUDGET || depth > MAX_DOC_DEPTH) return false;
     const text = own(n, 'text');
     if (text !== undefined && typeof text !== 'string') return false;
     const marks = own(n, 'marks');
     if (marks !== undefined) {
-      if (!Array.isArray(marks)) return false;
-      for (const m of marks) if (!isRecord(m) || !onlyKeys(m, MARK_KEYS) || !isName(own(m, 'type')) || !isAttrs(own(m, 'attrs'))) return false;
+      if (!Array.isArray(marks) || marks.length > MAX_NODE_MARKS) return false;
+      for (const m of marks) if (!isRecord(m) || !onlyKeys(m, MARK_KEYS) || !isName(own(m, 'type')) || !attrChars(own(m, 'attrs'))) return false;
     }
     const content = own(n, 'content');
     if (content !== undefined) {
       if (!Array.isArray(content)) return false;
+      // R116: measured before it is walked, so a list of millions of entries costs nothing.
+      queued += content.length;
+      if (queued > DRAW_BUDGET) return false;
       for (let i = 0; i < content.length; i++) stack.push([content[i], depth + 1]);
     }
   }
@@ -220,19 +281,22 @@ export function readWorkerMessage(x: unknown): WorkerMessage | null {
     if (ok === false) return { type, ok };
     const weight = own(x, 'weight');
     const depth = own(x, 'depth');
-    if (ok !== true || !isIndex(weight) || !isIndex(depth)) return null;
+    const chars = own(x, 'chars');
+    if (ok !== true || !isIndex(weight) || !isIndex(depth) || !isIndex(chars)) return null;
     // Over a limit, the Worker sends no document; otherwise a document that is not well formed is a failed parse.
-    if (weight > DRAW_BUDGET || depth > MAX_DOC_DEPTH) return { type, ok, weight, depth, doc: null, map: null };
+    if (weight > DRAW_BUDGET || depth > MAX_DOC_DEPTH || chars > MAX_ATTR_CHARS) return { type, ok, weight, depth, chars, doc: null, map: null };
     const doc = own(x, 'doc');
     const map = own(x, 'map');
     if (!checkDocJson(doc) || !checkDocMap(map)) return { type, ok: false };
-    return { type, ok, weight, depth, doc, map };
+    return { type, ok, weight, depth, chars, doc, map };
   }
   // A known category always counts as answered; a malformed payload is its conservative default (R104).
   const weight = isIndex(own(x, 'weight')) ? (own(x, 'weight') as number) : 0;
   if (type === 'highlight') {
     const plan = own(x, 'plan');
-    return checkHighlightPlan(plan) ? { type, plan, weight } : { type, plan: null, weight: 0 };
+    // R121: the plan so far; `more` only when the Worker says so in so many words (anything else ends the category).
+    const more = own(x, 'more') === true;
+    return checkHighlightPlan(plan) ? { type, plan, weight, more } : { type, plan: null, weight: 0, more };
   }
   if (type === 'html') {
     const cleared = readCleared(own(x, 'cleared'));

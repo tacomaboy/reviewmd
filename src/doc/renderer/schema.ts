@@ -2,17 +2,19 @@
 // Headless on purpose: no editor view, no node views, no DOM. The renderer (Task 16) adds those.
 import { Clock, Container, createTimer, Ctx, type MilkdownPlugin } from '@milkdown/kit/ctx';
 import {
-  commands, config, init, InitReady, keymap, marksCtx, nodesCtx, parser, parserCtx, pasteRule, remarkPluginsCtx, schema, schemaCtx, schemaTimerCtx, type Editor,
+  commands, config, init, InitReady, keymap, marksCtx, nodesCtx, parser, pasteRule, remarkCtx, remarkPluginsCtx, schema, schemaCtx, schemaTimerCtx, type Editor,
 } from '@milkdown/kit/core';
 import {
   commonmark, hardbreakClearMarkPlugin, hardbreakFilterPlugin, headingSchema, imageSchema, inlineNodesCursorPlugin, inputRules as commonmarkInputRules,
-  keymap as commonmarkKeymap, linkSchema, markInputRules as commonmarkMarkInputRules, remarkPreserveEmptyLinePlugin, syncHeadingIdPlugin, syncListOrderPlugin,
+  keymap as commonmarkKeymap, linkSchema, markInputRules as commonmarkMarkInputRules, orderedListSchema, remarkPreserveEmptyLinePlugin, syncHeadingIdPlugin,
+  syncListOrderPlugin,
 } from '@milkdown/kit/preset/commonmark';
 import {
   autoInsertSpanPlugin, columnResizingPlugin, gfm, inputRules as gfmInputRules, keepTableAlignPlugin, keymap as gfmKeymap,
-  markInputRules as gfmMarkInputRules, pasteRules as gfmPasteRules, tableEditingPlugin,
+  markInputRules as gfmMarkInputRules, pasteRules as gfmPasteRules, tableCellSchema, tableEditingPlugin, tableHeaderSchema,
 } from '@milkdown/kit/preset/gfm';
-import type { Schema } from '@milkdown/kit/prose/model';
+import { ParserState } from '@milkdown/kit/transformer';
+import type { DOMOutputSpec, Schema } from '@milkdown/kit/prose/model';
 import { $markSchema, $nodeSchema } from '@milkdown/kit/utils';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import remarkFrontmatter from 'remark-frontmatter';
@@ -22,6 +24,7 @@ import { HLJS_CLASS } from '../guard-protocol';
 import { EXTERNAL_REL } from '../links';
 import { REMARK_MATH_OPTIONS } from '../source';
 import { isAllowedUrl } from '../url';
+import { githubShape } from './github-shape';
 
 // Types of mdast nodes we rewrite into our own node types before Milkdown's parser sees them.
 type AnyNode = { type: string; value?: string; lang?: string | null; children?: AnyNode[]; position?: { start: { offset?: number }; end: { offset?: number } } };
@@ -31,15 +34,20 @@ export type AlertKind = (typeof ALERT_KINDS)[number];
 // The marker must be the whole first line (R106): GitHub renders `> [!NOTE] text`, and `> [!NOTE] **text**`, as a plain
 // block quote. The regular expression sees only the first text node, so a marker at the end of that node also needs the
 // node to end the paragraph or be followed by a line break.
-const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n|$)/i;
+// A lone \r ends a line too (a CR-only file is still an alert, as on GitHub).
+const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r\n?|\n|$)/i;
 // Containers whose children are blocks: an HTML node directly inside one is a block, not inline HTML. A blockquote is
 // renamed 'alertBlock' before its children are visited, so that name is here too (R98: otherwise the HTML stays inline,
 // the alert cannot be built, and Milkdown drops the whole alert).
 const FLOW_PARENTS = new Set(['root', 'blockquote', 'alertBlock', 'listItem', 'footnoteDefinition']);
 
-/** Rewrites front matter, block HTML, mermaid fences, block math and alerts into source-preserving node types. */
+/**
+ * Shapes tables and footnotes as GitHub draws them (R119, github-shape.ts), then rewrites front matter, block HTML,
+ * mermaid fences, block math and alerts into source-preserving node types.
+ */
 function remarkReviewMd() {
   return (tree: Root, file: unknown) => {
+    githubShape(tree);
     const source = String((file as { value?: unknown })?.value ?? '');
     const slice = (n: AnyNode) => {
       const s = n.position?.start.offset;
@@ -55,10 +63,12 @@ function remarkReviewMd() {
           replace({ type: 'frontMatter', value: node.value ?? '', ...{ source: slice(node) } } as AnyNode);
           return;
         case 'math':
-          replace({ type: 'mathBlock', value: node.value ?? '', ...{ source: slice(node) } } as AnyNode);
+          // `meta` is the text on the opening `$$` line, as the syntax tree has it (character references decoded).
+          replace({ type: 'mathBlock', value: node.value ?? '', ...{ meta: (node as AnyNode & { meta?: string | null }).meta ?? '', source: slice(node) } } as AnyNode);
           return;
         case 'inlineMath':
-          replace({ type: 'text', value: slice(node) });
+          // Shown as written; a NUL becomes U+FFFD, as it does in every other text the syntax tree holds.
+          replace({ type: 'text', value: slice(node).split('\u0000').join('\uFFFD') });
           return;
         case 'code':
           if (node.lang?.toLowerCase() === 'mermaid') {
@@ -75,7 +85,7 @@ function remarkReviewMd() {
           const text = first?.type === 'paragraph' ? first.children?.[0] : undefined;
           const m = text?.type === 'text' ? ALERT_RE.exec(text.value ?? '') : null;
           const next = first?.children?.[1];
-          const wholeLine = m !== null && (/\n$/.test(m[0]) || next === undefined || next.type === 'break');
+          const wholeLine = m !== null && (/[\r\n]$/.test(m[0]) || next === undefined || next.type === 'break');
           // R113 (drops #6): as on GitHub, only a top-level quote with something after its marker is an alert; a nested
           // or empty one stays a plain quote showing the marker.
           const more = m !== null && ((text!.value ?? '').slice(m[0].length).trim() !== '' || (first!.children?.length ?? 0) > 1 || (node.children?.length ?? 0) > 1);
@@ -87,6 +97,8 @@ function remarkReviewMd() {
             node.type = 'alertBlock';
             (node as AnyNode & { kind: string; source: string }).kind = m[1].toLowerCase();
             (node as AnyNode & { source: string }).source = slice(node);
+            // The marker line as the syntax tree had it (the reader sees the alert's title in its place).
+            (node as AnyNode & { marker: string }).marker = m[0];
           }
           break;
         }
@@ -128,18 +140,18 @@ function atomBlock(id: string, mdType: string, extra: Record<string, { default: 
 export const frontMatterSchema = atomBlock('front_matter', 'frontMatter', { value: { default: '', validate: 'string' } });
 export const htmlBlockSchema = atomBlock('html_block', 'htmlBlock', { value: { default: '', validate: 'string' } });
 export const mermaidSchema = atomBlock('mermaid', 'mermaidBlock', { value: { default: '', validate: 'string' } });
-export const mathBlockSchema = atomBlock('math_block', 'mathBlock', { value: { default: '', validate: 'string' } });
+export const mathBlockSchema = atomBlock('math_block', 'mathBlock', { value: { default: '', validate: 'string' }, meta: { default: '', validate: 'string' } });
 
 export const alertSchema = $nodeSchema('alert', () => ({
   group: 'block',
   content: 'block+',
   defining: true,
-  attrs: { kind: { default: 'note', validate: 'string' }, ...sourceAttrs },
+  attrs: { kind: { default: 'note', validate: 'string' }, marker: { default: '', validate: 'string' }, ...sourceAttrs },
   parseMarkdown: {
     match: (n) => n.type === 'alertBlock',
     runner: (state, n, type) => {
-      const a = n as unknown as { kind: string; source: string; children: unknown[] };
-      state.openNode(type, { kind: a.kind, source: a.source });
+      const a = n as unknown as { kind: string; source: string; marker?: string; children: unknown[] };
+      state.openNode(type, { kind: a.kind, source: a.source, marker: a.marker ?? '' });
       state.next(n.children);
       state.closeNode();
     },
@@ -226,6 +238,50 @@ export const reviewHeadingSchema = headingSchema.extendSchema((prev) => (ctx) =>
   };
 });
 
+const ALIGNMENTS: readonly unknown[] = [null, 'left', 'center', 'right'];
+const alignmentAttr = {
+  default: 'left',
+  validate: (value: unknown) => {
+    if (!ALIGNMENTS.includes(value)) throw new RangeError('Refused alignment');
+  },
+};
+/**
+ * Milkdown's table cells, with the one attribute its schema left unchecked: `alignment` is null, left, center or right
+ * and nothing else, and it is drawn as a `data-align` attribute that doc.css styles. Never a `style` attribute: the
+ * page's policy blocks inline styles, and a style built from a document value could say anything. Column and row spans
+ * are not drawn (Markdown tables have none).
+ */
+const drawCell = (tag: 'td' | 'th') => (node: PmNode): DOMOutputSpec => {
+  const a: unknown = node.attrs.alignment;
+  return a === 'left' || a === 'center' || a === 'right' ? [tag, { 'data-align': a }, 0] : [tag, 0];
+};
+export const safeTableCellSchema = tableCellSchema.extendSchema((prev) => (ctx) => {
+  const spec = prev(ctx);
+  return { ...spec, attrs: { ...spec.attrs, alignment: alignmentAttr }, toDOM: drawCell('td') };
+});
+export const safeTableHeaderSchema = tableHeaderSchema.extendSchema((prev) => (ctx) => {
+  const spec = prev(ctx);
+  return { ...spec, attrs: { ...spec.attrs, alignment: alignmentAttr }, toDOM: drawCell('th') };
+});
+
+/** A list's first number, as Markdown allows it: a whole number of at most nine digits. */
+export const MAX_LIST_ORDER = 999_999_999;
+export const safeOrderedListSchema = orderedListSchema.extendSchema((prev) => (ctx) => {
+  const spec = prev(ctx);
+  return {
+    ...spec,
+    attrs: {
+      ...spec.attrs,
+      order: {
+        default: 1,
+        validate: (value: unknown) => {
+          if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_LIST_ORDER) throw new RangeError('Refused list number');
+        },
+      },
+    },
+  };
+});
+
 /**
  * Code highlighting (R101): a mark with one hljs-* class, put on code block text only by renderer/build.ts from the parse
  * Worker's checked plan. Nothing parses it in: no parseDOM, and no Markdown matches it. A mark does not change positions,
@@ -270,9 +326,12 @@ export const hljsOnlyInCode: MilkdownPlugin = (ctx) => {
 // R113 (drops #1): Milkdown's remarkPreserveEmptyLinePlugin empties a paragraph or table cell whose only content is a <br>,
 // so an editor can keep empty lines. The view is read-only, and the emptied cell made the coverage check refuse ordinary
 // tables; without it a lone <br> stays inline HTML, shown as text like any other.
-const replaced = new Set<unknown>([...linkSchema, ...imageSchema, ...headingSchema, ...[remarkPreserveEmptyLinePlugin].flat()]);
-/** Milkdown's commonmark preset with its link, image and heading swapped for the ones above, without remarkPreserveEmptyLinePlugin. */
-export const reviewCommonmark: MilkdownPlugin[] = [...commonmark.filter((p) => !replaced.has(p)), ...reviewHeadingSchema, ...safeLinkSchema, ...safeImageSchema];
+const replaced = new Set<unknown>([...linkSchema, ...imageSchema, ...headingSchema, ...orderedListSchema, ...[remarkPreserveEmptyLinePlugin].flat()]);
+/** Milkdown's commonmark preset with its link, image, heading and ordered list swapped for the ones above, without remarkPreserveEmptyLinePlugin. */
+export const reviewCommonmark: MilkdownPlugin[] = [...commonmark.filter((p) => !replaced.has(p)), ...reviewHeadingSchema, ...safeLinkSchema, ...safeImageSchema, ...safeOrderedListSchema];
+const replacedGfm = new Set<unknown>([...tableCellSchema, ...tableHeaderSchema]);
+/** Milkdown's gfm preset with its table cells swapped for the validated ones above. */
+export const reviewGfm: MilkdownPlugin[] = [...gfm.filter((p) => !replacedGfm.has(p)), ...safeTableCellSchema, ...safeTableHeaderSchema];
 
 // Plugins that only matter while someone edits (input rules, key bindings, paste rules, and ProseMirror plugins that fix
 // up the document after each change). The read-only editor leaves them out (R96, sweep S15): syncHeadingIdPlugin, for one,
@@ -285,7 +344,7 @@ const EDITING_ONLY = new Set<unknown>([
 /** The commonmark plugins the read-only editor uses: schemas, commands and the remark plugins that shape parsing. */
 export const readOnlyCommonmark: MilkdownPlugin[] = reviewCommonmark.filter((p) => !EDITING_ONLY.has(p));
 /** The gfm plugins the read-only editor uses. */
-export const readOnlyGfm: MilkdownPlugin[] = gfm.filter((p) => !EDITING_ONLY.has(p));
+export const readOnlyGfm: MilkdownPlugin[] = reviewGfm.filter((p) => !EDITING_ONLY.has(p));
 
 /**
  * Counts the nodes this schema could not create. Milkdown's parser drops such a node (and everything in it) after a
@@ -341,22 +400,58 @@ export const reviewRemark: MilkdownPlugin = config((c) => {
   ]);
 });
 
+/** What the coverage check and the source map read of a syntax tree node (guard-work.ts, sourcemap.ts). */
+export type MdLight = {
+  type: string; value?: string; meta?: string | null; lang?: string | null; identifier?: string; label?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } }; children?: MdLight[];
+};
+
+/** A copy of the syntax tree with only those parts, made before the remark plugins rewrite the tree in place. */
+function lightCopy(node: MdLight): MdLight {
+  const out: MdLight = { type: node.type };
+  if (typeof node.value === 'string') out.value = node.value;
+  if (typeof node.meta === 'string') out.meta = node.meta;
+  if (typeof node.lang === 'string') out.lang = node.lang;
+  if (typeof node.identifier === 'string') out.identifier = node.identifier;
+  if (typeof node.label === 'string') out.label = node.label;
+  if (node.position) out.position = { start: { offset: node.position.start.offset }, end: { offset: node.position.end.offset } };
+  if (node.children) out.children = node.children.map(lightCopy);
+  return out;
+}
+
+/**
+ * The Markdown to ProseMirror parser. `withTree` also hands back the syntax tree the document was built from, as it was
+ * before the remark plugins rewrote it (R122: the Worker parses the Markdown once, not once for the document and once
+ * more for the coverage check and the source map).
+ */
+export type DocParser = ((markdown: string) => PmNode) & { withTree(markdown: string): { doc: PmNode; root: MdLight } };
+
 /**
  * Builds the Markdown to ProseMirror parser without an editor: the same plugins an Editor would load, run on a bare
  * context. Nothing here touches the DOM.
  */
-export async function createDocParser(): Promise<(markdown: string) => PmNode> {
+export async function createDocParser(): Promise<DocParser> {
   const ctx = new Ctx(new Container(), new Clock());
-  const plugins: MilkdownPlugin[] = [schema, parser, commands, keymap, pasteRule, init({} as Editor), reviewRemark, ...reviewCommonmark, ...gfm, ...customNodes];
+  const plugins: MilkdownPlugin[] = [schema, parser, commands, keymap, pasteRule, init({} as Editor), reviewRemark, ...reviewCommonmark, ...reviewGfm, ...customNodes];
   const handlers = plugins.map((plugin) => plugin(ctx.produce()));
   await Promise.all(handlers.map((run) => run()));
   const drops = trackDrops(ctx.get(schemaCtx));
-  const parse = ctx.get(parserCtx);
-  // R98: a node Milkdown could not create would be dropped silently; the parse fails instead.
-  return (markdown) => {
+  // Milkdown's own parser is ParserState.create(schema, remark): parse the text, run the remark plugins on the tree,
+  // build the document. This is the same, with the parse step done here so the tree can be copied first.
+  const remark = ctx.get(remarkCtx);
+  let parsed: unknown = null;
+  const build = ParserState.create(ctx.get(schemaCtx), { parse: () => parsed, runSync: (tree: never, file: never) => remark.runSync(tree, file) } as never);
+  const run = (markdown: string, keep: boolean): { doc: PmNode; root: MdLight | null } => {
     drops.reset();
-    const doc = parse(markdown);
+    parsed = remark.parse(markdown);
+    const root = keep ? lightCopy(parsed as MdLight) : null;
+    let doc: PmNode;
+    try { doc = build(markdown); } finally { parsed = null; }
+    // R98: a node Milkdown could not create would be dropped silently; the parse fails instead.
     if (drops.count() > 0) throw new Error(DROPPED_CONTENT);
-    return doc;
+    return { doc, root };
   };
+  const parse = ((markdown: string) => run(markdown, false).doc) as DocParser;
+  parse.withTree = (markdown) => { const r = run(markdown, true); return { doc: r.doc, root: r.root! }; };
+  return parse;
 }

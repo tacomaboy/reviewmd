@@ -5,13 +5,13 @@
 import workerUrl from './parse-worker.ts?worker&url';
 import { workerScriptUrl } from './trusted';
 import {
-  DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_DOC_BYTES, MAX_DOC_DEPTH, PARSE_TIMEOUT_MS, readWorkerMessage, type DocJson, type DocMap,
-  type GuardRequest, type HighlightPlan,
+  DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_ATTR_CHARS, MAX_DOC_BYTES, MAX_DOC_DEPTH, PARSE_TIMEOUT_MS, parseTimeoutMs, readWorkerMessage,
+  type DocJson, type DocMap, type GuardRequest, type HighlightPlan,
 } from './guard-protocol';
 import type { SourceInfo } from './source';
 import { sourceInput } from './source-state';
 
-export { MAX_DOC_BYTES, PARSE_TIMEOUT_MS };
+export { MAX_DOC_BYTES, PARSE_TIMEOUT_MS, parseTimeoutMs };
 
 declare const guarded: unique symbol;
 /**
@@ -25,6 +25,8 @@ export type GuardedText = {
   readonly map: DocMap;
   /** The DOM elements and text nodes the page will draw (R111): the document's, plus previews and highlight spans. */
   readonly weight: number;
+  /** The document's own share of that, as the Worker counted it; the editor counts again and must agree (R116). */
+  readonly drawn: number;
   readonly highlight: HighlightPlan | null;
   readonly html: boolean[] | null;
 } & { readonly [guarded]: 'document' };
@@ -35,9 +37,17 @@ export type GuardedText = {
  */
 export type GuardedSource = { readonly info: SourceInfo; readonly syntax: boolean } & { readonly [guarded]: 'source' };
 
+/** The same Source input as plain text (R114: what the notice's "Show the source" opens). */
+export const plainSource = (source: GuardedSource): GuardedSource => ({ info: source.info, syntax: false }) as GuardedSource;
+
+/**
+ * R114: a file that cannot be drawn ('too_complex', 'timeout', 'failed') still comes with its Source input, as plain text
+ * (no Markdown syntax), so it stays readable here. Not 'too_large': over 1 MiB only GitHub shows it.
+ */
 export type GuardResult =
   | { status: 'ok'; doc: GuardedText; source: GuardedSource }
-  | { status: 'too_large' | 'timeout' | 'failed' | 'too_complex' | 'load_failed' | 'script_failed' | 'aborted' };
+  | { status: 'timeout' | 'failed' | 'too_complex'; source: GuardedSource }
+  | { status: 'too_large' | 'load_failed' | 'script_failed' | 'aborted' };
 
 /** The part of a Worker this module uses (so tests can stand in for one). */
 export type GuardWorker = {
@@ -51,6 +61,8 @@ export type GuardOptions = {
   createWorker?: () => GuardWorker;
   /** R112: leaving the file (or switching, or unmounting) stops its Worker at once; the guard answers 'aborted'. */
   signal?: AbortSignal;
+  /** For tests: the key for the Source hash (R121). The page always uses a fresh random one. */
+  seed?: number;
 };
 
 // A module Worker built by Vite lands under /assets/, which the page's script-src allows; its address goes through the
@@ -61,23 +73,29 @@ const byteLength = (s: string) => new TextEncoder().encode(s).length;
 
 /**
  * 'too_large' above 1,048,576 bytes (checked before any parsing). Otherwise the Worker loads (15 s, else 'load_failed';
- * its script failing to load or start is 'script_failed'), parses (2 s from 'ready', else 'timeout'; a parser that
- * throws or would drop content, or a malformed document, is 'failed'; more than 50,000 drawn elements or 100 levels is
- * 'too_complex'), then answers each category (R104, R112) within 2 s of 'parsed': whatever has not arrived by then takes
- * its conservative default (no highlighting, no previews, a plain Source view), and the document still renders. The
- * Worker is terminated on every path, aborting included, and anything it says out of turn, in the wrong shape, twice,
- * or late is ignored.
+ * its script failing to load or start is 'script_failed'), parses (2 s plus 2 ms per KiB of the file from 'ready', else
+ * 'timeout', R122; a parser that throws or would drop content, or a malformed document, is 'failed'; more than 50,000
+ * drawn elements, 80 DOM levels or 4 MiB of attribute text is 'too_complex'), then answers each category (R104, R121)
+ * within 2 s of 'parsed': whatever has not arrived by then takes its conservative default (no previews, a plain Source
+ * view, and only the highlighting that did arrive), and the document still renders. The Worker is terminated on every
+ * path, aborting included, and anything it says out of turn, in the wrong shape, twice, or late is ignored.
  */
 export function guardParse(text: string, opts: GuardOptions = {}): Promise<GuardResult> {
   // A string's length in UTF-16 units is at most its byte length, and at least a third of it: only measure bytes when it could matter.
-  if (text.length * 3 > MAX_DOC_BYTES && byteLength(text) > MAX_DOC_BYTES) return Promise.resolve({ status: 'too_large' });
+  const bytes = text.length * 3 > MAX_DOC_BYTES ? byteLength(text) : text.length;
+  if (bytes > MAX_DOC_BYTES) return Promise.resolve({ status: 'too_large' });
+  // R121: a fresh random key for the Source hash, so texts that collide cannot be prepared ahead.
+  const seed = opts.seed === undefined ? crypto.getRandomValues(new Uint32Array(1))[0]! : opts.seed >>> 0;
+  // R114: the file as plain text for the Source view, built only if it is needed (linear).
+  const plain = () => ({ info: sourceInput(text), syntax: false }) as GuardedSource;
   if (opts.signal?.aborted) return Promise.resolve({ status: 'aborted' });
   return new Promise((resolve) => {
     let worker: GuardWorker | null = null;
     let stage: 'loading' | 'parsing' | 'answers' | 'done' = 'loading';
     let timer: ReturnType<typeof setTimeout> | undefined;
     let parsed: { weight: number; doc: DocJson; map: DocMap } | null = null;
-    const got: { highlight?: HighlightPlan | null; html?: boolean[] | null; source?: boolean; extra: number } = { extra: 0 };
+    // R121: highlighting arrives as "the plan so far" until the Worker says there is no more; the latest one stands.
+    const got: { highlight?: HighlightPlan | null; highlightWeight: number; highlightDone: boolean; html?: boolean[] | null; htmlWeight: number; source?: boolean } = { highlightWeight: 0, highlightDone: false, htmlWeight: 0 };
     const onAbort = () => finish({ status: 'aborted' });
     const finish = (result: GuardResult) => {
       if (stage === 'done') return;
@@ -96,8 +114,8 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
       const p = parsed!;
       const info = sourceInput(text);
       // R112: syntax only if the Worker cleared exactly this string.
-      const syntax = got.source === true && sourceAnswer !== null && sourceAnswer.length === info.text.length && sourceAnswer.hash === fnv1a(info.text);
-      const doc = { text, doc: p.doc, map: p.map, weight: p.weight + got.extra, highlight: got.highlight ?? null, html: got.html ?? null } as GuardedText;
+      const syntax = got.source === true && sourceAnswer !== null && sourceAnswer.length === info.text.length && sourceAnswer.hash === fnv1a(info.text, seed);
+      const doc = { text, doc: p.doc, map: p.map, weight: p.weight + got.htmlWeight + got.highlightWeight, drawn: p.weight, highlight: got.highlight ?? null, html: got.html ?? null } as GuardedText;
       finish({ status: 'ok', doc, source: { info, syntax } as GuardedSource });
     };
     const arm = (ms: number, onTimeout: () => void) => {
@@ -117,32 +135,33 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
       if (m === null) return;
       if (stage === 'loading' && m.type === 'ready') {
         stage = 'parsing';
-        arm(PARSE_TIMEOUT_MS, () => finish({ status: 'timeout' }));
+        arm(parseTimeoutMs(bytes), () => finish({ status: 'timeout', source: plain() }));
       } else if (stage === 'parsing' && m.type === 'parsed') {
-        if (!m.ok) { finish({ status: 'failed' }); return; }
-        // R111: drawing it would take more than the page can draw in time.
-        if (m.weight > DRAW_BUDGET || m.depth > MAX_DOC_DEPTH) { finish({ status: 'too_complex' }); return; }
-        if (m.doc === null || m.map === null) { finish({ status: 'failed' }); return; }
+        if (!m.ok) { finish({ status: 'failed', source: plain() }); return; }
+        // R111/R116/R120: drawing it would take more than the page can draw in time.
+        if (m.weight > DRAW_BUDGET || m.depth > MAX_DOC_DEPTH || m.chars > MAX_ATTR_CHARS) { finish({ status: 'too_complex', source: plain() }); return; }
+        if (m.doc === null || m.map === null) { finish({ status: 'failed', source: plain() }); return; }
         parsed = { weight: m.weight, doc: m.doc, map: m.map };
         stage = 'answers';
         arm(EXTRAS_TIMEOUT_MS, settle);
       } else if (stage === 'answers') {
-        // R104: each category once; the first answer for it stands.
-        if (m.type === 'highlight' && !('highlight' in got)) { got.highlight = m.plan; got.extra += m.weight; }
-        else if (m.type === 'html' && !('html' in got)) { got.html = m.cleared; got.extra += m.weight; }
+        // R104: each category once; the first answer for it stands. R121: highlighting is the exception while the Worker
+        // says there is more: each plan so far replaces the one before, and the first without `more` closes it.
+        if (m.type === 'highlight' && !got.highlightDone) { got.highlight = m.plan; got.highlightWeight = m.weight; got.highlightDone = !m.more; }
+        else if (m.type === 'html' && !('html' in got)) { got.html = m.cleared; got.htmlWeight = m.weight; }
         else if (m.type === 'source' && !('source' in got)) { got.source = m.syntax; sourceAnswer = { length: m.length, hash: m.hash }; }
-        if ('highlight' in got && 'html' in got && 'source' in got) settle();
+        if (got.highlightDone && 'html' in got && 'source' in got) settle();
       }
     };
     worker.onerror = () => {
       // Before 'ready', an error means the Worker's script did not load or start: after a deploy, its old address is gone.
       if (stage === 'loading') finish({ status: 'script_failed' });
-      else if (stage === 'parsing') finish({ status: 'failed' });
+      else if (stage === 'parsing') finish({ status: 'failed', source: plain() });
       else if (stage === 'answers') settle();
     };
     arm(LOAD_TIMEOUT_MS, () => finish({ status: 'load_failed' }));
     try {
-      worker.postMessage({ text }); // queued by the browser until the Worker's script has run
+      worker.postMessage({ text, seed }); // queued by the browser until the Worker's script has run
     } catch {
       finish({ status: 'load_failed' });
     }

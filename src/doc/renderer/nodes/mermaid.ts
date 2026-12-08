@@ -15,8 +15,12 @@ const NOTES: Record<'error' | 'over_limit' | 'timeout', string> = {
   timeout: 'This diagram took too long to draw. Its source is shown instead.',
 };
 
-/** A placeholder handed to the renderer. If the diagram cannot be drawn, its source is shown as code with a plain note. */
-export function mermaidView(o: { mermaid: MermaidRenderer; theme: 'light' | 'dark' }): NodeViewConstructor {
+/**
+ * A placeholder handed to the renderer. If the diagram cannot be drawn, its source is shown as code with a plain note.
+ * R115: the editor is built off the page, so the renderer is called only once `attached` resolves (its host is then in
+ * the page; a frame-based renderer needs that).
+ */
+export function mermaidView(o: { mermaid: MermaidRenderer; theme: 'light' | 'dark'; attached?: Promise<void> }): NodeViewConstructor {
   return (node) => {
     const source = String(node.attrs.value);
     const dom = document.createElement('div');
@@ -43,7 +47,7 @@ export function mermaidView(o: { mermaid: MermaidRenderer; theme: 'light' | 'dar
       box.append(note, sourceBlock(source));
       dom.replaceChildren(box);
     };
-    o.mermaid.render(host, source, o.theme).then(
+    (o.attached ?? Promise.resolve()).then(() => (gone ? 'error' : o.mermaid.render(host, source, o.theme))).then(
       (result) => {
         if (gone) return;
         if (result === 'rendered') status.remove();

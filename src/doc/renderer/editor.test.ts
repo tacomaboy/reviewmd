@@ -119,7 +119,9 @@ ${deep}
     for (const c of chips.slice(0, 2)) {
       expect(c.querySelector('[data-role="html-preview"]')).toBeNull();
       expect(c.textContent).toContain('Too complex to preview');
-      expect(c.querySelector('pre code')?.textContent?.startsWith('<div')).toBe(true);
+      // R118: the source is behind a closed disclosure, not in the page
+      expect(c.querySelector('details')!.open).toBe(false);
+      expect(c.querySelector('pre')).toBeNull();
     }
     expect(chips[2]!.querySelector('[data-role="html-preview"] b')?.textContent).toBe('fine');
   });

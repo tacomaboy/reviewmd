@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, test } from 'vitest';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
 import { buildSourceMap, lineToPos, locateQuote, posToLine, type BlockRange } from './sourcemap';
+import { githubShape } from './renderer/github-shape';
 import { createDocParser } from './renderer/schema';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
 let parse: (markdown: string) => PmNode;
@@ -13,6 +14,7 @@ beforeAll(async () => {
 function build(text: string) {
   const info = analyzeSource(text);
   const root = parseMdast(info.text);
+  githubShape(root); // as the parse Worker does (R119): the tree is shaped as GitHub draws it before it is mapped
   const doc = parse(info.text);
   return { info, root, doc, map: buildSourceMap(info, root, doc) };
 }

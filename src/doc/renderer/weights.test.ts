@@ -35,7 +35,6 @@ const KINDS: Array<[string, string]> = [
   ['paragraphs', 'a\n\n'.repeat(5)],
   ['emphasis and links', '*a* **b** ~~c~~ `d` [e](https://example.com) [*f*](https://example.com)\n'],
   ['hard breaks', 'a  \nb\\\nc\n'],
-  ['images', '![a](https://example.com/a.png) ![](https://example.com/b.png)\n'],
   ['inline HTML', 'a <b>x</b> c\n'],
   ['block quotes', '> a\n\n'.repeat(3)],
   ['alerts', '> [!NOTE]\n> a\n\n'.repeat(3)],
@@ -53,7 +52,11 @@ const KINDS: Array<[string, string]> = [
 // Footnote references are counted with the separator image Chromium adds after an inline node it cannot edit into;
 // whether ProseMirror adds it for this view differs between browsers, so the weight may be one more per reference.
 // A table also weighs 3 per column for its layout (guard-work.ts), beyond the elements it draws.
-const OVER: Array<[string, string, number]> = [['footnotes', 'a[^1]\n\n[^1]: b\n', 1], ['tables', '| a | b |\n| - | - |\n| c | d |\n| e | f |\n', 6]];
+// An image (or any inline node that is not text) at the end of a paragraph is counted with that separator too (R120).
+const OVER: Array<[string, string, number]> = [
+  ['footnotes', 'a[^1]\n\n[^1]: b\n', 1], ['tables', '| a | b |\n| - | - |\n| c | d |\n| e | f |\n', 6],
+  ['images', '![a](https://example.com/a.png) ![](https://example.com/b.png)\n', 1],
+];
 
 describe('R111: weights match what the node views draw', () => {
   test.each(KINDS)('%s', async (_kind, md) => {
@@ -70,6 +73,6 @@ describe('R111: weights match what the node views draw', () => {
   test('a previewed raw HTML block weighs at least what it draws', async () => {
     const { weight, drawn } = await measure('<div align="center"><p>a <b>b</b></p><details><summary>c</summary>d</details></div>\n');
     expect(weight).toBeGreaterThanOrEqual(drawn);
-    expect(weight).toBeLessThanOrEqual(drawn + 8); // parse5 counts <html>, <head> and <body> too
+    expect(weight).toBeLessThanOrEqual(drawn + 11); // parse5 counts <html>, <head> and <body> too; the disclosure's source is drawn only when opened (R118)
   });
 });

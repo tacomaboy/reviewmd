@@ -38,7 +38,7 @@ describe('R110: the preview budget and null results', () => {
     const chip = el.querySelector('[data-node="html_block"]')!;
     expect(chip.querySelector('[data-role="html-preview"]')).toBeNull();
     expect(chip.textContent).toContain('Too complex to preview');
-    expect(chip.querySelector('pre code')!.textContent).toContain('<frameset');
+    expect(chip.querySelector('details summary')!.textContent).toBe('Show the HTML'); // R118: the source is behind the closed disclosure
     expect(el.textContent).toContain('More text after.');
   });
 

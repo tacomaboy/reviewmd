@@ -109,3 +109,23 @@ describe('R113 (drops #7): a node whose creation throws is a drop', () => {
     expect(parseChecked(parser, 'ZQ10 approve only after rotating the key\n\n```mermaid ZQ10 approve only after rotating the key\ngraph TD\n```\n').ok).toBe(false);
   });
 });
+
+// Fix round 4, folded minor 3 (refusals-drops #0): the coverage check matches a math block's opening line and an alert's
+// marker as the syntax tree has them (character references decoded, NUL as U+FFFD), so these are not refused.
+describe('fix 4: character references and NUL in math and alert markers are not refused', () => {
+  test.each([
+    ['a character reference on a display-math opening line', '# Bounds\n\n$$ 0 &lt; \\epsilon\n$$\n\nSome text after.\n'],
+    ['&le; on the opening line', 'Let\n\n$$ x &le; y \\quad \\text{for all } x\n$$\n\ndone\n'],
+    ['&eacute; on the opening line', '$$ caf&eacute;\nx\n$$\n'],
+    ['&copy; on the opening line', '$$ &copy; 2024\nE = mc^2\n$$\n'],
+    ['NUL on the opening line', '$$ a\u0000b\nx\n$$\n'],
+    ['a reference on the opening line whose character comes later', '$$ 0 &lt; \\epsilon \\le 1\n$$\n\n```js\na < b\n```\n'],
+    ['NUL in inline math', 'Text $$a\u0000b$$ text\n'],
+    ['an alert marker written with a character reference', '> [&#33;NOTE]\n> text\n'],
+    ['an alert marker whose bracket is a character reference', '> &#91;!NOTE]\n> text\n'],
+    ['a lower-case alert marker', '> [!note]\n> text\n'],
+    ['a CR-only alert', '>\r> [!NOTE]\r> ZQ8 text\r'],
+  ])('no false refusal: %s', async (_n, md) => {
+    expect(await ok(md)).toBe(true);
+  });
+});

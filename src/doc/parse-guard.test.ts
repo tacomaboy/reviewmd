@@ -19,7 +19,7 @@ class FakeWorker implements GuardWorker {
 
 const DOC: DocJson = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x' }] }] };
 const MAP = { coarse: false, blocks: [{ from: 0, to: 1, startLine: 1, endLine: 1, pmPos: 0, pmSize: 3 }] };
-const PARSED = { type: 'parsed', ok: true, weight: 3, depth: 2, doc: DOC, map: MAP };
+const PARSED = { type: 'parsed', ok: true, weight: 3, depth: 2, chars: 0, doc: DOC, map: MAP };
 const PLAN: HighlightPlan = { classes: ['hljs-keyword'], blocks: [{ len: 5, ranges: [[0, 5, 0]] }, null] };
 /** The Source answer for `text`: cleared, with the length and hash of exactly what the Source view will parse (R112). */
 const source = (text: string, syntax = true) => {
@@ -27,6 +27,8 @@ const source = (text: string, syntax = true) => {
   return { type: 'source', syntax, length: info.text.length, hash: fnv1a(info.text) };
 };
 const answers = (text: string) => [source(text), { type: 'html', cleared: [true, false], weight: 4 }, { type: 'highlight', plan: PLAN, weight: 1 }];
+/** The request the page posted for `text` (R121: with a random seed for the Source hash). */
+const request = (text: string) => [{ text, seed: expect.any(Number) }];
 /** A worker that does everything right, straight away: ready, parsed, then one answer per category (R104). */
 const happy = (said?: unknown[]) => new FakeWorker((m, w) => {
   const text = (m as { text: string }).text;
@@ -36,7 +38,9 @@ const PLAIN = { highlight: null, html: null, sourceSyntax: false };
 
 /** What the page uses from an answer: the text, the categories and the Source view's syntax. */
 function summary(r: GuardResult | 'pending') {
-  if (r === 'pending' || r.status !== 'ok') return r;
+  if (r === 'pending') return r;
+  // R114: a file that cannot be drawn comes with its plain Source input; these tests look at the verdict.
+  if (r.status !== 'ok') return { status: r.status };
   return { status: r.status, text: r.doc.text, highlight: r.doc.highlight, html: r.doc.html, sourceSyntax: r.source.syntax };
 }
 
@@ -46,14 +50,15 @@ afterEach(() => vi.useRealTimers());
 /** Starts a guard and gives back its answer once it settles (or 'pending'). */
 function start(text: string, w: FakeWorker | (() => GuardWorker), signal?: AbortSignal) {
   let result: GuardResult | 'pending' = 'pending';
-  const p = guardParse(text, { createWorker: typeof w === 'function' ? w : () => w, signal }).then((r) => { result = r; return r; });
+  // seed 0: the Source hash these fake Workers answer with is the unkeyed one (worker-categories.test.ts covers the key)
+  const p = guardParse(text, { createWorker: typeof w === 'function' ? w : () => w, signal, seed: 0 }).then((r) => { result = r; return r; });
   return { p, now: () => result };
 }
 
 describe('guardParse: limits', () => {
   test('the limits are the agreed ones', () => {
     expect(MAX_DOC_BYTES).toBe(1_048_576);
-    expect(PARSE_TIMEOUT_MS).toBe(2000);
+    expect(PARSE_TIMEOUT_MS).toBe(2000); // for an empty file; R122 adds 2 ms per KiB (worker-categories.test.ts)
     expect(LOAD_TIMEOUT_MS).toBe(15_000);
     expect(EXTRAS_TIMEOUT_MS).toBe(2000);
   });
@@ -75,7 +80,7 @@ describe('guardParse: limits', () => {
     const { p } = start('a'.repeat(1_048_576), w);
     await vi.runAllTimersAsync();
     expect((await p).status).toBe('ok');
-    expect(w.posted).toEqual([{ text: 'a'.repeat(1_048_576) }]);
+    expect(w.posted).toEqual(request('a'.repeat(1_048_576)));
   });
 });
 
@@ -83,7 +88,7 @@ describe('guardParse: the protocol (ready → parsed with the document → sourc
   test('ok: the text is posted straight away; the answer carries the Worker\'s document, its source map and every category; the worker is terminated', async () => {
     const w = happy();
     const { p } = start('# hi\n', w);
-    expect(w.posted).toEqual([{ text: '# hi\n' }]);
+    expect(w.posted).toEqual(request('# hi\n'));
     await vi.runAllTimersAsync();
     const r = await p;
     expect(summary(r)).toEqual({ status: 'ok', text: '# hi\n', highlight: PLAN, html: [true, false], sourceSyntax: true });
@@ -177,14 +182,14 @@ describe('guardParse: the protocol (ready → parsed with the document → sourc
     expect(refuses.terminated).toBe(true);
   });
 
-  test('ready, then no parsed within 2 s → timeout, terminated', async () => {
+  test('ready, then no parsed within 2 s (for a file of a few bytes; R122 adds 2 ms per KiB) → timeout, terminated', async () => {
     const w = new FakeWorker();
-    const { p, now } = start('>'.repeat(100_000) + ' x', w);
+    const { p, now } = start('> x', w);
     w.say({ type: 'ready' });
     await vi.advanceTimersByTimeAsync(1_999);
     expect(now()).toBe('pending');
     await vi.advanceTimersByTimeAsync(2);
-    expect(await p).toEqual({ status: 'timeout' });
+    expect(summary(await p)).toEqual({ status: 'timeout' });
     expect(w.terminated).toBe(true);
   });
 
@@ -193,7 +198,7 @@ describe('guardParse: the protocol (ready → parsed with the document → sourc
     const { p } = start('x', w);
     w.say({ type: 'ready' });
     w.say({ type: 'parsed', ok: false });
-    expect(await p).toEqual({ status: 'failed' });
+    expect(summary(await p)).toEqual({ status: 'failed' });
     expect(w.terminated).toBe(true);
   });
 
@@ -202,7 +207,7 @@ describe('guardParse: the protocol (ready → parsed with the document → sourc
     const { p } = start('x', w);
     w.say({ type: 'ready' });
     w.crash();
-    expect(await p).toEqual({ status: 'failed' });
+    expect(summary(await p)).toEqual({ status: 'failed' });
     expect(w.terminated).toBe(true);
   });
 
@@ -238,7 +243,7 @@ describe('guardParse: the protocol (ready → parsed with the document → sourc
     for (const junk of [{ type: 'parsed', ok: 'yes' }, { type: 'parsed' }, { type: 'ready' }, { type: 'highlight', plan: null }, { type: 'extras', highlight: null, sourceSyntax: true }]) w.say(junk);
     // a second "ready" must not restart the parse timer
     await vi.advanceTimersByTimeAsync(2_001);
-    expect(await p).toEqual({ status: 'timeout' });
+    expect(summary(await p)).toEqual({ status: 'timeout' });
   });
 
   test('malformed answers never reach the page: a bad plan, bad previews or a non-boolean verdict is the default', async () => {
@@ -279,10 +284,11 @@ describe('R111: the drawn-element budget and depth decide too_complex', () => {
     return { r: await r.p, w };
   };
 
-  test('more than 50,000 drawn elements, or deeper than 100 → too_complex, terminated; exactly at either goes on', async () => {
+  test('more than 50,000 drawn elements, or deeper than the cap → too_complex, terminated; exactly at either goes on', async () => {
     for (const over of [{ weight: DRAW_BUDGET + 1, depth: 2 }, { weight: 3, depth: MAX_DOC_DEPTH + 1 }]) {
-      const { r, w } = await after({ type: 'parsed', ok: true, doc: null, map: null, ...over });
-      expect(r, JSON.stringify(over)).toEqual({ status: 'too_complex' });
+      const { r, w } = await after({ type: 'parsed', ok: true, chars: 0, doc: null, map: null, ...over });
+      expect(summary(r), JSON.stringify(over)).toEqual({ status: 'too_complex' });
+      expect('source' in r && r.source.syntax).toBe(false); // R114: the file is still readable as plain text
       expect(w.terminated).toBe(true);
     }
     expect((await after({ ...PARSED, weight: DRAW_BUDGET, depth: MAX_DOC_DEPTH })).r.status).toBe('ok');
@@ -290,7 +296,7 @@ describe('R111: the drawn-element budget and depth decide too_complex', () => {
 
   test('a parsed without a usable weight or depth is ignored (the parse timer decides)', async () => {
     for (const junk of [{ weight: -1 }, { weight: 1.5 }, { weight: '3' }, { depth: undefined }]) {
-      expect((await after({ ...PARSED, ...junk })).r, JSON.stringify(junk)).toEqual({ status: 'timeout' });
+      expect(summary((await after({ ...PARSED, ...junk })).r), JSON.stringify(junk)).toEqual({ status: 'timeout' });
     }
   });
 });
@@ -317,14 +323,14 @@ describe('R109: the Worker\'s document is shape-checked before anything uses it'
     ['text that is not a string', { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 1 }] }] }],
     ['an unexpected key', { type: 'doc', content: [], __proto__x: 1 }],
     ['more nodes than the budget', { type: 'doc', content: Array.from({ length: DRAW_BUDGET + 1 }, () => ({ type: 'hr' })) }],
-    ['deeper than 100', (() => { let n: DocJson = { type: 'text', text: 'x' }; for (let i = 0; i < 101; i++) n = { type: 'blockquote', content: [n] }; return { type: 'doc', content: [n] }; })()],
+    ['deeper than the cap', (() => { let n: DocJson = { type: 'text', text: 'x' }; for (let i = 0; i < MAX_DOC_DEPTH + 1; i++) n = { type: 'blockquote', content: [n] }; return { type: 'doc', content: [n] }; })()],
   ])('%s → failed', async (_what, doc) => {
-    expect(await withDoc(doc)).toEqual({ status: 'failed' });
+    expect(summary(await withDoc(doc))).toEqual({ status: 'failed' });
   });
 
   test('a malformed source map → failed', async () => {
     for (const map of [null, { coarse: 'no', blocks: [] }, { coarse: false, blocks: [{ from: 0 }] }, { coarse: false, blocks: [{ ...MAP.blocks[0], children: 'x' }] }]) {
-      expect(await withDoc(DOC, map), JSON.stringify(map)).toEqual({ status: 'failed' });
+      expect(summary(await withDoc(DOC, map)), JSON.stringify(map)).toEqual({ status: 'failed' });
     }
   });
 });

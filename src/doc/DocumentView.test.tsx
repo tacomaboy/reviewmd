@@ -76,7 +76,8 @@ describe('DocumentView', () => {
     ['too_complex', 'too complicated'], // R102: over the node budget
   ] as const)('%s: a plain message with a link to the file on GitHub, and no editor', async (verdict, words) => {
     const createEditor = vi.fn();
-    await show(gateway(fileOk('x')).gw, { guard: async () => ({ status: verdict }), createEditor });
+    const plain = { info: sourceInput('x'), syntax: false } as unknown as GuardedSource;
+    await show(gateway(fileOk('x')).gw, { guard: async () => (verdict === 'too_large' ? { status: verdict } : { status: verdict, source: plain }), createEditor });
     expect(createEditor).not.toHaveBeenCalled();
     const panel = host.querySelector('[role="alert"],[data-role="doc-notice"]')!;
     expect(panel.textContent).toContain(words);
@@ -239,5 +240,61 @@ describe('DocumentView', () => {
     expect(host.textContent).toContain('may have been updated since you opened it');
     const reload = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Reload the page');
     expect(reload).toBeDefined();
+  });
+
+  // R114/R122: the notice keeps a large or slow file readable in ReviewMD.
+  describe('R114: "Show the source" from the notice', () => {
+    const plain = (t: string) => ({ info: sourceInput(t), syntax: false }) as unknown as GuardedSource;
+    const btn = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement | undefined;
+    const sv = () => host.querySelector('[data-role="source-view"]');
+    const gitHubLink = () => host.querySelector(`a[href="${GITHUB}"]`);
+
+    test.each(['too_complex', 'timeout', 'failed'] as const)('%s: the notice offers Show the source, which opens the Source view as plain text', async (status) => {
+      const guard = vi.fn(async (t: string): Promise<GuardResult> => ({ status, source: plain(t) }));
+      const createEditor = vi.fn();
+      await show(gateway(fileOk('# Changelog\n\n* one\n')).gw, { guard, createEditor });
+      expect(host.querySelector('[data-role="doc-notice"]')!.textContent).toContain('too complicated');
+      expect(sv()).toBeNull();
+      await act(async () => { btn('Show the source')!.click(); });
+      expect(sv()!.getAttribute('data-syntax')).toBe('plain');
+      expect(sv()!.shadowRoot!.querySelector('.cm-content')!.textContent).toContain('Changelog');
+      expect(host.querySelector('[data-role="doc-notice"]')).not.toBeNull();
+      expect(gitHubLink()).not.toBeNull();
+      expect(createEditor).not.toHaveBeenCalled();
+    });
+
+    test('too_large keeps only the GitHub link', async () => {
+      await show(gateway(fileOk('x')).gw, { guard: vi.fn(async (): Promise<GuardResult> => ({ status: 'too_large' })), createEditor: vi.fn() });
+      expect(btn('Show the source')).toBeUndefined();
+      expect(btn('Try again')).toBeUndefined();
+      expect(gitHubLink()).not.toBeNull();
+    });
+
+    test('R122: a timeout also offers Try again, which guards the file again', async () => {
+      let n = 0;
+      const guard = vi.fn(async (t: string): Promise<GuardResult> => (n++ === 0 ? { status: 'timeout', source: plain(t) } : okResult(t)));
+      const createEditor = vi.fn(async () => fakeEditor());
+      await show(gateway(fileOk('# hi\n')).gw, { guard, createEditor });
+      expect(btn('Show the source')).toBeDefined();
+      await act(async () => { btn('Try again')!.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(guard).toHaveBeenCalledTimes(2);
+      expect(host.querySelector('[data-role="doc-notice"]')).toBeNull();
+      expect(createEditor).toHaveBeenCalledTimes(1);
+    });
+
+    test('too_complex and failed do not offer Try again (the answer would be the same)', async () => {
+      await show(gateway(fileOk('x')).gw, { guard: vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'too_complex', source: plain(t) })), createEditor: vi.fn() });
+      expect(btn('Try again')).toBeUndefined();
+    });
+
+    test('R116: an editor that refuses the document as too complex shows the same notice, with the source on offer', async () => {
+      const { DocumentTooComplex } = await import('./renderer/editor');
+      const createEditor = vi.fn(async () => { throw new DocumentTooComplex(); });
+      await show(gateway(fileOk('# hi\n')).gw, { guard: okGuard({ sourceSyntax: true }), createEditor });
+      expect(host.querySelector('[data-role="doc-notice"]')!.textContent).toContain('too complicated');
+      await act(async () => { btn('Show the source')!.click(); });
+      expect(sv()!.getAttribute('data-syntax')).toBe('plain');
+    });
   });
 });

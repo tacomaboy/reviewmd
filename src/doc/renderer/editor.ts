@@ -1,8 +1,14 @@
 // The read-only document editor: ProseMirror's view over the document the parse Worker built (R109), with ReviewMD's
 // schema (schema.ts) and node views (nodes/*). The page never parses Markdown: Milkdown materializes the Worker's JSON
 // with Node.fromJSON, and doc.check() (every attribute validator, every content and mark rule) runs before anything is
-// drawn. Not editable in M1. Every piece of text reaches the page through the schema or through DOM calls; there is no
-// HTML string anywhere on this path (spec 8.6).
+// drawn; the page then counts the drawn weight itself (R116). Not editable in M1. Every piece of text reaches the page
+// through the schema or through DOM calls; there is no HTML string anywhere on this path (spec 8.6).
+//
+// R115: the editor is built on a holder that is not in the page and attached exactly once, when it is finished. Built in
+// the page, every document was laid out twice: ProseMirror reads the selection while it constructs the view (a forced
+// layout), then Milkdown moves the view into its own container and ProseMirror's observer reads the selection again (a
+// second full layout, on some text far slower than the first). Off the page neither read lays anything out, and the
+// browser lays the document out once, in its own rendering step after the attach.
 import { defaultValueCtx, Editor, editorStateOptionsCtx, editorViewCtx, editorViewOptionsCtx, rootCtx } from '@milkdown/kit/core';
 import { Node as PmNode } from '@milkdown/kit/prose/model';
 import { Plugin, PluginKey } from '@milkdown/kit/prose/state';
@@ -13,6 +19,8 @@ import type { GuardedText } from '../parse-guard';
 import { analyzeSource } from '../source';
 import type { SourceMap } from '../sourcemap';
 import { htmlBlocksOf } from '../code-blocks';
+import { DRAW_BUDGET, MAX_DOC_DEPTH } from '../guard-protocol';
+import { drawnWeight } from '../weights';
 import { buildDocument, type BuiltDocument } from './build';
 import { alertView } from './nodes/alert';
 import { codeBlockView } from './nodes/code';
@@ -57,6 +65,17 @@ export type ReviewEditorOptions = {
 const decorationsKey = new PluginKey<DecorationSet>('rmd-decorations');
 const DOCUMENT_REFUSED = 'The document could not be built';
 
+/**
+ * R116: the document the page materialized does not weigh what the Worker said, or is over the drawn-element budget or
+ * the depth cap. It is not drawn; DocumentView shows the "too complicated" notice.
+ */
+export class DocumentTooComplex extends Error {
+  constructor() {
+    super('The document is too complicated to draw');
+    this.name = 'DocumentTooComplex';
+  }
+}
+
 /** Clicking `[x](#some-heading)` scrolls to that heading; it never changes the address bar. */
 function scrollToFragment(view: EditorView, headings: ReadonlyMap<string, number>, fragment: string): void {
   let wanted: string;
@@ -90,6 +109,10 @@ function previewableBlocks(doc: PmNode, cleared: boolean[] | null | undefined): 
 
 export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions): Promise<ReviewEditor> {
   const guarded = o.doc;
+  // R115: everything is built here, off the page; `el` gets the finished editor in one step at the end.
+  const holder = document.createElement('div');
+  let attach!: () => void;
+  const attached = new Promise<void>((resolve) => { attach = resolve; });
   // R101: the Worker's document is finished (highlight marks, heading ids) in one linear pass before the view exists.
   let built: BuiltDocument | null = null;
   let refused: unknown = null;
@@ -118,7 +141,7 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
     $view(htmlBlockSchema.node, () => htmlBlockView(o.links, (node) => previewable.has(node))),
     $view(mathBlockSchema.node, () => mathBlockView),
     $view(alertSchema.node, () => alertView),
-    $view(mermaidSchema.node, () => mermaidView({ mermaid: o.mermaid, theme: o.theme })),
+    $view(mermaidSchema.node, () => mermaidView({ mermaid: o.mermaid, theme: o.theme, attached })),
     $view(codeBlockSchema.node, () => codeBlockView),
     $view(safeImageSchema.node, () => imageView),
     $view(safeLinkSchema.mark, () => linkView(o.links)),
@@ -126,7 +149,7 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
 
   const editor = Editor.make()
     .config((ctx) => {
-      ctx.set(rootCtx, el);
+      ctx.set(rootCtx, holder);
       // R109: Milkdown's Markdown parser never runs. Its default value is an empty JSON document, which the state
       // options below replace with the Worker's document, materialized with Node.fromJSON and checked by the schema.
       ctx.set(defaultValueCtx, { type: 'json', value: { type: 'doc', content: [] } });
@@ -136,6 +159,9 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
           const doc = PmNode.fromJSON(base.schema!, guarded.doc);
           // Every attribute validator, content rule and mark rule of the schema: a document it refuses is never drawn.
           doc.check();
+          // R116: the page's own count of what it is about to draw (pure, linear), against the Worker's and the limits.
+          const drawn = drawnWeight(doc);
+          if (drawn.weight !== guarded.drawn || drawn.weight > DRAW_BUDGET || drawn.depth > MAX_DOC_DEPTH) throw new DocumentTooComplex();
           built = buildDocument(doc, guarded.highlight);
           previewable = previewableBlocks(built.doc, guarded.html);
           return { ...base, doc: built.doc };
@@ -168,6 +194,10 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
   }
 
   const view = editor.action((ctx) => ctx.get(editorViewCtx));
+  // R115: the one attach. Milkdown's container (div.milkdown, holding the view) moves from the holder into the page;
+  // nothing here reads layout, so the document is laid out once, when the browser next renders.
+  el.replaceChildren(...Array.from(holder.childNodes));
+  attach(); // diagrams are handed to their renderer only now that their hosts are in the page
   const doc = view.state.doc;
   // The Worker's source map over the same document (marks and ids do not move positions), with the page's own line table.
   const sourceMap: SourceMap = { coarse: guarded.map.coarse, blocks: guarded.map.blocks, info: analyzeSource(guarded.text) };

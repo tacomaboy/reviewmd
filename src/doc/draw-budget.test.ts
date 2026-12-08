@@ -15,9 +15,9 @@ const checked = async (md: string) => {
 };
 
 describe('R111: the drawn-element budget', () => {
-  test('the budget is 50,000 drawn elements, and documents deeper than 100 are refused', () => {
+  test('the budget is 50,000 drawn elements, and documents whose DOM goes deeper than 80 levels are refused (R120)', () => {
     expect(DRAW_BUDGET).toBe(50_000);
-    expect(MAX_DOC_DEPTH).toBe(100);
+    expect(MAX_DOC_DEPTH).toBe(80);
   });
 
   test('chips weigh what they draw: 8,000 math blocks, 8,000 Mermaid fences or 6,000 <br> blocks are over the budget', async () => {
@@ -56,7 +56,8 @@ describe('R111: the drawn-element budget', () => {
   test('R112: highlighting stops between blocks once its time is up; the blocks after it stay plain', async () => {
     const r = await checked(fence('js', 'const a = 1;').repeat(5));
     let t = 0;
-    const plan = buildHighlightPlan(r.doc, { deadline: 1, now: () => t++ });
+    // R121: a block is started only if its worst case still fits, so the deadline sits a little after the second start
+    const plan = buildHighlightPlan(r.doc, { deadline: 1.5, now: () => t++ });
     expect(plan.blocks.map((b) => b !== null)).toEqual([true, true, false, false, false]);
   });
 });
@@ -64,20 +65,20 @@ describe('R111: the drawn-element budget', () => {
 describe('R109/R112: what the Worker sends, in order', () => {
   const run = async (md: string, now?: () => number) => {
     const out: WorkerMessage[] = [];
-    answerText(await createDocParser(), md, (m) => out.push(structuredClone(m)), now);
+    answerText(await createDocParser(), md, (m) => out.push(structuredClone(m)), { now });
     return out;
   };
 
-  test('parsed carries the document as JSON and the source map; then source, html, highlight (cheapest first)', async () => {
+  test('parsed carries the document as JSON and the source map; then html, source, highlight (R121: the hard-bounded one first)', async () => {
     const md = '# Title\n\n<b>hi</b>\n\n' + fence('js', 'const a = 1;');
     const out = await run(md);
-    expect(out.map((m) => m.type)).toEqual(['parsed', 'source', 'html', 'highlight']);
+    expect(out.map((m) => m.type)).toEqual(['parsed', 'html', 'source', 'highlight']);
     const parsed = out[0] as Extract<WorkerMessage, { type: 'parsed'; ok: true }>;
     const r = await checked(md);
     expect(parsed.doc).toEqual(r.doc.toJSON());
     expect(parsed.map).toEqual({ coarse: r.map.coarse, blocks: r.map.blocks });
     expect(parsed.weight).toBe(r.weight);
-    const source = out[1] as Extract<WorkerMessage, { type: 'source' }>;
+    const source = out[2] as Extract<WorkerMessage, { type: 'source' }>;
     const info = sourceInput(md);
     expect(source).toEqual({ type: 'source', syntax: true, length: info.text.length, hash: fnv1a(info.text) });
   });

@@ -1,6 +1,7 @@
 /* The document view. All colours come from the app's theme variables (styles.css); nothing here is inline. */
 .doc { margin-top: 1rem; }
 .doc-toolbar { display: flex; gap: 0.25rem; margin-bottom: 0.75rem; }
+.doc-notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
 .doc-toolbar button[aria-pressed='true'] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 
 .doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: break-word; }
@@ -9,6 +10,10 @@
 .doc .ProseMirror table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
 .doc .ProseMirror th, .doc .ProseMirror td { border: 1px solid var(--border); padding: 0.35rem 0.75rem; }
 .doc .ProseMirror tr:nth-child(2n) td { background: var(--surface); }
+/* A column's alignment is a checked data attribute (schema.ts), styled here: the page's policy allows no inline styles. */
+.doc .ProseMirror [data-align='left'] { text-align: left; }
+.doc .ProseMirror [data-align='center'] { text-align: center; }
+.doc .ProseMirror [data-align='right'] { text-align: right; }
 .doc .ProseMirror code { background: var(--surface); border-radius: 4px; padding: 0.1em 0.3em; font: 0.875em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .doc .ProseMirror li.task-list-item, .doc .ProseMirror li[data-item-type='task'] { list-style: none; }
 
@@ -24,6 +29,8 @@
 /* N2: a preview paints and takes clicks only inside its own box, however wide, tall or right-to-left its content is.
    R110: wide content scrolls sideways inside that box instead of being cut off, so no text GitHub shows is out of reach. */
 .rmd-chip [data-role='html-preview'] { margin-bottom: 0.5rem; position: relative; max-width: 100%; overflow-x: auto; contain: paint; isolation: isolate; }
+/* A list that starts at a large number keeps its whole marker inside the preview box (markers otherwise hang to the left of it, where the box cuts them). */
+.rmd-chip [data-role='html-preview'] ol[start] { list-style-position: inside; }
 .rmd-chip summary { cursor: pointer; color: var(--muted); font-size: 0.8rem; }
 
 .rmd-alert { margin: 1em 0; padding: 0.5rem 1rem; border-left: 0.25em solid var(--alert-color, var(--accent)); background: var(--surface); border-radius: 0 6px 6px 0; }
