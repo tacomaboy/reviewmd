@@ -298,9 +298,21 @@ test.beforeAll(async ({ browser }) => {
   seen = await watch(page);
   // Records every long task and every long animation frame (R108d: style, layout and paint included) from the very start
   // (buffered), and the gaps in a 4 ms heartbeat on the main thread (R123: a timer cannot fire while the thread is busy,
-  // whatever it is busy with); each phase resets the high-water marks.
+  // whatever it is busy with); each phase resets the high-water marks. Chromium delivers a long animation frame's entry
+  // when the frame is presented, up to about 3 s after it ends, so an entry that arrives after a reset may belong to the
+  // phase before (carried from Task 16: a CJK fence's late frame failed the next test 1 time in 3). Each reset stamps
+  // __resetAt, and an entry that started before it is not this phase's; a phase's own late frame is still caught by
+  // record()'s now-minus-last-beat term.
   await page.addInitScript(() => {
-    const w = window as unknown as { __longest: number; __loaf: number; __gap: number; __beat: number };
+    const w = window as unknown as { __longest: number; __loaf: number; __gap: number; __beat: number; __resetAt: number; __reset(): void };
+    w.__reset = () => {
+      w.__resetAt = performance.now();
+      w.__longest = 0;
+      w.__loaf = 0;
+      w.__gap = 0;
+      w.__beat = w.__resetAt;
+    };
+    w.__resetAt = 0;
     w.__longest = 0;
     w.__loaf = 0;
     w.__gap = 0;
@@ -311,10 +323,10 @@ test.beforeAll(async ({ browser }) => {
       w.__beat = now;
     }, 4);
     new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) if (e.duration > w.__longest) w.__longest = e.duration;
+      for (const e of list.getEntries()) if (e.startTime >= w.__resetAt && e.duration > w.__longest) w.__longest = e.duration;
     }).observe({ type: 'longtask', buffered: true });
     new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) if (e.duration > w.__loaf) w.__loaf = e.duration;
+      for (const e of list.getEntries()) if (e.startTime >= w.__resetAt && e.duration > w.__loaf) w.__loaf = e.duration;
     }).observe({ type: 'long-animation-frame', buffered: true });
   });
   await signIn(page);
@@ -334,7 +346,7 @@ test.beforeEach(() => {
   seen.console.length = 0;
 });
 
-const resetLongest = () => page.evaluate(() => { const w = window as unknown as { __longest: number; __loaf: number; __gap: number; __beat: number }; w.__longest = 0; w.__loaf = 0; w.__gap = 0; w.__beat = performance.now(); });
+const resetLongest = () => page.evaluate(() => { (window as unknown as { __reset(): void }).__reset(); });
 const shown = async () => ((await page.locator('[data-role="doc-notice"]').count()) > 0 ? 'notice' : 'document');
 /**
  * R123: the largest of the longest task, the longest animation frame and the longest heartbeat gap since the last reset.
@@ -464,6 +476,27 @@ for (const [how, start] of [
     expect(worst).toBeLessThan(4000);
   });
 }
+
+// Carried from Task 16: Chromium delivers a long animation frame's entry when the frame is presented, after it ends. A
+// frame that ends just before the next phase's reset used to be charged to that phase (a CJK fence's 3.6 s frame failed
+// the next test 1 time in 3). Here the reset runs inside the frame itself, so its entry certainly arrives after the reset.
+test('a long animation frame that ended before a reset is not charged to the next phase (late delivery)', async () => {
+  await page.evaluate(() => {
+    const w = window as unknown as { __lateSeen: number };
+    w.__lateSeen = 0;
+    new PerformanceObserver((list) => { for (const e of list.getEntries()) if (e.duration > w.__lateSeen) w.__lateSeen = e.duration; }).observe({ type: 'long-animation-frame' });
+  });
+  await resetLongest();
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => {
+    const t0 = performance.now();
+    while (performance.now() - t0 < 1_700) { /* the previous phase's long frame */ }
+    (window as unknown as { __reset(): void }).__reset(); // the next phase starts before the frame is presented
+    done();
+  })));
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __lateSeen: number }).__lateSeen), { timeout: 10_000 }).toBeGreaterThan(1_500); // the entry did arrive
+  const charged = await page.evaluate(() => { const w = window as unknown as { __longest: number; __loaf: number }; return Math.max(w.__longest, w.__loaf); });
+  expect(charged).toBe(0);
+});
 
 test('(1) a 99,990-character single-token ini fence renders as plain code, no long task; then the theme toggles cheaply (5)', async () => {
   await open('one 99,990-character ini token');
