@@ -77,23 +77,38 @@ const isLinkContext = (x: unknown): x is LinkContext => {
   return !!o && typeof o === 'object' && ['owner', 'repo', 'headOid', 'path'].every((k) => typeof o[k] === 'string' && Object.prototype.hasOwnProperty.call(o, k));
 };
 
-const squash = (s: string) => s.replace(/\s+/g, '');
+/** R124: the attributes whose text the reader sees (a tooltip, an image's description). GitHub keeps both on every element it draws. */
+const TEXT_ATTRS = ['title', 'alt'] as const;
+const HTML_NS = 'http://www.w3.org/1999/xhtml';
+const DRAWN_TAGS: ReadonlySet<string> = new Set(SANITIZE_CONFIG.ALLOWED_TAGS);
+/** What a preview must show: its text exactly as written, and each title and description on an element that is drawn, in document order. */
+type Expected = { text: string; attrs: string[] };
+/** `el`'s title and description, as `name=value` entries. */
+function textAttrsOf(el: Element, out: string[]): void {
+  for (const name of TEXT_ATTRS) {
+    const v = el.getAttribute(name);
+    if (v !== null) out.push(`${name}=${v}`);
+  }
+}
 /** What FORCE_BODY puts in front of the HTML (DOMPurify's own marker element), so both parses build the same tree. */
 const BODY_MARKER = '<remove></remove>';
 
 /**
- * R117: the text a preview of `html` must show, with all white space taken out: the text of the body the browser's
- * parser builds from it (the same parse DOMPurify starts from, into a document that is never drawn, runs nothing and
- * loads nothing), leaving out comments and everything inside script and style (R110). Null when there is no body (a
- * frameset document) or when the body holds a `template` anywhere: its content is not text the check can read, so such
- * a block is never previewed (the Worker never clears one either). Linear in the block.
+ * R117: the text a preview of `html` must show: the text of the body the browser's parser builds from it (the same parse
+ * DOMPurify starts from, into a document that is never drawn, runs nothing and loads nothing), leaving out comments and
+ * everything inside script and style (R110). R124: the text is kept exactly as written, white space included (a space,
+ * a line break or indentation that goes missing changes what a command or a code sample says), and with it the `title`
+ * and `alt` of every element the preview draws, in document order. Null when there is no body (a frameset document) or
+ * when the body holds a `template` anywhere: its content is not text the check can read, so such a block is never
+ * previewed (the Worker never clears one either). Linear in the block.
  */
-function expectedText(html: string): string | null {
+function expectedText(html: string): Expected | null {
   // eslint-disable-next-line no-restricted-syntax -- R117: the sanitizer's own second, inert parse; only text is read from it, nothing of it is drawn
   const doc = new DOMParser().parseFromString(inertHtml(BODY_MARKER + html) as string, 'text/html');
   const body = doc.body as HTMLElement | null;
   if (body === null || body.nodeName !== 'BODY') return null;
   const parts: string[] = [];
+  const attrs: string[] = [];
   const stack: Node[] = [body];
   while (stack.length > 0) {
     const n = stack.pop()!;
@@ -103,10 +118,12 @@ function expectedText(html: string): string | null {
       if (name === 'script' || name === 'style') continue;
       // A template's content is not among its children, so its text cannot be compared: no preview (the Worker never clears one either).
       if (name === 'template') return null;
+      // Only what the preview draws: GitHub drops the other elements, attributes and all, and keeps their text.
+      if (n !== body && (n as Element).namespaceURI === HTML_NS && DRAWN_TAGS.has(name)) textAttrsOf(n as Element, attrs);
       for (let c = n.lastChild; c !== null; c = c.previousSibling) stack.push(c);
     }
   }
-  return squash(parts.join(''));
+  return { text: parts.join(''), attrs };
 }
 
 /**
@@ -115,8 +132,10 @@ function expectedText(html: string): string | null {
  * in) only decides where relative links point; it never reaches DOMPurify. Null when DOMPurify gives no fragment (a
  * frameset document has no body), and (R117) when the clean fragment does not hold all the text the HTML's body holds:
  * DOMPurify removes some elements with everything in them (an `is` attribute, elements left in a foreign namespace,
- * a clobbering form, raw-text elements), and a preview with a sentence missing is worse than none. The caller shows the
- * source instead. It never throws for any input.
+ * a clobbering form, raw-text elements), and a preview with a sentence missing is worse than none. R124: the two texts
+ * are compared exactly, white space included, and so are the titles and descriptions GitHub keeps (DOMPurify removes an
+ * attribute whose value holds `-->`, `]>` or a closing tag's name). The caller shows the source instead. It never throws
+ * for any input.
  */
 export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragment | null {
   const ctx = isLinkContext(links) ? { owner: links.owner, repo: links.repo, headOid: links.headOid, path: links.path } : undefined;
@@ -127,7 +146,7 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
     return text;
   }
   let fragment: unknown;
-  let expected: string | null;
+  let expected: Expected | null;
   try {
     expected = expectedText(String(html));
     if (expected === null) return null;
@@ -138,10 +157,16 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
   // parse5-gate #4, drops #5: a frameset document has no body, and DOMPurify then returns null.
   if (typeof fragment !== 'object' || fragment === null || (fragment as Node).nodeType !== 11 /* DOCUMENT_FRAGMENT_NODE */) return null;
   const clean = fragment as DocumentFragment;
-  // R117, fail closed: any text the body held that the clean fragment does not (or the other way round) means no preview.
-  if (squash(clean.textContent ?? '') !== expected) return null;
+  // R117/R124, fail closed: any text the body held that the clean fragment does not (or the other way round), down to
+  // one space, means no preview; so does a title or description that is missing or changed.
+  if ((clean.textContent ?? '') !== expected.text) return null;
+  const all = Array.from(clean.querySelectorAll('*'));
+  const kept: string[] = [];
+  for (const el of all) textAttrsOf(el, kept);
+  if (kept.length !== expected.attrs.length) return null;
+  for (let i = 0; i < kept.length; i++) if (kept[i] !== expected.attrs[i]) return null;
   // Second pass with DOM calls only (no hooks into DOMPurify): addresses are re-checked against our own allow-list.
-  for (const el of Array.from(clean.querySelectorAll('*'))) {
+  for (const el of all) {
     for (const name of LOADING_ATTRS) el.removeAttribute(name);
     // N3: the page reads data-* attributes (data-fragment, data-role, data-node); a preview keeps none.
     for (const a of Array.from(el.attributes)) if (a.name.startsWith('data-')) el.removeAttribute(a.name);

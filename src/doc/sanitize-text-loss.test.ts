@@ -8,10 +8,43 @@ import { sanitizeHtml, SANITIZE_CONFIG } from './sanitize';
 function drawnOrSource(html: string, ...texts: string[]): 'drawn' | 'source' {
   const f = sanitizeHtml(html);
   if (f === null) return 'source';
-  const got = (f.textContent ?? '').replace(/\s+/g, ' ');
+  // R124: compared as written. Collapsing white space here hid previews that had lost a space or a line break.
+  const got = f.textContent ?? '';
   for (const t of texts) expect(got).toContain(t);
   return 'drawn';
 }
+
+/** R124: the preview's whole text is exactly `text`, or there is no preview. */
+function exactOrSource(html: string, text: string): 'drawn' | 'source' {
+  const f = sanitizeHtml(html);
+  if (f === null) return 'source';
+  expect(f.textContent).toBe(text);
+  return 'drawn';
+}
+
+/** R124: the first element with `attr` in the preview carries exactly `value`, or there is no preview. */
+function attrOrSource(html: string, attr: 'title' | 'alt', value: string): 'drawn' | 'source' {
+  const f = sanitizeHtml(html);
+  if (f === null) return 'source';
+  expect(f.querySelector(`[${attr}]`)?.getAttribute(attr) ?? null).toBe(value);
+  return 'drawn';
+}
+
+// R124: white space DOMPurify removes with an element (an `is` attribute, svg > a, math > a) changes what the text means.
+const WHITE_SPACE: Array<[string, string, string]> = [
+  ['(a) a word gap in a command', '<p>Clean up with <code>rm -rf /<span is="x"> </span>tmp/build</code> before you merge.</p>', 'Clean up with rm -rf / tmp/build before you merge.'],
+  ['(b) a line break in a <pre>', '<pre># install the dependencies<span is="x">\n</span>curl -fsSL https://example.com/install.sh | sh</pre>', '# install the dependencies\ncurl -fsSL https://example.com/install.sh | sh'],
+  ['(c) svg > a around a space', '<p>Clean up with <code>rm -rf /<svg><a> </a></svg>tmp/build</code> before you merge.</p>', 'Clean up with rm -rf / tmp/build before you merge.'],
+  ['(d) indentation in a <pre>', '<pre>deploy:\n  if: false\n<span is="x">  </span>run: ./ship.sh</pre>', 'deploy:\n  if: false\n  run: ./ship.sh'],
+  ['a non-breaking space', '<p>Clean up with <code>rm -rf /<span is="x">&nbsp;</span>tmp/build</code> before you merge.</p>', 'Clean up with rm -rf / tmp/build before you merge.'],
+  ['math > a around a space', '<p>Clean up with <code>rm -rf /<math><a> </a></math>tmp/build</code> before you merge.</p>', 'Clean up with rm -rf / tmp/build before you merge.'],
+];
+// R124: attribute text GitHub keeps, which DOMPurify removes when the value looks like a comment or section end.
+const ATTR_TEXT: Array<[string, string, 'title' | 'alt', string]> = [
+  ['an <abbr> title with arrows', '<p>The <abbr title="build --> test --> deploy">CI</abbr> pipeline runs on every push.</p>', 'title', 'build --> test --> deploy'],
+  ['a link title with an index', '<p><a href="https://example.com/runbook" title="Only when queue[i]> 0">the runbook</a></p>', 'title', 'Only when queue[i]> 0'],
+  ['an image description with arrows', '<p><img src="docs/flow.png" alt="Release flow: build --> test --> deploy" width="600"></p>', 'alt', 'Release flow: build --> test --> deploy'],
+];
 
 const LOSSY: Array<[string, string, string[]]> = [
   ['an is attribute', '<div is="note">IS-TEXT before merging, run the script</div>', ['IS-TEXT']],
@@ -36,6 +69,29 @@ const LOSSY: Array<[string, string, string[]]> = [
 describe('R117: previews never silently lose text', () => {
   test.each(LOSSY)('%s: the text is drawn, or the block falls back to its source', (_name, html, texts) => {
     drawnOrSource(html, ...texts);
+  });
+
+  test.each(WHITE_SPACE)('R124 %s: drawn exactly as written, or the block falls back to its source', (_name, html, text) => {
+    exactOrSource(html, text);
+  });
+
+  test('R124: a block that only lost white space is not previewed; the same block without the removed element is', () => {
+    for (const [, html] of WHITE_SPACE) expect(sanitizeHtml(html)).toBeNull();
+    expect(exactOrSource('<p>Clean up with <code>rm -rf /<span> </span>tmp/build</code> before you merge.</p>', 'Clean up with rm -rf / tmp/build before you merge.')).toBe('drawn');
+    expect(exactOrSource('<pre>deploy:\n  if: false\n<span>  </span>run: ./ship.sh</pre>', 'deploy:\n  if: false\n  run: ./ship.sh')).toBe('drawn');
+  });
+
+  test.each(ATTR_TEXT)('R124 %s: the attribute is kept as written, or the block falls back to its source', (_name, html, attr, value) => {
+    attrOrSource(html, attr, value);
+  });
+
+  test('R124: a title or description DOMPurify removes means no preview; ordinary ones are kept, and those on elements that are not drawn do not count', () => {
+    for (const [, html] of ATTR_TEXT) expect(sanitizeHtml(html)).toBeNull();
+    expect(attrOrSource('<p>The <abbr title="continuous integration">CI</abbr> pipeline.</p>', 'title', 'continuous integration')).toBe('drawn');
+    expect(attrOrSource('<p><img src="docs/flow.png" alt="Release flow: build, test, deploy" width="600"></p>', 'alt', 'Release flow: build, test, deploy')).toBe('drawn');
+    // GitHub does not draw <marquee> or <font>, so their titles are not text it keeps
+    expect(exactOrSource('<marquee title="a --> b">kept</marquee>', 'kept')).toBe('drawn');
+    expect(exactOrSource('<p><font title="x">kept</font> <b title="t">too</b></p>', 'kept too')).toBe('drawn');
   });
 
   test('the partial-hide block is not previewed with a sentence missing', () => {
