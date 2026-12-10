@@ -1,4 +1,4 @@
-// A labelled box for content ReviewMD shows but does not edit (front matter, raw HTML, math). Built with DOM calls only.
+// A labelled box for content Review-MD shows but does not edit (front matter, raw HTML, math). Built with DOM calls only.
 export function chip(kind: string, label: string): { dom: HTMLElement; body: HTMLElement } {
   const dom = document.createElement('div');
   dom.className = 'rmd-chip';

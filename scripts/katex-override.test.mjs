@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 
-// R88: katex only reaches us through micromark-extension-math's HTML extension, which ReviewMD never uses.
+// R88: katex only reaches us through micromark-extension-math's HTML extension, which Review-MD never uses.
 // It is pinned to a patched release (the advisory covers 0.11.0 to 0.18.1) so `npm audit --omit=dev` is clean.
 const read = (p) => JSON.parse(readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'utf8'));
 

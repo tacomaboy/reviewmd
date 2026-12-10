@@ -32,7 +32,7 @@ export function isAllowedUrl(href: string, kind: 'link' | 'image'): boolean {
   return true; // a relative path
 }
 
-/** A blob address is only trusted when it names this page's own origin, which is how ReviewMD's own blobs look. */
+/** A blob address is only trusted when it names this page's own origin, which is how Review-MD's own blobs look. */
 function isOwnBlob(href: string): boolean {
   const origin = (globalThis as { location?: { origin?: string } }).location?.origin;
   return typeof origin === 'string' && origin !== 'null' && origin !== '' && href.startsWith(`blob:${origin}/`) && !href.slice(origin.length + 6).includes('/');

@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('./env', () => ({
-  ORG: 'the-org', OWNER_USER: 'jane', OWNER_ANY: 'ghp_secret_owner', USER_AGENT: 'ReviewMD/test',
+  ORG: 'the-org', OWNER_USER: 'jane', OWNER_ANY: 'ghp_secret_owner', USER_AGENT: 'Review-MD/test',
   MACHINE_ANY: null, TOKENS: {}, HAS_ORG: true,
 }));
 import { assertAllowedRepo, cleanupRest, commitOnBranch } from './harness';

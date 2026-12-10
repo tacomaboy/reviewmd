@@ -125,7 +125,7 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
       const cfg = await o.store.getConfig();
       const message = cfg && cfg.mode !== 'session' && !unlocked
         ? 'Your keys are locked. Unlock them to continue.'
-        : 'ReviewMD has no key for that account yet.';
+        : 'Review-MD has no key for that account yet.';
       return { ok: false, error: { code: 'locked', message, owner } };
     }
     wasUnlocked = wasUnlocked || !mem.has(owner.toLowerCase());

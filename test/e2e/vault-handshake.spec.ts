@@ -33,7 +33,7 @@ test('an op with no key answers locked, naming the owner, and no token travels',
 
 test('the hidden iframe is mounted as specified', async ({ page }) => {
   await withGateway(page, 'return 1;');
-  const iframe = page.locator('iframe[title="ReviewMD key vault"]');
+  const iframe = page.locator('iframe[title="Review-MD key vault"]');
   await expect(iframe).toHaveAttribute('src', `${E2E_VAULT_ORIGIN}/gateway.html`);
   await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts allow-same-origin');
   await expect(iframe).toHaveAttribute('referrerpolicy', 'no-referrer');

@@ -29,7 +29,7 @@ export type GatewayState = {
   retry(): void;
   /** Ends this person's session on this device and clears what the app stored for them. */
   signOut(): Promise<void>;
-  /** Worker mode: also removes ReviewMD's access on GitHub for every device. */
+  /** Worker mode: also removes Review-MD's access on GitHub for every device. */
   signOutEverywhere(): Promise<void>;
 };
 

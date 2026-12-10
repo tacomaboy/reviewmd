@@ -149,7 +149,7 @@ describe('what reaches GitHub', () => {
     expect(calls[0]!.url).not.toContain('callback');
     expect(calls[0]!.headers['x-evil']).toBeUndefined();
     expect(calls[0]!.headers['authorization']).toBe('Bearer tok-secret');
-    expect(calls[0]!.headers['user-agent']).toBe(`ReviewMD/${version}`);
+    expect(calls[0]!.headers['user-agent']).toBe(`Review-MD/${version}`);
     expect(calls[0]!.headers['accept']).toBe('application/vnd.github+json');
   });
 });

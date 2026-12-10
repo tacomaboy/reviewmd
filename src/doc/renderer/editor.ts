@@ -1,4 +1,4 @@
-// The read-only document editor: ProseMirror's view over the document the parse Worker built (R109), with ReviewMD's
+// The read-only document editor: ProseMirror's view over the document the parse Worker built (R109), with Review-MD's
 // schema (schema.ts) and node views (nodes/*). The page never parses Markdown: Milkdown materializes the Worker's JSON
 // with Node.fromJSON, and doc.check() (every attribute validator, every content and mark rule) runs before anything is
 // drawn; the page then counts the drawn weight itself (R116). Not editable in M1. Every piece of text reaches the page

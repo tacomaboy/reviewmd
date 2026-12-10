@@ -65,10 +65,10 @@ describe('FileList', () => {
     expect(removed.querySelector('a')).toBeNull();
   });
 
-  test('other files are listed as "not shown in ReviewMD"', () => {
+  test('other files are listed as "not shown in Review-MD"', () => {
     show([file('docs/guide.md'), file('src/app.ts')]);
     const other = [...host.querySelectorAll('li')].find((li) => (li.textContent ?? '').includes('src/app.ts'))!;
-    expect(other.textContent).toContain('not shown in ReviewMD');
+    expect(other.textContent).toContain('not shown in Review-MD');
     expect(other.querySelector('a')).toBeNull();
   });
 

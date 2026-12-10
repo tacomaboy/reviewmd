@@ -87,7 +87,7 @@ test('Source view: CodeMirror styles apply under style-src self (adopted stylesh
       // from CodeMirror's own base theme: the scroller is a flex box that scrolls
       scrollerDisplay: scroller ? getComputedStyle(scroller).display : null,
       scrollerOverflow: scroller ? getComputedStyle(scroller).overflowX : null,
-      // from ReviewMD's theme
+      // from Review-MD's theme
       contentFont: content ? getComputedStyle(content).fontFamily : null,
       lineNumbers: shadow.querySelectorAll('.cm-lineNumbers .cm-gutterElement').length,
       earmarkGutter: shadow.querySelectorAll('.cm-earmark-gutter').length,

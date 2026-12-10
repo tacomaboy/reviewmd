@@ -245,7 +245,7 @@ describe('DocumentView', () => {
     expect(reload).toBeDefined();
   });
 
-  // R114/R122: the notice keeps a large or slow file readable in ReviewMD.
+  // R114/R122: the notice keeps a large or slow file readable in Review-MD.
   describe('R114: "Show the source" from the notice', () => {
     const plain = (t: string) => ({ info: sourceInput(t), syntax: false }) as unknown as GuardedSource;
     const btn = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name) as HTMLButtonElement | undefined;

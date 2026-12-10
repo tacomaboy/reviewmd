@@ -1,4 +1,4 @@
-# ReviewMD project rules
+# Review-MD project rules
 
 - Design spec: `docs/superpowers/specs/2026-12-01-reviewmd-design.md`. Plan: `docs/superpowers/plans/2026-12-02-reviewmd-m0-m1-review-tool.md`.
 - `shared/` imports nothing from `node_modules` (the vault bundle and the Worker both use it).

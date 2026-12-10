@@ -29,7 +29,7 @@ function NoticeText({ notice }: { notice: Notice }) {
     }
     case 'expired': return <>Your GitHub sign-in ended. Please sign in again.</>;
     case 'vault-keys-remain': return <>To erase the keys saved on this device, confirm Sign out in the Keys window.</>;
-    case 'server-unreachable': return <>You're signed out here, but ReviewMD couldn't reach the server to end the sign-in. Try signing out again later.</>;
+    case 'server-unreachable': return <>You're signed out here, but Review-MD couldn't reach the server to end the sign-in. Try signing out again later.</>;
   }
 }
 
@@ -145,7 +145,7 @@ export function App() {
   return (
     <div className="app">
       <header className="app-header">
-        <a className="brand" href="#/">ReviewMD</a>
+        <a className="brand" href="#/">Review-MD</a>
         <div className="spacer" />
         {signedIn ? (
           <span className="who" data-role="who">
@@ -174,16 +174,16 @@ export function App() {
           >Sign out</button>
         ) : null}
         {phase === 'ready' && gw.mode === 'worker' ? (
-          <button type="button" title="Removes ReviewMD's access on GitHub for every device you used" onClick={() => void gw.signOutEverywhere()}>Sign out everywhere</button>
+          <button type="button" title="Removes Review-MD's access on GitHub for every device you used" onClick={() => void gw.signOutEverywhere()}>Sign out everywhere</button>
         ) : null}
       </header>
       {gw.slowDownUntil !== null ? (
-        <p className="banner" role="status">GitHub asked ReviewMD to slow down; retrying at {hhmm(gw.slowDownUntil)}</p>
+        <p className="banner" role="status">GitHub asked Review-MD to slow down; retrying at {hhmm(gw.slowDownUntil)}</p>
       ) : null}
       <main>{body}</main>
       {phase === 'ready' && gw.mode === 'worker' ? (
         <footer className="app-footer">
-          "Sign out everywhere" also removes ReviewMD's access to your GitHub account on every device. You can sign in again any time.
+          "Sign out everywhere" also removes Review-MD's access to your GitHub account on every device. You can sign in again any time.
         </footer>
       ) : null}
     </div>

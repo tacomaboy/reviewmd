@@ -51,7 +51,7 @@ test.describe('your own key', () => {
     await expect(row('docs/spec.md')).toContainText(`${FIXTURE_COUNTS['docs/spec.md']} comments`);
     await expect(row('docs/old.md')).toContainText('removed');
     await expect(row('docs/old.md').locator('a')).toHaveCount(0);
-    await expect(row('src/app.ts')).toContainText('not shown in ReviewMD');
+    await expect(row('src/app.ts')).toContainText('not shown in Review-MD');
     await expect(row('src/app.ts').locator('a')).toHaveCount(0);
     // a plain open PR has no state banner
     await expect(app.locator('[data-role="state-banner"]')).toHaveCount(0);
@@ -67,7 +67,7 @@ test.describe('your own key', () => {
     expect(mock.requests.filter((r) => r.status === 404)).toEqual([]);
 
     // the PR is remembered in the recent list
-    await app.getByRole('link', { name: 'ReviewMD', exact: true }).click();
+    await app.getByRole('link', { name: 'Review-MD', exact: true }).click();
     await expect(app.locator('.recent')).toContainText('acme/docs#1');
   });
 
@@ -127,7 +127,7 @@ test.describe('Sign in with GitHub', () => {
   test('the app is not installed on a public repo: it opens read-only with Install and Request', async ({ page }) => {
     await signIn(page);
     await page.goto('/#/outsider/public-docs/pull/1');
-    await expect(page.getByText("ReviewMD isn't installed on outsider yet")).toBeVisible();
+    await expect(page.getByText("Review-MD isn't installed on outsider yet")).toBeVisible();
     const href = `https://github.com/apps/${MOCK_APP.slug}/installations/new`;
     for (const name of [/^Install/, /^Request/]) {
       const a = page.getByRole('link', { name });
@@ -140,7 +140,7 @@ test.describe('Sign in with GitHub', () => {
   test('the app is not installed on a private repo: the PR does not open and the page says to install first', async ({ page }) => {
     await signIn(page);
     await page.goto('/#/secret/private-docs/pull/1');
-    await expect(page.getByText('ReviewMD must be installed on secret before this pull request can open')).toBeVisible();
+    await expect(page.getByText('Review-MD must be installed on secret before this pull request can open')).toBeVisible();
     await expect(page.getByRole('link', { name: /^Install/ })).toBeVisible();
     await expect(page.locator('li', { hasText: '.md' })).toHaveCount(0);
   });

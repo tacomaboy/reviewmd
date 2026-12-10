@@ -1,4 +1,4 @@
-// The only GraphQL text ReviewMD ever sends. Nothing else may build a query string:
+// The only GraphQL text Review-MD ever sends. Nothing else may build a query string:
 // the client names an operation, the gateway sends the constant below with validated variables.
 // Bodies are exactly `{ query: RMD_<name>, variables }`.
 

@@ -9,7 +9,7 @@ import { postJson, readSession, type Session } from '../auth/session';
 export const LOCK_NAME = 'rmd-token';
 export const REFRESH_AHEAD_MS = 5 * 60_000;
 export const TAKEN_OVER_MESSAGE =
-  "Your session may have been taken over. Sign in again, and check ReviewMD's access at https://github.com/settings/apps/authorizations";
+  "Your session may have been taken over. Sign in again, and check Review-MD's access at https://github.com/settings/apps/authorizations";
 export const AUTHORIZATIONS_URL = 'https://github.com/settings/apps/authorizations';
 
 export type LockLike = { request<T>(name: string, options: { mode: 'shared' | 'exclusive' }, cb: () => Promise<T>): Promise<T> };

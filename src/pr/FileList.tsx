@@ -20,7 +20,7 @@ export function FileList({ pr, files, counts, incomplete }: FileListProps) {
   const notes = (
     <>
       {counts === null ? <p className="muted">Comment counts couldn't be loaded, so they aren't shown.</p> : null}
-      {incomplete ? <p className="muted">This list may be incomplete: the pull request has more files than ReviewMD could read.</p> : null}
+      {incomplete ? <p className="muted">This list may be incomplete: the pull request has more files than Review-MD could read.</p> : null}
     </>
   );
 
@@ -55,7 +55,7 @@ export function FileList({ pr, files, counts, incomplete }: FileListProps) {
         {other.map((f) => (
           <li key={`other:${f.path}`}>
             <span>{f.path}</span>
-            <span className="muted"> · not shown in ReviewMD</span>
+            <span className="muted"> · not shown in Review-MD</span>
           </li>
         ))}
       </ul>

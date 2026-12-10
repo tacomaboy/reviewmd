@@ -123,7 +123,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   if (phase.s === 'error') {
     return (
       <div className="panel" role="alert">
-        <p>ReviewMD couldn't load this file.</p>
+        <p>Review-MD couldn't load this file.</p>
         <button type="button" onClick={retry}>Try again</button>
       </div>
     );
@@ -131,7 +131,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   if (phase.s === 'stale') {
     return (
       <div className="panel" role="alert">
-        <p>ReviewMD couldn't load this file. ReviewMD may have been updated since you opened it.</p>
+        <p>Review-MD couldn't load this file. Review-MD may have been updated since you opened it.</p>
         <button type="button" onClick={() => window.location.reload()}>Reload the page</button>
       </div>
     );
@@ -159,7 +159,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
         <button type="button" aria-pressed={mode === 'rendered'} onClick={() => setMode('rendered')}>Rendered</button>
         <button type="button" aria-pressed={mode === 'source'} onClick={() => setMode('source')}>Source</button>
       </div>
-      {drawFailed ? <p role="alert">ReviewMD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
+      {drawFailed ? <p role="alert">Review-MD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
       <div data-role="doc-body" ref={body} {...putAway(mode !== 'rendered')} />
       {ready !== null && (mode === 'source' || sourceFor === ready.source) ? <SourceView source={ready.source} theme={theme} hidden={mode !== 'source'} /> : null}
     </div>

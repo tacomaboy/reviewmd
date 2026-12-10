@@ -8,7 +8,7 @@ describe('parseArgs', () => {
     expect(parseArgs(['--dev', '--url', 'http://localhost:5173/'])).toEqual({
       mode: 'dev',
       origin: 'http://localhost:5173',
-      name: 'ReviewMD',
+      name: 'Review-MD',
     });
   });
   test('prod needs https; custom name', () => {
@@ -80,9 +80,9 @@ describe('writeDevVars', () => {
 });
 
 describe('USER_AGENT', () => {
-  test('is ReviewMD/<package.json version> in both scripts', async () => {
+  test('is Review-MD/<package.json version> in both scripts', async () => {
     const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    expect(USER_AGENT).toBe(`ReviewMD/${version}`);
+    expect(USER_AGENT).toBe(`Review-MD/${version}`);
     expect(setupUserAgent).toBe(USER_AGENT);
   });
 });

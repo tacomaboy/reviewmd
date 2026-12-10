@@ -1,4 +1,4 @@
-// Registers ReviewMD's GitHub App with GitHub's manifest flow and stores the sign-in secrets.
+// Registers Review-MD's GitHub App with GitHub's manifest flow and stores the sign-in secrets.
 //   node scripts/setup-github-app.mjs --dev --url http://localhost:5173
 //   node scripts/setup-github-app.mjs --prod --url https://reviewmd.example
 // Needs a browser and a GitHub login, so only the pure parts below are unit tested.
@@ -16,7 +16,7 @@ const USAGE = 'Usage: node scripts/setup-github-app.mjs --dev|--prod --url <orig
 export function parseArgs(argv) {
   let mode = null;
   let url = null;
-  let name = 'ReviewMD';
+  let name = 'Review-MD';
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dev' || a === '--prod') {
@@ -47,11 +47,11 @@ export function parseArgs(argv) {
 
 /**
  * The GitHub App manifest. `redirectUrl` is the local address GitHub sends the browser back to.
- * There is no `hook_attributes`: ReviewMD never receives webhooks, and GitHub requires any webhook address in a
+ * There is no `hook_attributes`: Review-MD never receives webhooks, and GitHub requires any webhook address in a
  * manifest to be reachable from the public internet even when the webhook is switched off, so a `localhost` address
  * there makes it refuse the whole manifest.
  */
-export function buildManifest({ mode, origin, name = 'ReviewMD', redirectUrl }) {
+export function buildManifest({ mode, origin, name = 'Review-MD', redirectUrl }) {
   const callbacks = [`${origin}/api/auth/callback`];
   const local = 'http://localhost:5173/api/auth/callback';
   if (mode === 'dev' && !callbacks.includes(local)) callbacks.push(local);
@@ -108,7 +108,7 @@ export function checklist(mode) {
 const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 function startPage(manifest, state) {
-  return `<!doctype html><meta charset="utf-8"><title>Create the ReviewMD app</title>
+  return `<!doctype html><meta charset="utf-8"><title>Create the Review-MD app</title>
 <form id="f" method="post" action="https://github.com/settings/apps/new?state=${encodeURIComponent(state)}">
 <input type="hidden" name="manifest" value="${escapeHtml(JSON.stringify(manifest))}">
 <noscript><button>Continue to GitHub</button></noscript></form>
@@ -169,7 +169,7 @@ async function convert(code) {
   });
   if (!res.ok) throw new Error(`GitHub would not finish creating the app (HTTP ${res.status}).`);
   const b = await res.json();
-  // The private key and webhook secret in this response are not used by ReviewMD, so they are dropped here.
+  // The private key and webhook secret in this response are not used by Review-MD, so they are dropped here.
   return { slug: b.slug, clientId: b.client_id, clientSecret: b.client_secret, htmlUrl: b.html_url };
 }
 

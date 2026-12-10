@@ -37,4 +37,4 @@ export function skipReason(...keys: TokenKey[]): string | null {
   return missing.length ? `missing token: ${missing.join(', ')}` : null;
 }
 
-export const USER_AGENT = `ReviewMD/${(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version}`;
+export const USER_AGENT = `Review-MD/${(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version}`;

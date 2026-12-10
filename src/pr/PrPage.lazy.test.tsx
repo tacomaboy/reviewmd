@@ -57,7 +57,7 @@ describe('PrPage loads the document view on demand (R93)', () => {
     try {
       await show('docs/guide.md');
       const panel = host.querySelector('[data-role="open-file"] [role="alert"]')!;
-      expect(panel.textContent).toContain('ReviewMD may have been updated');
+      expect(panel.textContent).toContain('Review-MD may have been updated');
       expect([...panel.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Reload the page']);
       expect(host.querySelector('[data-role="dv"]')).toBeNull();
       await act(async () => { (panel.querySelector('button') as HTMLButtonElement).click(); });
@@ -90,7 +90,7 @@ describe('PrPage loads the document view on demand (R93)', () => {
     try {
       await show('docs/guide.md');
       const panel = host.querySelector('[data-role="open-file"] [role="alert"]')!;
-      expect(panel.textContent).toContain("ReviewMD couldn't show this file.");
+      expect(panel.textContent).toContain("Review-MD couldn't show this file.");
       expect(panel.textContent).not.toContain('Reload');
       fail = false;
       const again = [...panel.querySelectorAll('button')].find((b) => b.textContent === 'Try again')!;

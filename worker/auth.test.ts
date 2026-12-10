@@ -701,8 +701,8 @@ describe('request ids and the User-Agent', () => {
     expect(((await unavailable.json()) as { requestId: string }).requestId).toBe('rid-3');
   });
 
-  test('USER_AGENT is ReviewMD/<package.json version>', () => {
-    expect(USER_AGENT).toBe(`ReviewMD/${version}`);
+  test('USER_AGENT is Review-MD/<package.json version>', () => {
+    expect(USER_AGENT).toBe(`Review-MD/${version}`);
   });
 
   test('logout calls carry the shared User-Agent', async () => {

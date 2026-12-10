@@ -44,7 +44,7 @@ export type VaultStore = {
   wipe(): Promise<void>;
 };
 
-/** Deletion stayed blocked: tell the user to close other ReviewMD tabs. */
+/** Deletion stayed blocked: tell the user to close other Review-MD tabs. */
 export class WipeBlockedError extends Error {
   constructor() {
     super('wipe_blocked');

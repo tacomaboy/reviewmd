@@ -162,7 +162,7 @@ export async function throwawayPr(owner: string, repo: string): Promise<Throwawa
   lines[2] = `${lines[2]} (spike ${rand()})`;
   const put = await rest(token, 'PUT', `${repoPath}/contents/docs/spec.md`, { message: 'spike: change line 3', content: b64(lines.join('\n')), sha: spec.data.sha, branch });
   if (put.status !== 200) throw new Error(`Could not change docs/spec.md (HTTP ${put.status}).`);
-  const pr = await rest(token, 'POST', `${repoPath}/pulls`, { title: `spike ${branch}`, head: branch, base, body: 'Throwaway PR from the ReviewMD contract tests. Closed automatically.' });
+  const pr = await rest(token, 'POST', `${repoPath}/pulls`, { title: `spike ${branch}`, head: branch, base, body: 'Throwaway PR from the Review-MD contract tests. Closed automatically.' });
   if (pr.status !== 201) throw new Error(`Could not open a throwaway PR (HTTP ${pr.status}).`);
   const number = pr.data.number as number;
   onCleanup(() => cleanupRest(token, `${owner}/${repo}#${number}`, 'PATCH', `${repoPath}/pulls/${number}`, { state: 'closed' }));

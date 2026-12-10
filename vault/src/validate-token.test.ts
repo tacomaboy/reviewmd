@@ -109,7 +109,7 @@ describe('tokenTemplateUrl', () => {
     const u = parse(tokenTemplateUrl({ owner: 'acme', repo: 'docs', commentOnly: false }));
     expect(`${u.origin}${u.pathname}`).toBe('https://github.com/settings/personal-access-tokens/new');
     expect(Object.fromEntries(u.searchParams)).toEqual({
-      name: 'ReviewMD', target_name: 'acme', expires_in: '30', contents: 'write', pull_requests: 'write',
+      name: 'Review-MD', target_name: 'acme', expires_in: '30', contents: 'write', pull_requests: 'write',
     });
   });
 

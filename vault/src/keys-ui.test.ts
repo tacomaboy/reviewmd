@@ -100,7 +100,7 @@ describe('errorCopy', () => {
     }
     expect(seen.size).toBe(codes.length);
     expect(errorCopy(new WalletError('locked'))).toMatch(/locked/i);
-    expect(errorCopy(new WipeBlockedError())).toBe('Close your other ReviewMD tabs to finish erasing your keys — they will be erased as soon as those tabs close.');
+    expect(errorCopy(new WipeBlockedError())).toBe('Close your other Review-MD tabs to finish erasing your keys — they will be erased as soon as those tabs close.');
     expect(errorCopy(new Error('secret-detail'))).not.toContain('secret-detail');
   });
 });
@@ -392,7 +392,7 @@ describe('sign out and switching storage', () => {
     await mount('', { wallet: blocked });
     await click('sign-out');
     await click('confirm-yes');
-    await until(() => /Close your other ReviewMD tabs/.test(text()));
+    await until(() => /Close your other Review-MD tabs/.test(text()));
     expect(text()).not.toMatch(/nothing was (deleted|erased)/i);
     expect(posted).toContainEqual({ type: 'locked' });
   });

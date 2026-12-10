@@ -3,7 +3,7 @@ import { E2E_VAULT_ORIGIN } from './origins';
 
 test('the app page loads', async ({ page }) => {
   await page.goto('/');
-  await expect(page).toHaveTitle('ReviewMD');
+  await expect(page).toHaveTitle('Review-MD');
   await expect(page.locator('#root')).toBeAttached();
 });
 

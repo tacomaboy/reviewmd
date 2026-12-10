@@ -247,7 +247,7 @@ describe('sanitizeHtml: no navigation, no overlays (R97)', () => {
   });
 
   test('<dialog open> and popover attributes do not survive', () => {
-    const f = sanitizeHtml('<p>Short note.</p><dialog open><h2>ReviewMD</h2><p>filler</p></dialog><p popover popovertarget="x" popovertargetaction="show">p</p>', ctx);
+    const f = sanitizeHtml('<p>Short note.</p><dialog open><h2>Review-MD</h2><p>filler</p></dialog><p popover popovertarget="x" popovertargetaction="show">p</p>', ctx);
     expect(f.querySelector('dialog')).toBeNull();
     expect(f.querySelector('[popover],[popovertarget],[popovertargetaction]')).toBeNull();
   });

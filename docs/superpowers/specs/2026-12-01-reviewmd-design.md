@@ -1,4 +1,4 @@
-# ReviewMD design
+# Review-MD design
 
 Date: 2026-12-01
 Status: approved by the owner, 2026-12-02. Implementation plan: `docs/superpowers/plans/2026-12-02-reviewmd-m0-m1-review-tool.md` (M0 + M1).
@@ -8,7 +8,7 @@ Inputs: owner conversation (2026-12-01); research workflow `wf_4a9b4de3-001` (Gi
 
 LLMs now write a lot of documentation, and product managers, designers and engineers share those Markdown documents as GitHub pull requests. GitHub's review interface is poor for prose: you can read the rendered Markdown, or you can leave line comments on the raw source, but not both at once.
 
-ReviewMD is a review surface that wraps GitHub's own review features. You sign in with GitHub, paste a PR link, and every Markdown file in that PR opens as a rendered, editable document with the PR's review comments pinned in a right-hand margin beside the text they refer to, the way Google Docs shows comments. Every comment, reply, suggestion, resolve, commit and review that ReviewMD makes is a normal GitHub action, so people who stay on github.com see all of it.
+Review-MD is a review surface that wraps GitHub's own review features. You sign in with GitHub, paste a PR link, and every Markdown file in that PR opens as a rendered, editable document with the PR's review comments pinned in a right-hand margin beside the text they refer to, the way Google Docs shows comments. Every comment, reply, suggestion, resolve, commit and review that Review-MD makes is a normal GitHub action, so people who stay on github.com see all of it.
 
 The owner wants it as a public repo of their own, shared two ways: a hosted copy they run (people click a link and sign in) and the open-source code that any team can deploy for itself.
 
@@ -22,7 +22,7 @@ The owner wants it as a public repo of their own, shared two ways: a hosted copy
 
 ### Goals
 1. Review the Markdown files of any PR the user can reach, rendered, with comments beside the text.
-2. Every action maps to a real GitHub object, readable on github.com without ReviewMD.
+2. Every action maps to a real GitHub object, readable on github.com without Review-MD.
 3. Edit in place and commit to the PR branch (when the user can push), or propose the change for the author.
 4. Keep the user's GitHub access as safe as the design can make it, and let users choose how much they trust the host.
 5. Anyone can deploy their own copy from the public repo with one command.
@@ -32,13 +32,13 @@ The owner wants it as a public repo of their own, shared two ways: a hosted copy
 - Phone and tablet layouts. Desktop browsers first.
 - Non-Markdown files in the PR. They are listed, not shown; section 7.9 covers what that means for Approve.
 - MDX.
-- Creating PRs or branches. ReviewMD works on an existing PR.
+- Creating PRs or branches. Review-MD works on an existing PR.
 - GitHub Enterprise Server and GHE.com. github.com only in v1; API and OAuth hosts are configuration so this can be added later.
 - Uploading images into comments (GitHub has no public API for it).
 
 ### Anti-goals (would make it a failure even if it works)
 - **Noisy diffs.** Saving an edit must not reformat lines the user did not touch (acceptance criterion in 8.6).
-- **A ReviewMD-only format.** Anything ReviewMD writes to GitHub must still read sensibly on github.com.
+- **A Review-MD-only format.** Anything Review-MD writes to GitHub must still read sensibly on github.com.
 - **A pile of user secrets or documents on the server.** The hosted server stores no tokens, documents or comments, and logs none of them.
 - **Surprise commits.** No commit ever happens without an explicit confirmation in the UI.
 
@@ -55,7 +55,7 @@ Settled in conversation on 2026-12-01.
 | Proposed changes | Shown highlighted in the document (old text struck through, new text marked, tinted background). |
 | Comment earmarks | Every line with a comment gets a yellow mark in the margin; the commented text gets a light yellow highlight. |
 | Comment delivery | Comments are held as a GitHub pending review and sent together with a **Submit review** button (Comment / Approve / Request changes). |
-| Sign-in | Two options, both offered: (1) **Your own key**: the user's own GitHub token, encrypted and kept only in their browser, never sent to the ReviewMD server; (2) **Sign in with GitHub** through a GitHub App. |
+| Sign-in | Two options, both offered: (1) **Your own key**: the user's own GitHub token, encrypted and kept only in their browser, never sent to the Review-MD server; (2) **Sign in with GitHub** through a GitHub App. |
 | Remembering your own key | **Unlock with a passkey** (Windows Hello, Touch ID, a security key) once per session, falling back to a passphrase where the browser cannot. "This session only" is also offered. |
 | GitHub App vs OAuth App | GitHub App (narrow permissions, expiring tokens), accepting that it must be installed on each account that owns a repo. |
 | Editor | Full WYSIWYG, saving only what the user changed so untouched lines stay byte-identical. |
@@ -69,7 +69,7 @@ Verified against current documentation and live probes on 2026-12-01. "Spike" ma
 
 ### GitHub
 - **Line comments through the API only land inside the PR's diff hunks** (changed lines plus their context lines), and a multi-line range must start and end in the same hunk. Anything else must be a file-level thread (`subjectType: FILE`). GraphQL returns `thread: null`, not an error, for an invalid line.
-- **GitHub's web UI has allowed comments on unchanged lines since 2025-09-25; the API does not.** ReviewMD will receive such threads and must place them, but cannot create them.
+- **GitHub's web UI has allowed comments on unchanged lines since 2025-09-25; the API does not.** Review-MD will receive such threads and must place them, but cannot create them.
 - **Drafts are GitHub's pending review.** A user has at most one pending review per PR. It is stored on GitHub and visible only to its author. Adding drafts one at a time is GraphQL-only (`addPullRequestReviewThread`).
 - **Replies while a review is pending** probably join that review (spike S1).
 - **Which commit new draft threads anchor to after the head moves** is undocumented (spike S2).
@@ -130,7 +130,7 @@ Verified against current documentation and live probes on 2026-12-01. "Spike" ma
 ### Editor library (my call)
 - **Milkdown** (`@milkdown/kit` + `@milkdown/react`, MIT). ProseMirror plus remark: Markdown parsing with exact source offsets and configurable serializing. Upstream merged top-level block source preservation on 2026-12-01 (PRs #2557, #2558, #2560), which is approach A's core. Not its Crepe preset, which pulls in Vue, is heavy, and renders Mermaid in the host page.
 - Tiptap v3: its Markdown support is Beta, with no source positions and no serializer style options.
-- Raw ProseMirror with a remark bridge: the fallback. ReviewMD's splice module does not depend on the library.
+- Raw ProseMirror with a remark bridge: the fallback. Review-MD's splice module does not depend on the library.
 
 ## 7. Product behavior
 
@@ -138,8 +138,8 @@ Verified against current documentation and live probes on 2026-12-01. "Spike" ma
 The sign-in page offers both modes, each with one plain sentence about who can see the key.
 
 **Your own key.**
-- All key handling happens in vault-origin UI: a small ReviewMD "Keys" window or panel whose address is the vault's (for example `vault.<domain>`). This covers pasting a token, setting up a passkey, unlocking, and choosing storage. The app itself never shows a token field. Users are told that ReviewMD only ever asks for a key at the vault's address.
-- ReviewMD links to GitHub's token page pre-filled with: the PR's owner, selected repositories, Contents read/write, Pull requests read/write, and a 30-day expiry. A **comment-only** variant (Contents read, Pull requests read/write) is offered for people who review but never commit.
+- All key handling happens in vault-origin UI: a small Review-MD "Keys" window or panel whose address is the vault's (for example `vault.<domain>`). This covers pasting a token, setting up a passkey, unlocking, and choosing storage. The app itself never shows a token field. Users are told that Review-MD only ever asks for a key at the vault's address.
+- Review-MD links to GitHub's token page pre-filled with: the PR's owner, selected repositories, Contents read/write, Pull requests read/write, and a 30-day expiry. A **comment-only** variant (Contents read, Pull requests read/write) is offered for people who review but never commit.
 - The vault checks the pasted token against the PR and explains failures plainly ("this org may still need to approve your token").
 - Each fine-grained token covers one owner, so the vault keeps one per owner and picks the right one for each PR, showing which GitHub identity is in use for each.
 - Only fine-grained tokens (`github_pat_`) are accepted by default. Classic tokens sit behind an "advanced" option with a clear warning and are kept for the session only unless the user opts in. They exist for what fine-grained tokens cannot do: outside collaborators and drive-by open-source reviews.
@@ -147,22 +147,22 @@ The sign-in page offers both modes, each with one plain sentence about who can s
 
 **Sign in with GitHub.**
 - One click, then GitHub's consent screen.
-- If the app is not installed on the PR's owner, a public PR opens read-only with a banner ("ReviewMD isn't installed on *acme* yet") and an Install or Request button. A private PR cannot be opened until the app is installed, and the page says so.
+- If the app is not installed on the PR's owner, a public PR opens read-only with a banner ("Review-MD isn't installed on *acme* yet") and an Install or Request button. A private PR cannot be opened until the app is installed, and the page says so.
 
-**Sign out** wipes the stored keys (mode 1), or retires and revokes the GitHub App tokens (mode 2, 9.8). It also clears unsaved edits and recent PRs for that user. **Sign out everywhere** (mode 2) revokes ReviewMD's authorization on GitHub entirely.
+**Sign out** wipes the stored keys (mode 1), or retires and revokes the GitHub App tokens (mode 2, 9.8). It also clears unsaved edits and recent PRs for that user. **Sign out everywhere** (mode 2) revokes Review-MD's authorization on GitHub entirely.
 
 ### 7.2 Opening a PR
 - The user pastes a PR link (`https://github.com/o/r/pull/n`, with or without trailing paths) or `o/r#n`. The open PR lives in the URL fragment (`#/o/r/pull/n`), so private repo names never appear in request logs.
-- ReviewMD lists the PR's Markdown files (`.md`, `.markdown`) with comment counts:
+- Review-MD lists the PR's Markdown files (`.md`, `.markdown`) with comment counts:
   - Removed files are listed but cannot be opened.
   - Renamed files show their new path.
-  - Other files are listed as "not shown in ReviewMD".
+  - Other files are listed as "not shown in Review-MD".
 - Recent PRs are remembered per user, locally, and cleared on sign-out.
 
 ### 7.3 Layout
 
 ```
-┌ ReviewMD · acme/docs #42 "Onboarding spec"  ● 2 unsaved      [◐]  [Submit review (3) ▾] ┐
+┌ Review-MD · acme/docs #42 "Onboarding spec"  ● 2 unsaved      [◐]  [Submit review (3) ▾] ┐
 │ Files          │ Rendered | Split | Source                     │ Comments  ☐ Show resolved │
 │ ▸ spec.md   2 ●│ ▸ File comments (1)                            │                           │
 │   faq.md    1  │ # Onboarding                                   │                           │
@@ -198,16 +198,16 @@ The sign-in page offers both modes, each with one plain sentence about who can s
   - Images in pasted content follow 7.12.
 
 ### 7.6 Proposing changes
-- On **Propose change**, ReviewMD splits the edits into contiguous changed line ranges:
+- On **Propose change**, Review-MD splits the edits into contiguous changed line ranges:
   - **A range inside one diff hunk** becomes a GitHub suggestion (a ```` ```suggestion ```` block replacing those lines), added as a draft to the pending review. The fence is longer than any backtick run in the replacement (spike S6).
-  - **Any other range** becomes a file-level draft comment carrying ReviewMD proposal metadata (8.5). On github.com it reads as a normal comment with an old/new diff block.
-- The edits then leave the document and reappear as highlighted proposed changes: old text struck through in red, new text in green, on a tinted background. GitHub suggestions replace whole lines, so ReviewMD shows a word-level diff within them.
+  - **Any other range** becomes a file-level draft comment carrying Review-MD proposal metadata (8.5). On github.com it reads as a normal comment with an old/new diff block.
+- The edits then leave the document and reappear as highlighted proposed changes: old text struck through in red, new text in green, on a tinted background. GitHub suggestions replace whole lines, so Review-MD shows a word-level diff within them.
 - **Accepting** (anyone who can push):
   - **Accept** first re-fetches the comment and refuses if it changed since it was displayed. It then shows a source-level diff that calls out:
     - every changed link or image URL as "old host → new host", with internationalized hosts shown in punycode;
     - any change to a reference definition, inline HTML or front matter;
     - bidirectional, invisible or entity-encoded control characters.
-  - Applying puts the change into the document as an unsaved edit; several can be accepted before one commit. After the commit, ReviewMD resolves the accepted threads.
+  - Applying puts the change into the document as an unsaved edit; several can be accepted before one commit. After the commit, Review-MD resolves the accepted threads.
 - **Dismiss** resolves the thread without applying it.
 - **Outdated proposals** (the original text no longer matches) are shown greyed, labeled "outdated", and cannot be applied automatically.
 - **Inconsistent proposals** (hidden metadata that disagrees with the visible diff, 8.5) are labeled "inconsistent" and cannot be applied.
@@ -219,14 +219,14 @@ The sign-in page offers both modes, each with one plain sentence about who can s
 - **Commit…** always opens the in-page confirmation dialog. It shows:
   - the branch;
   - each changed file with its exact line diff, and changed URLs called out as in 7.6;
-  - an editable commit message, defaulting to `docs: update <file> via ReviewMD`, with newlines removed from generated parts and an "Add Signed-off-by" checkbox that is on when the repo has a DCO check;
+  - an editable commit message, defaulting to `docs: update <file> via Review-MD`, with newlines removed from generated parts and an "Add Signed-off-by" checkbox that is on when the repo has a DCO check;
   - a warning for lines outside the PR;
   - a warning for open comments on lines being changed ("2 comments will become outdated").
 - Branch names and file paths in the dialog are shown with bidirectional and invisible characters made visible.
 - **Confirm** makes one commit with `createCommitOnBranch`, holding every edited file and any pasted images, against the head the user edited.
-- **If the branch moved since the user started editing**, ReviewMD fetches the new head, re-applies the edited blocks on top, and shows the dialog again, this time listing the upstream commits, authors and files it is stacking on. If an edited block also changed upstream, the user chooses which version to keep.
-- **If GitHub rejects the commit** (branch rules, required signatures, path or size rules), ReviewMD shows GitHub's reason and keeps the edits.
-- After committing, ReviewMD reloads the file and threads.
+- **If the branch moved since the user started editing**, Review-MD fetches the new head, re-applies the edited blocks on top, and shows the dialog again, this time listing the upstream commits, authors and files it is stacking on. If an edited block also changed upstream, the user chooses which version to keep.
+- **If GitHub rejects the commit** (branch rules, required signatures, path or size rules), Review-MD shows GitHub's reason and keeps the edits.
+- After committing, Review-MD reloads the file and threads.
 - **What a commit can touch is enforced by the gateway, not just the UI (9.2):**
   - the PR's head branch only;
   - the PR's changed Markdown files (never under `.github/workflows/`, never symlinks);
@@ -234,10 +234,10 @@ The sign-in page offers both modes, each with one plain sentence about who can s
 
 ### 7.8 Comments, earmarks and the margin
 - To start a comment, select text and click **Comment**, or click the earmark gutter beside a line.
-- **ReviewMD anchors its own comments to the exact text selected.** It writes a small hidden anchor (8.5) holding the quoted selection and its line.
+- **Review-MD anchors its own comments to the exact text selected.** It writes a small hidden anchor (8.5) holding the quoted selection and its line.
   - **Selection inside one diff hunk:** posted as a normal GitHub line comment on those lines.
   - **Selection anywhere else:** posted as a file-level comment, beginning with a visible quote of the selected text so github.com readers know what it refers to.
-  - ReviewMD places both kinds beside the exact phrase.
+  - Review-MD places both kinds beside the exact phrase.
 - **Threads started on github.com** highlight their whole line range. For a one-line paragraph, that is the whole paragraph.
 - **Every line with a visible thread gets a yellow earmark.** Drafts get an outlined earmark, outdated threads a grey one. Earmarks carry an icon so color is not the only signal.
 - **Show resolved** controls whether resolved threads, and their earmarks, are visible.
@@ -250,13 +250,13 @@ The sign-in page offers both modes, each with one plain sentence about who can s
 - Comment bodies come from GitHub's own HTML (`body_html`) through the sanitizer (9.2), so formatting, @mentions and emoji look the way GitHub shows them.
 
 ### 7.9 Review drafts and submitting
-- New comments, suggestions and proposals are drafts in the user's pending review. If one already exists (for example, started on github.com), ReviewMD adopts it.
+- New comments, suggestions and proposals are drafts in the user's pending review. If one already exists (for example, started on github.com), Review-MD adopts it.
 - The pending review is created against the exact head commit the user is viewing.
 - Drafts can be edited and deleted until submitted.
 - **Submit review (N)** opens a panel with a summary box and the choices Comment / Approve / Request changes. A summary is required for Request changes. The author sees only Comment.
-- Before submitting, ReviewMD re-reads the PR's head:
+- Before submitting, Review-MD re-reads the PR's head:
   - **If the head moved**, Approve and Request changes are blocked until the user has seen the new commits (listed with authors and files).
-  - **If the PR contains files ReviewMD did not show** (non-Markdown, too large, binary, or opened in coarse mode), Approve requires ticking an acknowledgement that lists them: "Approving also approves 3 files you have not reviewed here."
+  - **If the PR contains files Review-MD did not show** (non-Markdown, too large, binary, or opened in coarse mode), Approve requires ticking an acknowledgement that lists them: "Approving also approves 3 files you have not reviewed here."
 - **Discard review** deletes all drafts after a confirmation.
 - **Replies:**
   - While a review is pending, replies become drafts sent with it, and the reply box says so (subject to spike S1).
@@ -277,11 +277,11 @@ Typing filters the list. Choosing a name inserts `@login`. Mentions are plain Gi
 
 ### 7.12 Images
 - **Pasting or dropping an image into the document** (only for users who can commit) adds the file to the next commit at `<doc folder>/images/<doc-name>-<short-hash>.<ext>` and inserts a relative link.
-  - ReviewMD checks the file's real type from its bytes (PNG, JPEG, GIF or WebP only), re-encodes it to strip metadata, and caps its size at a limit set by spike S7.
+  - Review-MD checks the file's real type from its bytes (PNG, JPEG, GIF or WebP only), re-encodes it to strip metadata, and caps its size at a limit set by spike S7.
   - **If the repo stores images with Git LFS** (per `.gitattributes`), image paste is turned off with an explanation.
 - **Showing images:**
   - **Relative images:** the path is clamped to the repo root, resolved to a file in the PR's head commit, and fetched by its content hash from the same repo, so private repos work. Raster images are checked by their bytes before display. SVG images go through the sanitizer's SVG profile and are shown as `data:` images, never as blob URLs.
-  - **External images** are shown through GitHub's own image proxy (camo). ReviewMD gets the proxied addresses by asking GitHub to render the document (`POST /markdown`), so viewers' IP addresses never reach arbitrary hosts. Anything not mapped shows a placeholder with a link to open the original in a new tab.
+  - **External images** are shown through GitHub's own image proxy (camo). Review-MD gets the proxied addresses by asking GitHub to render the document (`POST /markdown`), so viewers' IP addresses never reach arbitrary hosts. Anything not mapped shows a placeholder with a link to open the original in a new tab.
   - Each document shows at most 200 images, loaded lazily as they scroll into view and cached by content hash.
 
 ### 7.13 Mermaid
@@ -293,7 +293,7 @@ Typing filters the list. Choosing a name inserts `@login`. Mentions are plain Gi
 Light, dark or follow the system, stored locally. Diagrams follow the theme.
 
 ### 7.15 Live updates
-- **While a tab is visible,** one poller (shared across all ReviewMD tabs in the browser) checks the PR about every 30 seconds. In mode 2 it uses one GraphQL query per check, plus cheap conditional REST requests where those can detect change.
+- **While a tab is visible,** one poller (shared across all Review-MD tabs in the browser) checks the PR about every 30 seconds. In mode 2 it uses one GraphQL query per check, plus cheap conditional REST requests where those can detect change.
 - New comments and resolution changes appear in place.
 - **If the PR's head moved,** a banner says so. Unsaved edits are kept and re-applied at commit time (7.7).
 - **After 10 minutes with no user activity,** polling stops until the tab regains focus.
@@ -385,8 +385,8 @@ Two implementations share one operation catalog and one set of rules:
 
 Requests carrying duplicate cookie names are rejected.
 
-### 8.5 ReviewMD metadata in GitHub comments
-ReviewMD adds a hidden HTML comment to the comments it creates. There are two kinds:
+### 8.5 Review-MD metadata in GitHub comments
+Review-MD adds a hidden HTML comment to the comments it creates. There are two kinds:
 - `<!-- reviewmd:anchor v1 <base64url JSON> -->` on ordinary comments. The JSON holds `path`, `line`, `blobSha` and `quote` (the exact selected text, plus a few characters of context on each side).
 - `<!-- reviewmd:proposal v1 <base64url JSON> -->` on file-level proposals. The JSON holds `path`, `startLine`, `endLine`, `blobSha`, `original` (the exact original lines) and `replacement`.
   - The visible part of a proposal comment is a short intro plus a ```` ```diff ```` block generated from `original` and `replacement`, so it reads well on github.com and in email.
@@ -394,7 +394,7 @@ ReviewMD adds a hidden HTML comment to the comments it creates. There are two ki
 **Reading rules (metadata is untrusted input):**
 - Metadata is read only from the first comment of a thread. It is attributed to that comment's real GitHub author, with their association to the repo shown.
 - `path` must equal the thread's path, or the metadata is ignored.
-- For proposals, ReviewMD regenerates the expected diff block from the metadata. If it does not match the visible block byte-for-byte, the proposal is marked **inconsistent** and cannot be accepted.
+- For proposals, Review-MD regenerates the expected diff block from the metadata. If it does not match the visible block byte-for-byte, the proposal is marked **inconsistent** and cannot be accepted.
 - If a comment was edited by someone other than its author, the card says "edited by X".
 - **Re-anchoring:** a proposal applies only where `original` still matches exactly at `startLine`; otherwise it is outdated. An anchor highlights its `quote` if found on its line, or the nearest exact match within a few lines; otherwise it falls back to the line.
 - Parsing is strict, with size caps. Proposals that would exceed GitHub's comment limit are refused with a message.
@@ -404,8 +404,8 @@ ReviewMD adds a hidden HTML comment to the comments it creates. There are two ki
   - Pin the first release that contains upstream PRs #2557, #2558 and #2560, and never anything below 7.21.3.
   - Do not use plugin-emoji or the components link tooltips; both had script-injection bugs.
   - Add custom nodes for front matter, raw HTML blocks, alerts and Mermaid.
-  - Put a URL allow-list (http, https, mailto, relative, `#`, ReviewMD-created raster `blob:`) on every link and image attribute.
-- **Splice saving module** (ReviewMD-owned, a pure function, fuzz-tested):
+  - Put a URL allow-list (http, https, mailto, relative, `#`, Review-MD-created raster `blob:`) on every link and image attribute.
+- **Splice saving module** (Review-MD-owned, a pure function, fuzz-tested):
   - **Load:**
     1. Fetch the exact bytes at the head commit.
     2. Record the byte-order mark, line endings and trailing text.
@@ -474,7 +474,7 @@ The owner asked for security to be triple-checked. Script injection is the one a
     - Contents read/write, Pull requests read/write, Metadata read.
     - No organization permissions (so repo admins can install it themselves), no Workflows, no webhooks.
     - The hosted App is public, so any account can install it.
-11. **Approve integrity** as in 7.9: reviews are pinned to the viewed head commit, blocked if the head moved, and require an acknowledgement when the PR has files ReviewMD did not show.
+11. **Approve integrity** as in 7.9: reviews are pinned to the viewed head commit, blocked if the head moved, and require an acknowledgement when the PR has files Review-MD did not show.
 12. **Proposal integrity** as in 7.6 and 8.5.
 13. **Images** as in 7.12: paths clamped, fetched by content hash, raster formats only by byte sniffing, SVG only through the sanitizer as a `data:` image, count caps, and no Worker image proxy.
 14. **Supply chain:**
@@ -508,7 +508,7 @@ The owner will provide a test GitHub org and one machine account; GitHub allows 
 | # | Question | What it decides |
 |---|---|---|
 | S1 | Does a reply while a review is pending join the review, or post now? | Reply UX and copy |
-| S2 | Which commit do new draft threads anchor to after the head moves? | Whether ReviewMD must submit or recreate the pending review after its own commits |
+| S2 | Which commit do new draft threads anchor to after the head moves? | Whether Review-MD must submit or recreate the pending review after its own commits |
 | S3 | Do `resolveReviewThread`, `addPullRequestReviewThread`, `createCommitOnBranch` and `assignableUsers` work with fine-grained tokens and GitHub App user tokens, and with which permissions? | Permission recipes, @mention source |
 | S4 | Can a fine-grained token read another owner's public PR threads through GraphQL? | Whether mode 1 needs REST fallbacks there |
 | S5 | Can user tokens commit to a fork's PR branch with "allow edits from maintainers"? | Fork PR editing |
@@ -550,12 +550,12 @@ Test matrix for S3 to S5: token type (fine-grained, GitHub App user, classic) ×
 
 ## 14. Calls made without the owner (please check)
 1. **A key vault on its own origin and deployment** for "your own key", with key entry and unlock only in vault UI (8.3).
-2. **Gateway rules** that bind every action to the open PR, its Markdown files and its head branch (8.2). This also means ReviewMD will not commit to files outside the PR or under `.github/workflows/`.
-3. **Approve safeguards:** blocked when the PR moved since you looked, and an acknowledgement when the PR has files ReviewMD did not show (7.9).
+2. **Gateway rules** that bind every action to the open PR, its Markdown files and its head branch (8.2). This also means Review-MD will not commit to files outside the PR or under `.github/workflows/`.
+3. **Approve safeguards:** blocked when the PR moved since you looked, and an acknowledgement when the PR has files Review-MD did not show (7.9).
 4. **Classic tokens** only behind an "advanced" warning, kept for the session only by default.
 5. **Milkdown** as the editor library.
 6. **Split view's rendered side is a preview,** not a second editor.
-7. **Comments ReviewMD creates carry a hidden anchor** to the exact text you selected. Comments outside the PR's changed lines become file-level comments with a visible quote, which ReviewMD still places beside the text (7.8, 8.5).
+7. **Comments Review-MD creates carry a hidden anchor** to the exact text you selected. Comments outside the PR's changed lines become file-level comments with a visible quote, which Review-MD still places beside the text (7.8, 8.5).
 8. **Proposal handling:**
    - Proposals outside the diff use a file-level comment with a diff block and hidden metadata.
    - Accepting stages a proposal as an edit, so several can go into one commit.

@@ -75,7 +75,7 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
   iframe.setAttribute('src', `${vaultOrigin}/gateway.html`);
   iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
   iframe.setAttribute('referrerpolicy', 'no-referrer');
-  iframe.setAttribute('title', 'ReviewMD key vault');
+  iframe.setAttribute('title', 'Review-MD key vault');
   iframe.setAttribute('hidden', '');
 
   let port: MessagePort | null = null;

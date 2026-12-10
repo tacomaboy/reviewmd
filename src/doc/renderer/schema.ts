@@ -1,4 +1,4 @@
-// The document schema: Milkdown's commonmark + gfm presets plus ReviewMD's source-preserving block nodes.
+// The document schema: Milkdown's commonmark + gfm presets plus Review-MD's source-preserving block nodes.
 // Headless on purpose: no editor view, no node views, no DOM. The renderer (Task 16) adds those.
 import { Clock, Container, createTimer, Ctx, type MilkdownPlugin } from '@milkdown/kit/ctx';
 import {

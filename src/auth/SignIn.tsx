@@ -29,13 +29,13 @@ export function SignIn({ vaultHost, returnTo, onOwnKey, notice, fetch: f }: Sign
   return (
     <section className="signin" aria-labelledby="signin-title">
       <h1 id="signin-title">Review Markdown in a pull request</h1>
-      <p>Choose how ReviewMD talks to GitHub for you.</p>
+      <p>Choose how Review-MD talks to GitHub for you.</p>
       {notice ? <p className="notice" role="alert">{notice}</p> : null}
       <div className="choices">
         <div className="choice">
           <button type="button" className="primary" onClick={onOwnKey}>Your own key</button>
           <p>
-            Your key stays in this browser, and ReviewMD only ever asks for it at <strong className="host">{vaultHost}</strong>.
+            Your key stays in this browser, and Review-MD only ever asks for it at <strong className="host">{vaultHost}</strong>.
           </p>
         </div>
         {githubApp === true ? (

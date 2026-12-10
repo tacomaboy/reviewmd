@@ -71,7 +71,7 @@ function executor(routes: Record<string, (c: Call) => Response>, opts: Record<st
     fetch: s.fetch,
     getToken: async () => 'tok_secret',
     apiOrigin: API,
-    userAgent: 'ReviewMD/0.1.0',
+    userAgent: 'Review-MD/0.1.0',
     limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 1000, sleep: async () => {} }),
     appMode: false,
     now: () => NOW,
@@ -99,7 +99,7 @@ describe('request shape', () => {
     expect(c.method).toBe('POST');
     expect(c.redirect).toBe('manual');
     expect(c.headers['x-github-api-version']).toBe('2026-03-10');
-    expect(c.headers['user-agent']).toBe('ReviewMD/0.1.0');
+    expect(c.headers['user-agent']).toBe('Review-MD/0.1.0');
     expect(c.headers['authorization']).toBe('Bearer tok_secret');
     expect(c.headers['accept']).toBe('application/vnd.github+json');
     const body = JSON.parse(c.body!);
@@ -804,7 +804,7 @@ describe('prepare and decode are the pure halves', () => {
     const up = x.prepare(R('getFileText', { ref: HEAD, path: 'a b/c.md' }), bound);
     expect(up).toMatchObject({ method: 'GET', url: `${API}/repos/acme/docs/contents/a%20b/c.md?ref=${HEAD}` });
     expect(up.headers['X-GitHub-Api-Version']).toBe('2026-03-10');
-    expect(up.headers['User-Agent']).toBe('ReviewMD/0.1.0');
+    expect(up.headers['User-Agent']).toBe('Review-MD/0.1.0');
     expect(up.headers['Authorization']).toBeUndefined();
     expect(x.prepare(R('getFileText', { ref: HEAD, path: 'a.md' }), bound, 'tkn').headers['Authorization']).toBe('Bearer tkn');
     expect(() => x.prepare(R('getFileText', { ref: OLD, path: 'a.md' }), bound)).toThrowError(expect.objectContaining({ code: 'forbidden' }));

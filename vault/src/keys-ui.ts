@@ -89,7 +89,7 @@ const UNLOCK_COPY: Record<string, string> = {
 export function errorCopy(e: unknown): string {
   if (e instanceof UnlockError) return UNLOCK_COPY[e.code] ?? 'Something went wrong. Try again.';
   if (e instanceof WalletError) return 'Your keys are locked. Unlock them first.';
-  if (e instanceof WipeBlockedError) return 'Close your other ReviewMD tabs to finish erasing your keys — they will be erased as soon as those tabs close.';
+  if (e instanceof WipeBlockedError) return 'Close your other Review-MD tabs to finish erasing your keys — they will be erased as soon as those tabs close.';
   return 'Something went wrong. Try again.';
 }
 
@@ -128,7 +128,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
   const screen = (...kids: Child[]) => {
     closeDialog?.(); // a screen change drops an open dialog, so settle it as "no"
     refreshOwners = null;
-    root.replaceChildren(h('main', {}, h('h1', {}, 'ReviewMD keys'), ...kids));
+    root.replaceChildren(h('main', {}, h('h1', {}, 'Review-MD keys'), ...kids));
   };
   const note = (kind: 'error' | 'info', msg: string) => h('p', { role: kind === 'error' ? 'alert' : 'status', 'data-role': 'message', class: kind }, msg);
   const setNote = (kind: 'error' | 'info', msg: string) => {
@@ -176,7 +176,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
   // ---- sign out -------------------------------------------------------------------------------------------------
 
   async function signOut(): Promise<void> {
-    const ok = await askConfirm('This erases every key saved in ReviewMD on this device and locks everything. You would have to add your keys again.', 'Yes, erase my keys');
+    const ok = await askConfirm('This erases every key saved in Review-MD on this device and locks everything. You would have to add your keys again.', 'Yes, erase my keys');
     if (!ok) return;
     await guard(async () => {
       let blocked = false;
@@ -214,10 +214,10 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     const pass2 = h('input', { type: 'password', name: 'passphrase2', autocomplete: 'new-password', spellcheck: 'false' });
     const passBox = h('div', { 'data-role': 'passphrase-fields' }, label(`Passphrase (at least ${MIN_PASSPHRASE_CHARS} characters)`, pass1), label('Type it again', pass2));
     const form = h('form', { 'data-form': 'setup' },
-      h('p', {}, 'Choose how ReviewMD should remember your keys on this device.'),
+      h('p', {}, 'Choose how Review-MD should remember your keys on this device.'),
       radio('passkey', 'Remember with a passkey', passkeyOk ? 'Unlock with your fingerprint, face, PIN or security key. Recommended.' : 'Not available on this device or browser.', !passkeyOk),
       radio('passphrase', 'Remember with a passphrase', 'Type a passphrase to unlock. If you forget it, your saved keys cannot be recovered.'),
-      radio('session', 'This session only', 'Nothing is saved. Keys are forgotten when you lock or close ReviewMD.'),
+      radio('session', 'This session only', 'Nothing is saved. Keys are forgotten when you lock or close Review-MD.'),
       passBox,
       submitButton('Continue'),
       opts.switching ? button('Cancel', 'cancel') : false,
@@ -328,7 +328,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     const links = h('p', { 'data-role': 'template-links' });
     const form = h('div', { 'data-form': 'add-key' },
       h('h2', {}, 'Add a key'),
-      h('p', {}, 'A key lets ReviewMD read and comment on pull requests in one GitHub account or organization. It stays in this browser and is only ever sent to GitHub.'),
+      h('p', {}, 'A key lets Review-MD read and comment on pull requests in one GitHub account or organization. It stays in this browser and is only ever sent to GitHub.'),
       label('GitHub user or organization', ownerInput),
       links,
       label('Your key', keyInput),

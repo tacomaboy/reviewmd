@@ -50,13 +50,13 @@ describe('PrPage', () => {
     expect(host.querySelector('b')).toBeNull();
     expect(text()).toContain('outsider/docs#4');
     expect(link(/docs\/guide\.md/)).toBeDefined();
-    expect(text()).toContain('not shown in ReviewMD');
+    expect(text()).toContain('not shown in Review-MD');
     expect(p.onLoaded).toHaveBeenCalledWith(PR);
   });
 
   test('app not installed on a public repo: read-only banner with Install and Request links using the app slug', async () => {
     const p = await show(gw({ getWriteAccess: { ok: true, data: { ...access, appInstalled: false, viewerPermission: 'READ', viewerCanEditFiles: false } } }));
-    expect(text()).toContain("ReviewMD isn't installed on outsider yet");
+    expect(text()).toContain("Review-MD isn't installed on outsider yet");
     const install = link(/^Install/)!;
     const request = link(/^Request/)!;
     for (const a of [install, request]) {
@@ -70,7 +70,7 @@ describe('PrPage', () => {
 
   test('the banner has no links when the app slug is not known (or not a valid name)', async () => {
     await show(gw({ getWriteAccess: { ok: true, data: { ...access, appInstalled: false } } }), { appSlug: null });
-    expect(text()).toContain("ReviewMD isn't installed on outsider yet");
+    expect(text()).toContain("Review-MD isn't installed on outsider yet");
     expect(link(/^Install/)).toBeUndefined();
     await show(gw({ getWriteAccess: { ok: true, data: { ...access, appInstalled: false } } }), { appSlug: '../evil' });
     expect(link(/^Install/)).toBeUndefined();
@@ -79,7 +79,7 @@ describe('PrPage', () => {
   test('app not installed on a private repo: the PR does not open and the page says the app must be installed first', async () => {
     for (const code of ['not_installed', 'not_found'] as const) {
       const p = await show(gw({ getPullRequest: fail(code) }));
-      expect(text()).toContain('ReviewMD must be installed on outsider before this pull request can open');
+      expect(text()).toContain('Review-MD must be installed on outsider before this pull request can open');
       expect(text()).not.toMatch(/exists|does not exist|doesn't exist/);
       expect(host.querySelector('h1')!.textContent).not.toContain('Rewrite');
       expect(host.querySelector('ul')).toBeNull(); // no file list
@@ -191,7 +191,7 @@ describe('PrPage', () => {
 
   test('worker mode, not found on an owner the app is installed on: "check the link", not the install message', async () => {
     const p = await show(gw({ getPullRequest: fail('not_found'), getWriteAccess: fail('not_found', { owner: 'outsider' }) }));
-    expect(text()).toContain("This pull request could not be found. Check the link, or ask the repository's owner to give ReviewMD access to it.");
+    expect(text()).toContain("This pull request could not be found. Check the link, or ask the repository's owner to give Review-MD access to it.");
     expect(text()).not.toContain('must be installed');
     expect(link(/^Install/)).toBeUndefined();
     expect(p.onLoaded).not.toHaveBeenCalled();

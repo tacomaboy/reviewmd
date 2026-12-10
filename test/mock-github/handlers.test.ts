@@ -19,7 +19,7 @@ function setup(token: string | null = 'github_pat_mock', appMode = false) {
   const exec = createExecutor({
     fetch: (u, i) => mock.handle(new Request(u as string, i)),
     getToken: async () => token,
-    apiOrigin: API, userAgent: 'ReviewMD/test', limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 100 }), appMode,
+    apiOrigin: API, userAgent: 'Review-MD/test', limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 100 }), appMode,
   });
   const call = <N extends OpName>(op: N, vars: OpRequest<N>['vars'], pr: PrRef = MAIN_PR) => exec.call({ op, pr, vars } as OpRequest<N>);
   return { mock, exec, call };

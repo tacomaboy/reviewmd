@@ -42,8 +42,8 @@ export function createWebAuthnPrfProvider(): PrfProvider {
       const prfSalt = b64urlEncode(randomBytes(32));
       const cred = (await credentials()!.create({
         publicKey: {
-          rp: { name: 'ReviewMD', id: rpId() },
-          user: { id: randomBytes(16) as BufferSource, name: 'reviewmd-vault', displayName: 'ReviewMD' },
+          rp: { name: 'Review-MD', id: rpId() },
+          user: { id: randomBytes(16) as BufferSource, name: 'reviewmd-vault', displayName: 'Review-MD' },
           challenge: randomBytes(32) as BufferSource,
           pubKeyCredParams: [
             { type: 'public-key', alg: -7 },

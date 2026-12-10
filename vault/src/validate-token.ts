@@ -95,7 +95,7 @@ export async function validateToken(token: string, pr: PrRef | null, fetchFn: ty
  */
 export function tokenTemplateUrl(o: { owner: string; repo?: string; commentOnly: boolean }): string {
   const q = new URLSearchParams({
-    name: 'ReviewMD',
+    name: 'Review-MD',
     target_name: o.owner,
     expires_in: '30',
     contents: o.commentOnly ? 'read' : 'write',

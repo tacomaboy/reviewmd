@@ -3,7 +3,7 @@ import type { PrFile, PullRequestInfo, WriteAccess } from '../../shared/gateway/
 
 export type TokenKind = 'fine-grained' | 'classic';
 
-/** `mode` is how ReviewMD talks to GitHub; `tokenKind` is the kind of key in use (your own key only, otherwise null). */
+/** `mode` is how Review-MD talks to GitHub; `tokenKind` is the kind of key in use (your own key only, otherwise null). */
 export type StateCtx = { mode: 'worker' | 'vault'; tokenKind: TokenKind | null };
 
 /** Stable codes; PrPage maps each to plain copy. The order here is the order they are listed in. */

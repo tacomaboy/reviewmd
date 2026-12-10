@@ -33,7 +33,7 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
     // The app is installed on this owner, so the link is the likely problem. Nothing is said about whether the repository exists.
     return (
       <div className="panel" role="alert">
-        <p>This pull request could not be found. Check the link, or ask the repository's owner to give ReviewMD access to it.</p>
+        <p>This pull request could not be found. Check the link, or ask the repository's owner to give Review-MD access to it.</p>
       </div>
     );
   }
@@ -41,8 +41,8 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
     // GitHub answers the same way for a private repository the app cannot see and one that is not there, so say neither.
     return (
       <div className="panel" role="alert">
-        <p>ReviewMD must be installed on {owner} before this pull request can open.</p>
-        <p className="muted">If the repository is public, check the link. If it is private, an owner of {owner} needs to install ReviewMD first.</p>
+        <p>Review-MD must be installed on {owner} before this pull request can open.</p>
+        <p className="muted">If the repository is public, check the link. If it is private, an owner of {owner} needs to install Review-MD first.</p>
         <InstallLinks appSlug={p.appSlug} />
       </div>
     );
@@ -50,7 +50,7 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
   if (p.mode === 'vault' && error.code === 'locked') {
     return (
       <div className="panel" role="alert">
-        <p>{p.vault?.locked ? 'Your keys are locked.' : `ReviewMD has no key for ${owner} yet.`}</p>
+        <p>{p.vault?.locked ? 'Your keys are locked.' : `Review-MD has no key for ${owner} yet.`}</p>
         {keysButton(p.vault?.locked ? 'Unlock your keys' : `Add your own key for ${owner}`)}
       </div>
     );
@@ -75,9 +75,9 @@ function ErrorPanel({ error, p, retry }: { error: GatewayError; p: PrPageProps; 
   }
   const copy =
     error.code === 'rate_limited'
-      ? `GitHub asked ReviewMD to slow down. Try again in ${error.retryAfterSec !== undefined && error.retryAfterSec > 0 ? `${Math.ceil(error.retryAfterSec)} seconds` : 'a moment'}.`
+      ? `GitHub asked Review-MD to slow down. Try again in ${error.retryAfterSec !== undefined && error.retryAfterSec > 0 ? `${Math.ceil(error.retryAfterSec)} seconds` : 'a moment'}.`
     : error.code === 'upstream' ? "GitHub didn't answer as expected. Try again in a moment."
-    : "ReviewMD couldn't open this pull request.";
+    : "Review-MD couldn't open this pull request.";
   return (
     <div className="panel" role="alert">
       <p>{copy}</p>
@@ -123,14 +123,14 @@ class ChunkBoundary extends Component<{ onRetry(): void; children: ReactNode }, 
     if (this.state.failed === 'chunk') {
       return (
         <div className="panel" role="alert">
-          <p>ReviewMD couldn't load this file. ReviewMD may have been updated since you opened it.</p>
+          <p>Review-MD couldn't load this file. Review-MD may have been updated since you opened it.</p>
           <button type="button" onClick={() => window.location.reload()}>Reload the page</button>
         </div>
       );
     }
     return (
       <div className="panel" role="alert">
-        <p>ReviewMD couldn't show this file.</p>
+        <p>Review-MD couldn't show this file.</p>
         <button type="button" onClick={this.props.onRetry}>Try again</button>
       </div>
     );

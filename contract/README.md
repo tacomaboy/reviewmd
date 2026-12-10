@@ -1,6 +1,6 @@
 # Contract tests
 
-These tests run ReviewMD's real gateway operations (`createExecutor` from `shared/gateway/execute.ts`) against a throwaway GitHub org with real keys, and record what GitHub actually does (spikes S1 to S7). They never run in normal CI: `.github/workflows/contract.yml` only starts by hand, and `npm test` does not include them.
+These tests run Review-MD's real gateway operations (`createExecutor` from `shared/gateway/execute.ts`) against a throwaway GitHub org with real keys, and record what GitHub actually does (spikes S1 to S7). They never run in normal CI: `.github/workflows/contract.yml` only starts by hand, and `npm test` does not include them.
 
 ```bash
 npm run test:contract

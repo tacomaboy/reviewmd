@@ -47,7 +47,7 @@ describe('vault client', () => {
     expect(iframe.getAttribute('src')).toBe(`${VAULT}/gateway.html`);
     expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin');
     expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer');
-    expect(iframe.getAttribute('title')).toBe('ReviewMD key vault');
+    expect(iframe.getAttribute('title')).toBe('Review-MD key vault');
     expect(iframe.hasAttribute('hidden')).toBe(true);
     expect(posted).toHaveLength(1);
     expect(posted[0]!.data).toEqual({ type: 'rmd-port', v: 1 });

@@ -144,7 +144,7 @@ async function ensureRepo(api, spec, log) {
     return existing.data.default_branch;
   }
   if (existing.status !== 404) must(existing, `Looking up ${spec.owner}/${spec.name}`);
-  const body = { name: spec.name, private: spec.visibility === 'private', auto_init: true, description: 'ReviewMD contract-test fixture' };
+  const body = { name: spec.name, private: spec.visibility === 'private', auto_init: true, description: 'Review-MD contract-test fixture' };
   const made = must(await api('POST', spec.personal ? '/user/repos' : `/orgs/${enc(spec.owner)}/repos`, body), `Creating ${spec.owner}/${spec.name}`);
   log(`  repo ${spec.owner}/${spec.name}: created (${spec.visibility})`);
   return made.default_branch;
@@ -182,7 +182,7 @@ async function ensureFixturePr(api, { repoPath, base, branch, headSpec, prApi, l
     return open[0].number;
   }
   const pr = must(await prApi('POST', `${headSpec.prPath}/pulls`, {
-    title: 'Fixture: change some lines', head: headSpec.head, base, body: 'Fixture PR for the ReviewMD contract tests. Do not merge.',
+    title: 'Fixture: change some lines', head: headSpec.head, base, body: 'Fixture PR for the Review-MD contract tests. Do not merge.',
     ...(maintainerEdits ? { maintainer_can_modify: true } : {}),
   }), `Opening the PR for ${label}`);
   log(`  PR ${label}: #${pr.number} opened`);
@@ -257,7 +257,7 @@ export async function seed({ org, ownerUser, machine, ownerToken, machineToken, 
       else {
         num = must(await machineApi('POST', `${repoPath}/pulls`, {
           title: 'Fixture: edit from a fork', head: `${machine}:${FORK_BRANCH}`, base, maintainer_can_modify: true,
-          body: 'Fork fixture PR for the ReviewMD contract tests. Do not merge.',
+          body: 'Fork fixture PR for the Review-MD contract tests. Do not merge.',
         }), 'Opening the fork PR').number;
         log(`  fork PR: #${num} opened with "allow edits from maintainers"`);
       }

@@ -102,7 +102,7 @@ describe('S5 commit to a fork PR branch with maintainer edits', () => {
       const put = await rest(machineToken, 'PUT', `${forkPath}/contents/docs/spike-${rand()}.md`, { message: 'spike', content: Buffer.from('spike\n').toString('base64'), branch });
       expect(put.status).toBe(201);
       const pr = await rest(machineToken, 'POST', `/repos/${ORG}/rmd-public/pulls`, {
-        title: `spike ${branch}`, head: `${me}:${branch}`, base, maintainer_can_modify: true, body: 'Throwaway fork PR from the ReviewMD contract tests. Closed automatically.',
+        title: `spike ${branch}`, head: `${me}:${branch}`, base, maintainer_can_modify: true, body: 'Throwaway fork PR from the Review-MD contract tests. Closed automatically.',
       });
       expect(pr.status).toBe(201);
       onCleanup(() => cleanupRest(machineToken, `${ORG}/rmd-public#${pr.data.number}`, 'PATCH', `/repos/${ORG}/rmd-public/pulls/${pr.data.number}`, { state: 'closed' }));
