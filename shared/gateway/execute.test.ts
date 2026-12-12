@@ -858,6 +858,28 @@ describe('prepare and decode are the pure halves', () => {
     }
   });
 
+  test('decode normalizes thread diff sides and preserves known sides', () => {
+    const thread = {
+      id: 'PRRT_1', path: 'a.md', subjectType: 'LINE', line: 4, startLine: 2, originalLine: 4,
+      isResolved: false, isOutdated: false, viewerCanResolve: true, viewerCanUnresolve: false,
+      viewerCanReply: true, comments: { nodes: [] },
+    };
+    const reviewThreads = {
+      pageInfo: { endCursor: null, hasNextPage: false },
+      nodes: [
+        thread,
+        { ...thread, id: 'PRRT_2', diffSide: 'LEFT', startDiffSide: 'LEFT' },
+        { ...thread, id: 'PRRT_3', diffSide: 'RIGHT', startDiffSide: 'RIGHT' },
+        { ...thread, id: 'PRRT_4', diffSide: 'UNKNOWN', startDiffSide: 'UNKNOWN' },
+      ],
+    };
+    const body = { data: pullRequestData({ reviewThreads }) };
+    const result = decodeResponse('listThreads', { status: 200, headers: new Headers(), body }, {});
+    expect(result.ok && result.data.threads.map(({ diffSide, startDiffSide }) => [diffSide, startDiffSide])).toEqual([
+      ['RIGHT', null], ['LEFT', 'LEFT'], ['RIGHT', 'RIGHT'], ['RIGHT', null],
+    ]);
+  });
+
   test('decode maps errors from status and headers without any request', () => {
     const { x } = executor({});
     const h = (o: Record<string, string>) => new Headers(o);

@@ -41,7 +41,7 @@ export const RMD_listThreads = `query RmdListThreads($owner: String!, $repo: Str
       reviewThreads(first: 50, after: $after) {
         pageInfo { endCursor hasNextPage }
         nodes {
-          id path subjectType line startLine originalLine
+          id path subjectType line startLine originalLine diffSide startDiffSide
           isResolved isOutdated viewerCanResolve viewerCanUnresolve viewerCanReply
           comments(first: 100) {
             nodes {

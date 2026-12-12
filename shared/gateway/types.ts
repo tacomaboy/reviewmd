@@ -66,6 +66,7 @@ export type Comment = {
 
 export type Thread = {
   id: string; path: string; subjectType: 'LINE' | 'FILE'; line: number | null;
+  diffSide: 'LEFT' | 'RIGHT'; startDiffSide: 'LEFT' | 'RIGHT' | null;
   startLine: number | null; originalLine: number | null; isResolved: boolean; isOutdated: boolean;
   viewerCanResolve: boolean; viewerCanUnresolve: boolean; viewerCanReply: boolean; comments: Comment[];
 };

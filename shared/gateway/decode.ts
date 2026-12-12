@@ -198,9 +198,12 @@ function decodeComment(x: unknown): Comment {
 
 function decodeThread(x: unknown): Thread {
   const t = rec(x);
+  const startDiffSide = t['startDiffSide'];
   return {
     id: str(t['id']), path: str(t['path']), subjectType: t['subjectType'] === 'FILE' ? 'FILE' : 'LINE',
     line: numOrNull(t['line']), startLine: numOrNull(t['startLine']), originalLine: numOrNull(t['originalLine']),
+    diffSide: t['diffSide'] === 'LEFT' ? 'LEFT' : 'RIGHT',
+    startDiffSide: startDiffSide === 'LEFT' || startDiffSide === 'RIGHT' ? startDiffSide : null,
     isResolved: bool(t['isResolved']), isOutdated: bool(t['isOutdated']),
     viewerCanResolve: bool(t['viewerCanResolve']), viewerCanUnresolve: bool(t['viewerCanUnresolve']),
     viewerCanReply: bool(t['viewerCanReply']),

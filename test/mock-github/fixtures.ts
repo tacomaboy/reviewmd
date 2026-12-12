@@ -60,6 +60,7 @@ export type FixtureComment = {
 };
 export type FixtureThread = {
   id: string; path: string; subjectType: 'LINE' | 'FILE'; line: number | null; startLine: number | null; originalLine: number | null;
+  diffSide: 'LEFT' | 'RIGHT'; startDiffSide: 'LEFT' | 'RIGHT' | null;
   isResolved: boolean; isOutdated: boolean; viewerCanResolve: boolean; viewerCanUnresolve: boolean; viewerCanReply: boolean;
   comments: FixtureComment[];
 };
@@ -180,6 +181,7 @@ function comment(o: { author?: string | null; assoc?: string; body: string; stat
 function thread(id: string, path: string, o: Partial<Omit<FixtureThread, 'id' | 'path' | 'comments'>> & { comments: FixtureComment[] }): FixtureThread {
   return {
     id, path, subjectType: 'LINE', line: 1, startLine: null, originalLine: null, isResolved: false, isOutdated: false,
+    diffSide: 'RIGHT', startDiffSide: null,
     viewerCanResolve: true, viewerCanUnresolve: true, viewerCanReply: true, ...o,
   };
 }

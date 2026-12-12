@@ -11,6 +11,7 @@ const access: WriteAccess = { viewerCanEditFiles: true, viewerCanPush: true, app
 const f = (path: string): PrFile => ({ path, previousPath: null, status: 'modified', patch: '', blobSha: 'c'.repeat(40), binary: false });
 const thread = (id: string, path: string, comments: number): Thread => ({
   id, path, subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
+  diffSide: 'RIGHT', startDiffSide: null,
   viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
   comments: Array.from({ length: comments }, (_, i) => ({
     id: `${id}-${i}`, author: null, association: 'NONE', body: '', bodyHtml: '', createdAt: '', updatedAt: '', state: 'SUBMITTED' as const, editor: null,

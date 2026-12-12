@@ -143,6 +143,7 @@ export function createMockGitHub(): MockGitHub {
         const t: FixtureThread = {
           id: nextId('PRRT'), path: String(v['path']), subjectType: file ? 'FILE' : 'LINE', line: file ? null : line,
           startLine: typeof v['startLine'] === 'number' ? v['startLine'] : null, originalLine: file ? null : line,
+          diffSide: 'RIGHT', startDiffSide: v['startSide'] === 'RIGHT' ? 'RIGHT' : null,
           isResolved: false, isOutdated: false, viewerCanResolve: true, viewerCanUnresolve: true, viewerCanReply: true, comments: [c],
         };
         p.threads.push(t);
