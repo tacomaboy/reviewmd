@@ -95,8 +95,20 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
   // payload closed its scope (a `}` breakout) or reached the diagram's siblings, even when no element it matches exists.
   escapingSelectors: (() => {
     const out: string[] = [];
-    // Libraries Mermaid loads add these selectors to the frame's head themselves; a payload cannot.
-    const LIBRARY_SELECTORS = ['.__________cytoscape_container']; // cytoscape adds it for the architecture diagram
+    // CSS whitespace only. JS `\s` also matches U+00A0 and other Unicode spaces, which CSS allows inside a name.
+    const SPACE = /[ \t\n\r\f]/;
+    const isSpace = (c: string | undefined): boolean => c !== undefined && SPACE.test(c);
+    const trimSpace = (text: string): string => text.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, '');
+    // The one rule a library adds itself: cytoscape (the architecture diagram's layout library) puts
+    // `<style>.__________cytoscape_container { position: relative; }</style>` first in the frame's head. It is exempt only
+    // in a head sheet, with that exact selector and `position: relative` as its only declaration.
+    const isCytoscapeRule = (rule: CSSStyleRule, inHead: boolean): boolean =>
+      inHead
+      && rule.selectorText === '.__________cytoscape_container'
+      && rule.style.length === 1
+      && rule.style.getPropertyValue('position') === 'relative'
+      && rule.style.getPropertyPriority('position') === ''
+      && rule.cssRules.length === 0;
     // At a backslash: 1-6 hex digits plus one optional whitespace character, or else the next character, is part of the
     // name. Returns the index of the last character consumed.
     const skipEscape = (text: string, at: number): number => {
@@ -105,7 +117,7 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
       if (!/[0-9a-fA-F]/.test(text[j]!)) return j;
       let digits = 0;
       while (j < text.length && digits < 6 && /[0-9a-fA-F]/.test(text[j]!)) { j++; digits++; }
-      if (j < text.length && /\s/.test(text[j]!)) j++;
+      if (j < text.length && isSpace(text[j])) j++;
       return j - 1;
     };
     const split = (text: string): string[] => {
@@ -123,10 +135,10 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
         else if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
       }
       parts.push(text.slice(start));
-      return parts.map((part) => part.trim()).filter(Boolean);
+      return parts.map(trimSpace).filter(Boolean);
     };
     const escapes = (selector: string): boolean => {
-      const head = /^#rmd-diagram(?=$|[\s>.:[#])/.exec(selector);
+      const head = /^#rmd-diagram(?=$|[ \t\n\r\f>.:[#])/.exec(selector);
       if (!head) return true;
       // The first combinator after the leading compound, at bracket depth 0.
       let depth = 0;
@@ -139,31 +151,33 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
         if (c === '"' || c === "'") quote = c;
         else if (c === '(' || c === '[') depth++;
         else if (c === ')' || c === ']') depth--;
-        else if (depth === 0 && (c === '>' || c === '+' || c === '~' || /\s/.test(c))) break;
+        else if (depth === 0 && (c === '>' || c === '+' || c === '~' || isSpace(c))) break;
       }
-      while (i < selector.length && /\s/.test(selector[i]!)) i++;
+      while (i < selector.length && isSpace(selector[i])) i++;
       return selector[i] === '+' || selector[i] === '~';
     };
-    const walk = (rules: CSSRuleList, nested: boolean): void => {
+    const walk = (rules: CSSRuleList, nested: boolean, inHead: boolean): void => {
       for (const rule of Array.from(rules)) {
         if (rule instanceof CSSImportRule) {
           out.push(`@import ${rule.href}`);
         } else if (rule instanceof CSSStyleRule) {
+          if (!nested && isCytoscapeRule(rule, inHead)) continue;
           for (const selector of split(rule.selectorText)) {
-            if (LIBRARY_SELECTORS.includes(selector)) continue;
             if (nested || escapes(selector)) out.push(selector);
           }
-          walk(rule.cssRules, true);
+          walk(rule.cssRules, true, inHead);
         } else if (rule instanceof CSSKeyframesRule || rule instanceof CSSFontFaceRule) {
           continue;
         } else if ('cssRules' in rule) {
-          walk((rule as CSSGroupingRule).cssRules, nested); // @media, @supports, @layer, @container
+          walk((rule as CSSGroupingRule).cssRules, nested, inHead); // @media, @supports, @layer, @container
         }
       }
     };
-    // Every sheet: in the head, in the body, and adopted. Only the exact library selectors above are exempt.
+    // Every sheet: in the head, in the body, and adopted. Only cytoscape's own head rule above is exempt.
     for (const sheet of [...Array.from(document.styleSheets), ...document.adoptedStyleSheets]) {
-      try { walk(sheet.cssRules, false); } catch { /* a sheet that cannot be read has no rules to check */ }
+      const owner = sheet.ownerNode;
+      const inHead = owner !== null && document.head.contains(owner);
+      try { walk(sheet.cssRules, false, inHead); } catch { /* a sheet that cannot be read has no rules to check */ }
     }
     return out;
   })(),
@@ -506,11 +520,27 @@ test.describe('Mermaid in the built app', () => {
           'html { outline-color: inherit }',
           '#rmd-diagram + p { outline-color: inherit }',
           '#rmd-diagram { .z { outline-color: inherit } }',
+          // A nested rule whose own selector passes the flat scope check: only the nesting clause can flag it.
+          '#rmd-diagram { #rmd-diagram .n { outline-color: inherit } }',
           '@media all { html { outline-color: inherit } }',
           '#rmd-diagram .a\\(, b { outline-color: inherit }',
           '#rmd-diagram.\\31 23 ~ i { outline-color: inherit }',
+          // A no-break space is part of the class name in CSS, so it must not end the leading compound early.
+          '#rmd-diagram.a b ~ s { outline-color: inherit }',
+          // cytoscape's selector is exempt only in its own head rule, never in a body sheet.
+          '.__________cytoscape_container { outline-color: inherit }',
         ].join('\n');
         document.body.append(style);
+        // A head sheet: an @import (the sandbox CSP refuses to load it) and a rule outside the scope.
+        const headStyle = document.createElement('style');
+        headStyle.id = 'rmd-control-head-style';
+        headStyle.textContent = '@import url("rmd-control-import.css");\nhtml { outline-color: inherit }';
+        document.head.append(headStyle);
+        // An adopted sheet.
+        const adopted = new CSSStyleSheet();
+        adopted.replaceSync('body { outline-color: inherit }');
+        (window as unknown as { rmdControlSheet?: CSSStyleSheet }).rmdControlSheet = adopted;
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, adopted];
       });
       let controlFired: string[] = [];
       try {
@@ -521,14 +551,25 @@ test.describe('Mermaid in the built app', () => {
           delete (Object.prototype as unknown as Record<string, unknown>)['rmdControl'];
           document.body.style.backgroundColor = '';
           document.getElementById('rmd-control-style')?.remove();
+          document.getElementById('rmd-control-head-style')?.remove();
+          const holder = window as unknown as { rmdControlSheet?: CSSStyleSheet };
+          document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== holder.rmdControlSheet);
+          delete holder.rmdControlSheet;
         });
       }
+      const selectorLines = controlFired.filter((line) => line.startsWith('selector '));
       expect(controlFired).toEqual(expect.arrayContaining([
         'rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)', 'selector #rmd-diagram + p', 'selector b',
+        'selector body', 'selector .__________cytoscape_container',
       ]));
-      expect(controlFired.filter((line) => line === 'selector html').length).toBeGreaterThanOrEqual(2);
-      expect(controlFired.some((line) => line.startsWith('selector ') && line.endsWith('.z'))).toBe(true);
-      expect(controlFired.some((line) => line.startsWith('selector ') && line.endsWith('~ i'))).toBe(true);
+      // Plain `html` in the body sheet, inside @media, and in the head sheet.
+      expect(selectorLines.filter((line) => line === 'selector html').length).toBeGreaterThanOrEqual(3);
+      // `fired()` reports every walker entry as `selector <text>`, the @import one included.
+      expect(controlFired.some((line) => line.startsWith('selector @import ') && line.endsWith('rmd-control-import.css'))).toBe(true);
+      expect(selectorLines.some((line) => line.endsWith('.z'))).toBe(true);
+      expect(selectorLines.some((line) => line.endsWith('.n'))).toBe(true);
+      expect(selectorLines.some((line) => line.endsWith('~ i'))).toBe(true);
+      expect(selectorLines.some((line) => line.endsWith('~ s'))).toBe(true);
       expect(controlFired.some((line) => line.includes('.a\\('))).toBe(false);
       const stall = await page.evaluate(() => {
         const monitor = (window as unknown as StallWindow).mermaidStall;
@@ -564,7 +605,10 @@ test.describe('Mermaid in the built app', () => {
       // /sandbox/). Any other violation, and every violation in the app document, fails. Console lines are not checked here for the same reason.
       const sandboxImageRefusal = (line: string) =>
         line.startsWith(`frame img-src ${E2E_APP_ORIGIN}/sandbox/`) || line.startsWith('frame img-src https://example.invalid/');
-      expect(seen.enforced.filter((line) => !sandboxImageRefusal(line))).toEqual([]);
+      // The positive control's own head @import, which the sandbox CSP refuses to load (`style-src 'unsafe-inline'`).
+      const controlImportRefusal = (line: string) =>
+        line.startsWith('frame style-src') && line.includes(`${E2E_APP_ORIGIN}/sandbox/rmd-control-import.css`);
+      expect(seen.enforced.filter((line) => !sandboxImageRefusal(line) && !controlImportRefusal(line))).toEqual([]);
       expect(seen.reportOnly).toEqual([]);
       expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
     } finally {
@@ -801,7 +845,43 @@ test.describe('Mermaid in the built app', () => {
     expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
   });
 
+  // F4 round 4: drawing paths that only read dates (tick drawing, `axisFormat`) or make one long parse call. Date reads
+  // are checkpoints now, and a date value over 200 characters is refused.
+  test('gantt drawing paths that touch no date setter show their source quickly', async ({ browser }, testInfo) => {
+    test.setTimeout(90_000);
+    const sources = [
+      // About 36,500 real ticks (one a day), each drawn and labelled with Date reads only.
+      'gantt\n  dateFormat YYYY-MM-DD\n  tickInterval 100000hour\n  section s\n  t :a1, 2000-01-01, 2100-01-01',
+      // A 4,000 character axisFormat, expanded with Date getters for every tick.
+      `gantt\n  dateFormat YYYY-MM-DD\n  tickInterval 1day\n  axisFormat ${'%Y'.repeat(2000)}\n  section s\n  t :a1, 2000-01-01, 2027-01-01`,
+      // One parse call on a 40,000 character date value.
+      `gantt\n  dateFormat MMM\n  section s\n  t :a1, ${'J'.repeat(40_000)}, 1d`,
+    ];
+    const file = await fileLink(sources.map(fence).join('\n'));
+    await startStallMonitor(page);
+    await file.click();
+    const diagrams = page.locator(DIAGRAM);
+    await expect(diagrams).toHaveCount(sources.length);
+    for (let i = 0; i < sources.length; i++) {
+      await diagrams.nth(i).scrollIntoViewIfNeeded();
+      await expect(diagrams.nth(i).locator('pre code')).toHaveText(sources[i]!, { timeout: 3_000 });
+      await expect(diagrams.nth(i).locator('iframe')).toHaveCount(0);
+    }
+    await page.waitForTimeout(1000);
+    const stall = await page.evaluate(() => {
+      const monitor = (window as unknown as StallWindow).mermaidStall;
+      const result = monitor.read();
+      monitor.stop();
+      return result;
+    });
+    await report(testInfo, 'Mermaid gantt date reads', { chromium: browser.version(), ...stall });
+    expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
+  });
+
   // Four frames draw at once. Three runaway charts must not use up the ordinary chart's budget: only date work is charged.
+  // In Chromium a frame's whole render runs as one task (Mermaid's awaits are microtasks), so no other frame's work lands
+  // between `arm()` and the first date call: this is a smoke test. The unit test "time from arm to the first call is not
+  // charged" (sandbox/date-budget.test.ts) pins that rule.
   test('an ordinary gantt chart still draws beside three runaway charts', async ({ browser }, testInfo) => {
     test.setTimeout(90_000);
     const runaways = [
