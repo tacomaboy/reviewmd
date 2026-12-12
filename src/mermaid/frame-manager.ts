@@ -1,0 +1,153 @@
+import type { MermaidRenderer } from '../doc/renderer/nodes/mermaid';
+
+const MAX_IN_FLIGHT = 4;
+const MAX_SOURCE_CHARS = 50_000;
+const MAX_HEIGHT = 10_000;
+
+type FrameResult = 'rendered' | 'error' | 'timeout';
+type RenderJob = {
+  host: HTMLElement;
+  source: string;
+  theme: 'light' | 'dark';
+  resolve: (result: FrameResult) => void;
+};
+
+/** The only successful reply shape has three fixed keys and finite numbers, well under 1 KB. */
+function replyHeight(reply: unknown, id: number): number | null {
+  if (typeof reply !== 'object' || reply === null || Object.getPrototypeOf(reply) !== Object.prototype) return null;
+  const data = reply as Record<string, unknown>;
+  if (data.id !== id || data.type !== 'rendered' || typeof data.height !== 'number' || !Number.isFinite(data.height)) return null;
+  // Reject extra fields without walking or serializing their contents. An error reply always fails the render.
+  for (const key in data) if (key !== 'id' && key !== 'type' && key !== 'height') return null;
+  return Math.min(MAX_HEIGHT, Math.max(1, Math.ceil(data.height)));
+}
+
+/** One manager per document. The app communicates with each opaque-origin frame only over its own port. */
+export class MermaidFrames implements MermaidRenderer {
+  private readonly observed = new Map<Element, RenderJob>();
+  private readonly waiting: RenderJob[] = [];
+  private readonly cancelFrames = new Set<() => void>();
+  private observer: IntersectionObserver | null = null;
+  private disposed = false;
+  private count = 0;
+  private active = 0;
+
+  constructor(private readonly o: { sandboxUrl: string; maxDiagrams: number; timeoutMs: number }) {}
+
+  render(host: HTMLElement, source: string, theme: 'light' | 'dark', options?: { force?: boolean }): Promise<FrameResult | 'over_limit'> {
+    if (this.disposed || this.observed.has(host)) return Promise.resolve('error');
+    if (!options?.force) {
+      if (this.count >= this.o.maxDiagrams) return Promise.resolve('over_limit');
+      this.count++;
+    }
+    if (source.length > MAX_SOURCE_CHARS) return Promise.resolve('error');
+
+    return new Promise((resolve) => {
+      this.observed.set(host, { host, source, theme, resolve });
+      if (typeof IntersectionObserver === 'undefined') {
+        queueMicrotask(() => { this.enqueue(host); this.drain(); });
+        return;
+      }
+      this.observer ??= new IntersectionObserver((entries) => {
+        for (const entry of entries) if (entry.isIntersecting) this.enqueue(entry.target);
+        this.drain();
+      }, { rootMargin: '600px 0px' });
+      this.observer.observe(host);
+    });
+  }
+
+  private enqueue(host: Element): void {
+    const job = this.observed.get(host);
+    if (job === undefined) return;
+    this.observed.delete(host);
+    this.observer?.unobserve(host);
+    this.waiting.push(job);
+  }
+
+  private drain(): void {
+    while (!this.disposed && this.active < MAX_IN_FLIGHT) {
+      const job = this.waiting.shift();
+      if (job === undefined) return;
+      this.start(job);
+    }
+  }
+
+  private start(job: RenderJob): void {
+    // Each private port serves exactly one render, so the pending ID can be the same on distinct ports.
+    const id = 1;
+    const frame = job.host.ownerDocument.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('inert', '');
+    frame.tabIndex = -1;
+    frame.title = 'Diagram';
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.style.width = '100%';
+    frame.style.border = '0';
+    frame.src = this.o.sandboxUrl;
+
+    let pending = true;
+    let loaded = false;
+    let port: MessagePort | undefined;
+    const remove = () => {
+      frame.removeEventListener('load', load);
+      frame.remove();
+      this.cancelFrames.delete(cancel);
+    };
+    const finish = (result: FrameResult) => {
+      if (!pending) return;
+      pending = false;
+      clearTimeout(timer);
+      if (port !== undefined) {
+        port.onmessage = null;
+        port.onmessageerror = null;
+        port.close();
+      }
+      if (result !== 'rendered') remove();
+      this.active--;
+      job.resolve(result);
+      this.drain();
+    };
+    const cancel = () => { if (pending) finish('error'); else remove(); };
+    const load = () => {
+      if (loaded) { cancel(); return; }
+      loaded = true;
+      const target = frame.contentWindow;
+      if (target === null) { finish('error'); return; }
+      let peer: MessagePort | undefined;
+      try {
+        const channel = new MessageChannel();
+        port = channel.port1;
+        peer = channel.port2;
+        port.onmessage = (event: MessageEvent<unknown>) => {
+          const height = replyHeight(event.data, id);
+          if (height === null) { finish('error'); return; }
+          frame.height = String(height);
+          finish('rendered');
+        };
+        port.onmessageerror = () => finish('error');
+        target.postMessage({ type: 'rmd-mermaid-port', v: 1 }, '*', [peer]);
+        port.postMessage({ id, type: 'render', source: job.source, theme: job.theme });
+      } catch {
+        peer?.close();
+        finish('error');
+      }
+    };
+
+    this.active++;
+    this.cancelFrames.add(cancel);
+    const timer = setTimeout(() => finish('timeout'), this.o.timeoutMs);
+    frame.addEventListener('load', load);
+    job.host.append(frame);
+  }
+
+  disposeAll(): void {
+    this.disposed = true;
+    this.observer?.disconnect();
+    this.observer = null;
+    for (const job of this.observed.values()) job.resolve('error');
+    this.observed.clear();
+    for (const job of this.waiting) job.resolve('error');
+    this.waiting.length = 0;
+    for (const cancel of this.cancelFrames) cancel();
+  }
+}

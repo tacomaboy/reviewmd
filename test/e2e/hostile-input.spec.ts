@@ -130,7 +130,8 @@ const INPUTS = {
   '120,000 "#" headings': () => times('#\n', 120_000),
   // R111: right at the drawn-element budget (50,000), heaviest kinds first, and one over
   'at budget: 7,142 math chips': () => times('$$\na\n$$\n\n', 7_142),
-  'at budget: 7,142 Mermaid fences': () => times(fence('mermaid', 'a'), 7_142),
+  'at budget: 5,566 Mermaid fences': () => times(fence('mermaid', 'a'), 5_566),
+  'over budget: 5,567 Mermaid fences': () => times(fence('mermaid', 'a'), 5_567),
   'at budget: 5,555 raw HTML chips': () => times('<br>\n\n', 5_555),
   'at budget: 2,700 previewed raw HTML blocks': () => times('<div><b>x</b> y</div>\n\n', 2_700),
   'at budget: 12,499 highlighted js fences': () => times(fence('js', '1'), 12_499),
@@ -198,7 +199,7 @@ const INPUTS = {
   'a 400 KB single-line CJK fence': () => '# Notes\n\n```\n' + times('一 ', 100_000) + '\n```\n',
   'a 750-cell colspan table': () => colspanTable(750),
   'an 850-cell colspan table': () => colspanTable(850),
-  'links, a heading far below, a diagram and a math chip': () => '[Jump to the end](#the-end)\n\n' + times('filler paragraph\n\n', 300) + fence('mermaid', 'graph TD') + '\n$$\nE = mc^2\n$$\n\n## The end\n\nLast words.\n',
+  'links, a heading far below, a diagram and a math chip': () => '[Jump to the end](#the-end)\n\n' + times('filler paragraph\n\n', 300) + fence('mermaid', 'not a Mermaid diagram') + '\n$$\nE = mc^2\n$$\n\n## The end\n\nLast words.\n',
   // R116: link resolution and the sent document
   'one 8 KB relative path used 16,000 times': () => `[r]: ${LONG_PATH}\n\n` + times('[r] ', 16_000) + '\n',
   'two 8 KB relative paths used 24,800 times': () => `[r]: ${LONG_PATH}\n[s]: ${LONG_PATH}2\n\n` + times('[x][r][x][s]', 12_400) + '\n',
@@ -568,7 +569,7 @@ for (const [name, want] of [
 // R111: the heaviest kinds right at the budget draw in under 1,000 ms (long task and long animation frame); one over is the notice.
 for (const [name, selector, count] of [
   ['at budget: 7,142 math chips', '[data-node="math_block"]', 7_142],
-  ['at budget: 7,142 Mermaid fences', '[data-node="mermaid"]', 7_142],
+  ['at budget: 5,566 Mermaid fences', '[data-node="mermaid"]', 5_566],
   ['at budget: 5,555 raw HTML chips', '[data-node="html_block"]', 5_555],
   ['at budget: 2,700 previewed raw HTML blocks', '[data-node="html_block"]', 2_700],
   ['at budget: 12,499 highlighted js fences', 'pre code span[class^="hljs-"]', 12_499],
@@ -583,7 +584,7 @@ for (const [name, selector, count] of [
   });
 }
 
-for (const name of ['over budget: 7,143 math chips', 'over budget: 25,000 "#" headings'] as const) {
+for (const name of ['over budget: 7,143 math chips', 'over budget: 5,567 Mermaid fences', 'over budget: 25,000 "#" headings'] as const) {
   test(`R111: ${name} → notice`, async () => {
     expect(await open(name)).toBe('notice');
     await nothingBlocked();
@@ -1002,7 +1003,7 @@ test('R115: after the one attach, a fragment link scrolls to its heading, the di
   await page.locator('[data-role="doc-body"] [data-fragment="the-end"]').click();
   await expect(heading).toBeInViewport();
   expect(await record(name, 'fragment link scroll')).toBeLessThan(LIMIT_MS);
-  await expect(page.locator('[data-role="mermaid-fallback"] pre code')).toHaveText('graph TD');
+  await expect(page.locator('[data-role="mermaid-fallback"] pre code')).toHaveText('not a Mermaid diagram');
   await expect(page.locator('[data-node="math_block"] pre code')).toContainText('E = mc^2');
   expect(page.url()).toContain('file=docs%2Fspec.md'); // the click scrolled; it did not navigate
   // focus and selection still work in the attached editor

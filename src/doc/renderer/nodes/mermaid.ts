@@ -1,12 +1,12 @@
 import type { NodeViewConstructor } from '@milkdown/kit/prose/view';
 import { sourceBlock } from './chip';
 
-/** Draws a diagram into `host`. Implemented by the sandboxed frames (Task 18); until then the app passes a stub that answers 'error'. */
+/** Draws a diagram into `host` using a sandboxed frame. */
 export type MermaidRenderer = {
-  render(host: HTMLElement, source: string, theme: 'light' | 'dark'): Promise<'rendered' | 'error' | 'over_limit' | 'timeout'>;
+  render(host: HTMLElement, source: string, theme: 'light' | 'dark', options?: { force?: boolean }): Promise<'rendered' | 'error' | 'over_limit' | 'timeout'>;
 };
 
-/** The renderer until the sandboxed frames exist: every diagram shows as its source. */
+/** Shows every diagram as source. */
 export const noMermaid: MermaidRenderer = { render: async () => 'error' };
 
 const NOTES: Record<'error' | 'over_limit' | 'timeout', string> = {
@@ -37,24 +37,39 @@ export function mermaidView(o: { mermaid: MermaidRenderer; theme: 'light' | 'dar
     let gone = false;
     const fallback = (why: keyof typeof NOTES) => {
       if (gone) return;
-      status.remove();
       host.replaceChildren();
       const box = document.createElement('div');
       box.setAttribute('data-role', 'mermaid-fallback');
       const note = document.createElement('p');
       note.className = 'muted';
       note.textContent = NOTES[why];
-      box.append(note, sourceBlock(source));
+      box.append(note);
+      if (why === 'over_limit') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Draw this diagram';
+        button.addEventListener('click', () => {
+          if (gone) return;
+          dom.replaceChildren(host, status);
+          void draw(true);
+        }, { once: true });
+        box.append(button);
+      }
+      box.append(sourceBlock(source));
       dom.replaceChildren(box);
     };
-    (o.attached ?? Promise.resolve()).then(() => (gone ? 'error' : o.mermaid.render(host, source, o.theme))).then(
-      (result) => {
+    const draw = async (force = false) => {
+      if (gone) return;
+      try {
+        const result = force ? await o.mermaid.render(host, source, o.theme, { force: true }) : await o.mermaid.render(host, source, o.theme);
         if (gone) return;
         if (result === 'rendered') status.remove();
         else fallback(result);
-      },
-      () => fallback('error'),
-    );
+      } catch {
+        fallback('error');
+      }
+    };
+    void (o.attached ?? Promise.resolve()).then(() => draw());
     return { dom, stopEvent: () => true, ignoreMutation: () => true, destroy: () => { gone = true; } };
   };
 }

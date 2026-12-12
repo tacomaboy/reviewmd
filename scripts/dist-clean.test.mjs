@@ -1,17 +1,28 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 
 // The mock GitHub is test-only. If any of these strings reaches a build, something imported it.
 const FORBIDDEN = ['mock-github', 'localhost:5199', 'octo-e2e'];
 const DIST = fileURLToPath(new URL('../dist', import.meta.url));
+const CLIENT = join(DIST, 'client');
+const SANDBOX = join(CLIENT, 'sandbox');
+const MERMAID_BUNDLE = join(SANDBOX, 'mermaid-sandbox.js');
 
 function* files(dir) {
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
     if (statSync(p).isDirectory()) yield* files(p);
     else yield p;
+  }
+}
+
+function* appScripts() {
+  for (const root of [CLIENT, join(DIST, 'vault')]) {
+    for (const f of files(root)) {
+      if (/\.m?js$/.test(f) && !f.startsWith(SANDBOX + sep)) yield f;
+    }
   }
 }
 
@@ -28,15 +39,34 @@ describe('dist/ holds no mock GitHub', () => {
   });
 });
 
-// R88: katex is only used by micromark-extension-math's HTML extension, which Review-MD does not ship.
-describe('dist/ holds no katex', () => {
+// R88: the Markdown renderer omits micromark-extension-math's HTML extension. Mermaid bundles KaTeX in the sandbox.
+describe('dist/ holds no katex outside the Mermaid sandbox bundle', () => {
   const built = existsSync(DIST);
-  distTest(built)('no file in dist/ mentions katex', () => {
+  distTest(built)('only the sandbox bundle may mention katex', () => {
     const hits = [];
     for (const f of files(DIST)) {
-      if (/katex/i.test(readFileSync(f, 'utf8'))) hits.push(f);
+      if (f !== MERMAID_BUNDLE && /katex/i.test(readFileSync(f, 'utf8'))) hits.push(f);
     }
     expect(hits).toEqual([]);
+  });
+});
+
+describe('dist/ holds Mermaid only in the sandbox bundle', () => {
+  const built = existsSync(DIST);
+  const markers = /getRegisteredDiagramsMetadata|suppressErrorRendering/;
+  distTest(built)('Mermaid code stays out of the app, Worker and vault bundles', () => {
+    const hits = [];
+    for (const f of files(DIST)) {
+      if (f !== MERMAID_BUNDLE && markers.test(readFileSync(f, 'utf8'))) hits.push(f);
+    }
+    expect(hits).toEqual([]);
+    expect(readFileSync(MERMAID_BUNDLE, 'utf8')).toMatch(markers);
+  });
+
+  // Mermaid's bundled dependencies may reference Worker constructors, including blob Worker code. The opaque
+  // sandbox and its CSP block their use (write-headers.test.mjs). Ship no separate Worker script or other JS here.
+  distTest(built)('the sandbox ships only the Mermaid bundle as JavaScript', () => {
+    expect([...files(SANDBOX)].filter((f) => /\.m?js$/.test(f))).toEqual([MERMAID_BUNDLE]);
   });
 });
 
@@ -120,7 +150,7 @@ export function workerSites(js) {
 
 /**
  * ci-lazy-e2e #1: every mention of the Worker or SharedWorker constructor's name, as code or in a string (`self["Worker"]`),
- * however it is used: an alias in any position (destructuring, `extends`, an array) is a mention too. The build must
+ * however it is used: an alias in any position (destructuring, `extends`, an array) is a mention too. The app and vault must
  * have exactly one, the parse Worker's construction.
  */
 export function workerTokens(js) {
@@ -303,21 +333,21 @@ describe('dist/ ships the parse Worker as an /assets/ module', () => {
     const view = names.filter((n) => /^DocumentView-.*\.js$/.test(n)).map((n) => readFileSync(join(assets, n), 'utf8')).join('\n');
     expect(view).toContain(worker);
     expect(view).toMatch(/type:\s*["'`]module["'`]/);
-    for (const f of files(join(DIST, 'client'))) {
-      if (f.endsWith('.js')) expect(blobWorkers(readFileSync(f, 'utf8')), f).toEqual([]);
+    for (const f of appScripts()) {
+      expect(blobWorkers(readFileSync(f, 'utf8')), f).toEqual([]);
     }
   });
 
-  distTest(built)('N4: the whole build constructs exactly one Worker: the parse Worker, in the document view chunk', () => {
+  distTest(built)('N4: the app and vault construct exactly one Worker: the parse Worker, in the document view chunk', () => {
     const sites = [];
     let tokens = 0;
     let site = '';
-    for (const f of files(join(DIST, 'client'))) {
-      if (!f.endsWith('.js')) continue;
+    for (const f of appScripts()) {
       const js = readFileSync(f, 'utf8');
       for (const s of workerSites(js)) sites.push(`${f.split(/[\\/]/).pop()} ${s.kind}`);
-      tokens += workerTokens(js);
-      if (workerTokens(js) > 0) site = js;
+      const count = workerTokens(js);
+      tokens += count;
+      if (count > 0) site = js;
     }
     expect(sites).toHaveLength(1);
     expect(sites[0]).toMatch(/^DocumentView-[\w-]+\.js new$/);

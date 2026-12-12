@@ -29,9 +29,9 @@ test('spec.md renders under the real policy: headings, table, callout, chips, hi
   await expect(html.locator('[data-role="html-preview"] b')).toHaveText('HTML');
   await expect(html.locator('[data-role="html-preview"] [onclick], [data-role="html-preview"] [class]')).toHaveCount(0);
   await expect(doc.locator('pre code .hljs-keyword').first()).toHaveText('const');
-  // Mermaid is not wired yet: the diagram shows its source with a plain note
-  await expect(doc.locator('[data-role="mermaid-fallback"]')).toContainText("couldn't be drawn");
-  await expect(doc.locator('[data-role="mermaid-fallback"] code')).toContainText('graph TD');
+  await doc.locator('[data-node="mermaid"]').scrollIntoViewIfNeeded();
+  const diagram = doc.frameLocator('[data-role="mermaid-host"] iframe');
+  await expect(diagram.locator('svg')).toContainText('Open PR', { timeout: 10_000 });
 
   // links
   const ext = doc.locator('a', { hasText: 'an outside page' });

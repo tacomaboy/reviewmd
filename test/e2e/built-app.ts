@@ -14,11 +14,19 @@ const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.j
 /** Test server only (never in _headers.template): every CSP the built app is served with also reports here. */
 export const REPORT_PATH = '/__csp-report';
 
-export function builtHeaders(): Record<string, string> {
+export function builtHeaders(pathname = '/'): Record<string, string> {
   const lines = readFileSync(join(CLIENT, '_headers'), 'utf8').split('\n');
   const out: Record<string, string> = {};
-  for (const line of lines.slice(1)) {
-    if (line.trim() === '') break; // the first rule, "/*", ends at the blank line
+  let applies = false;
+  for (const line of lines) {
+    if (line.startsWith('/')) {
+      const path = line.trim();
+      applies = path.endsWith('*') ? pathname.startsWith(path.slice(0, -1)) : pathname === path;
+      continue;
+    }
+    if (!applies) continue;
+    const removal = /^\s+!\s+([A-Za-z-]+)\s*$/.exec(line);
+    if (removal) delete out[removal[1]!.toLowerCase()];
     const m = /^\s+([A-Za-z-]+):\s*(.*)$/.exec(line);
     if (m) out[m[1]!.toLowerCase()] = m[2]!.trim();
   }
@@ -45,6 +53,7 @@ export function reportingHeaders(): Record<string, string> {
 export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes = false } = {}): Promise<Served> {
   const served: Served = { reports: [], requests: [] };
   const headers = reportingHeaders();
+  const sandboxHeaders = builtHeaders('/sandbox/mermaid.html');
   if (enforceTrustedTypes) {
     // Preserve both generated policies and also enforce the Trusted Types directives in this test context.
     expect(headers['content-security-policy-report-only']).toContain("require-trusted-types-for 'script'");
@@ -66,7 +75,8 @@ export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes 
     served.requests.push(pathname);
     let file = join(CLIENT, pathname === '/' ? 'index.html' : pathname);
     if (!file.startsWith(CLIENT) || !existsSync(file)) file = join(CLIENT, 'index.html'); // single-page fallback
-    await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...headers, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
+    const responseHeaders = pathname.startsWith('/sandbox/') ? sandboxHeaders : headers;
+    await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...responseHeaders, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
   });
   return served;
 }

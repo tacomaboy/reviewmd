@@ -4,7 +4,7 @@
 // text nodes) the editor draws for it, and for documents of one kind it is exactly that number.
 import { afterEach, describe, expect, test } from 'vitest';
 import { guarded } from '../test-support/inprocess-worker';
-import { createReviewEditor, type ReviewEditor } from './editor';
+import { createReviewEditor, type MermaidRenderer, type ReviewEditor } from './editor';
 
 const opened: ReviewEditor[] = [];
 afterEach(() => { opened.splice(0).forEach((e) => e.destroy()); document.body.replaceChildren(); });
@@ -17,11 +17,11 @@ function domNodes(root: Node): number {
 }
 
 /** The weight the Worker gave the document (previews included), and what the page drew for it. */
-async function measure(md: string): Promise<{ weight: number; drawn: number }> {
+async function measure(md: string, mermaid: MermaidRenderer = { render: async () => 'error' }): Promise<{ weight: number; drawn: number }> {
   const g = await guarded(md);
   const el = document.createElement('div');
   document.body.append(el);
-  const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: { render: async () => 'error' } });
+  const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid });
   opened.push(ed);
   await new Promise((r) => setTimeout(r, 0)); // Mermaid's fallback is drawn after the renderer answers
   // the document's own element counts too: it is the editor's root
@@ -46,6 +46,7 @@ const KINDS: Array<[string, string]> = [
   ['highlighted fences', fence('js', 'const a = 1; // b').repeat(3)],
   ['math', '$$\na\n$$\n\n'.repeat(3)],
   ['mermaid', fence('mermaid', 'graph TD').repeat(3)],
+  ['empty mermaid', fence('mermaid', '')],
   ['front matter', '---\na: 1\n---\n\ntext\n'],
   ['raw HTML, not previewed', '<div ' + 'a'.repeat(30_000) + '>x</div>\n\n'],
 ];
@@ -68,6 +69,24 @@ describe('R111: weights match what the node views draw', () => {
     const { weight, drawn } = await measure(md);
     expect(weight).toBeGreaterThanOrEqual(drawn);
     expect(weight - drawn).toBeLessThanOrEqual(slack);
+  });
+
+  test('Mermaid fallbacks weigh what they draw, including the button after the cap', async () => {
+    let count = 0;
+    const mermaid: MermaidRenderer = { render: async () => ++count > 50 ? 'over_limit' : 'error' };
+    const { weight, drawn } = await measure(fence('mermaid', 'graph TD').repeat(51), mermaid);
+    expect(weight).toBe(drawn);
+    expect(weight).toBe(1 + 50 * 7 + 9);
+  });
+
+  test('the Mermaid fallback reservation covers the iframe', async () => {
+    const mermaid: MermaidRenderer = { render: async (host) => {
+      const frame = document.createElement('iframe');
+      frame.srcdoc = '';
+      host.append(frame);
+      return 'rendered';
+    } };
+    expect(await measure(fence('mermaid', 'graph TD'), mermaid)).toEqual({ weight: 8, drawn: 4 });
   });
 
   test('a previewed raw HTML block weighs at least what it draws', async () => {

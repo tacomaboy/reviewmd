@@ -194,6 +194,43 @@ describe('vault client', () => {
     await p;
   });
 
+  test('ignores window messages from an opaque-origin Mermaid frame', async () => {
+    const { gw } = await start();
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.srcdoc = '';
+    document.body.append(frame);
+    try {
+      const source = frame.contentWindow;
+      expect(source).not.toBeNull();
+      const onEvent = vi.fn();
+      gw.onEvent(onEvent);
+      const settled = vi.fn();
+      const result = gw.call(REQ).then(settled);
+      await tick();
+      const id = received[0]!.id;
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'null', source, data: { kind: 'event', event: 'unlocked' },
+      }));
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'null', source, data: { id, result: { ok: false, error: { code: 'locked', message: 'Locked' } } },
+      }));
+      await tick();
+      expect(onEvent).not.toHaveBeenCalled();
+      expect(settled).not.toHaveBeenCalled();
+
+      const viewer = { ok: true, data: { login: 'alice', id: 1, avatarUrl: '' } };
+      reply({ kind: 'event', event: 'unlocked' });
+      reply({ id, result: viewer });
+      await result;
+      expect(onEvent).toHaveBeenCalledExactlyOnceWith('unlocked');
+      expect(settled).toHaveBeenCalledExactlyOnceWith(viewer);
+    } finally {
+      frame.remove();
+      gw.dispose();
+    }
+  });
+
   describe('openKeys', () => {
     const open = () => vi.spyOn(window, 'open').mockImplementation(() => null);
     const FEATURES = 'popup,width=520,height=680,noopener,noreferrer';

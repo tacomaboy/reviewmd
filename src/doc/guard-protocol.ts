@@ -39,6 +39,8 @@ export const EXTRAS_TIMEOUT_MS = 2000;
  * what it really draws, highlight spans and previews included) is "too complicated".
  */
 export const DRAW_BUDGET = 50_000;
+/** Per document, before the reader has to ask for another diagram. Shared by the renderer and the draw budget. */
+export const MAX_AUTO_DIAGRAMS = 50;
 /**
  * R120: so is one whose drawn DOM goes more than this many levels below the editor's root (weights.ts counts the levels
  * each node view draws). Measured in Playwright's chrome-headless-shell, the e2e browser, inside the built app's

@@ -21,6 +21,11 @@ export default defineConfig({
       name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
     },
+    // Spike S8 runs in the installed Google Chrome, only on request (RMD_S8=1): a browser channel cannot be set
+    // inside a describe group, and CI has no Chrome. Its tests skip in every other project.
+    ...(process.env.RMD_S8 === '1'
+      ? [{ name: 'chrome-s8', testMatch: /mermaid\.spec\.ts/, grep: /S8/, use: { ...devices['Desktop Chrome'], channel: 'chrome' } }]
+      : []),
   ],
   // Dedicated ports: never reuse a server already running on them, since it may belong to another project.
   webServer: [

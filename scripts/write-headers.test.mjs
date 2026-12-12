@@ -4,6 +4,9 @@ import { renderHeaders } from './write-headers.mjs';
 
 const vars = { APP_ORIGIN: 'https://app.example', VAULT_ORIGIN: 'https://vault.example' };
 const template = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+const sandboxRule = () => renderHeaders(template('../public/_headers.template'), vars)
+  .split(/\r?\n\r?\n/).find((rule) => rule.split(/\r?\n/, 1)[0] === '/sandbox/*')
+  ?.trimEnd().split(/\r?\n/).slice(1).map((line) => line.trim());
 
 describe('renderHeaders', () => {
   test('renders app CSP with frame-src vault origin and script-src /assets/ path', () => {
@@ -12,7 +15,30 @@ describe('renderHeaders', () => {
     expect(out).toContain("frame-src 'self' https://vault.example");
     expect(out).toContain('script-src https://app.example/assets/');
     expect(out).toContain("frame-ancestors 'none'");
-    expect(out).toMatch(/\/sandbox\/\*[\s\S]*! Cross-Origin-Resource-Policy/);
+  });
+
+  test('renders the sandbox CSP and removes the inherited app headers', () => {
+    expect(sandboxRule()).toEqual([
+      '! Content-Security-Policy',
+      '! Content-Security-Policy-Report-Only',
+      '! Cross-Origin-Resource-Policy',
+      "Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src https://app.example/sandbox/; style-src 'unsafe-inline'; img-src data:; font-src https://app.example/sandbox/; connect-src 'none'; frame-ancestors https://app.example",
+    ]);
+  });
+
+  test('the sandbox is opaque and allows no Worker URL it can load', () => {
+    const prefix = 'Content-Security-Policy: ';
+    const csp = sandboxRule()?.find((line) => line.startsWith(prefix))?.slice(prefix.length);
+    const directives = new Map(csp?.split(';').map((directive) => {
+      const [name, ...values] = directive.trim().split(/\s+/);
+      return [name, values];
+    }));
+    expect(directives.get('default-src')).toEqual(["'none'"]);
+    expect(directives.has('worker-src')).toBe(false);
+    expect(directives.has('child-src')).toBe(false);
+    // Workers fall back to script-src. This URL is cross-origin for the opaque frame, and blob: and data: are excluded.
+    expect(directives.get('sandbox')).toEqual(['allow-scripts']);
+    expect(directives.get('script-src')).toEqual([`${vars.APP_ORIGIN}/sandbox/`]);
   });
 
   test('R91/R117: the app policy lets the parse Worker policy (reviewmd-worker) and the sanitizer\'s inert-parse policy (reviewmd-inert) through Trusted Types, and nothing else new', () => {

@@ -28,6 +28,16 @@ describe('R111: the drawn-element budget', () => {
     }
   });
 
+  test('Mermaid reserves a button and its label only after the first 50 diagrams', async () => {
+    const diagram = fence('mermaid', 'a');
+    expect((await checked(diagram.repeat(50))).weight).toBe(1 + 50 * 7);
+    expect((await checked(diagram.repeat(51))).weight).toBe(1 + 50 * 7 + 9);
+    expect((await checked(diagram.repeat(5_566))).weight).toBe(49_995);
+    expect((await checked(diagram.repeat(5_567))).weight).toBeGreaterThan(DRAW_BUDGET);
+    expect((await checked(diagram)).depth).toBe(5);
+    expect(await checked(fence('mermaid', ''))).toMatchObject({ weight: 7, depth: 4 });
+  });
+
   test('a table also weighs its columns (table layout resolves every column): 16,665 columns in one row is over the budget', async () => {
     const wide = (n: number) => '| ' + 'a | '.repeat(n) + '\n|' + ' - |'.repeat(n) + '\n';
     expect((await checked(wide(16_665))).weight).toBeGreaterThan(DRAW_BUDGET);

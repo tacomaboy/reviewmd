@@ -409,6 +409,27 @@ ${deep}
       const fb = el.querySelector('[data-role="mermaid-fallback"]')!;
       expect(fb.querySelector('pre code')?.textContent).toBe('graph TD\n  A --> B');
       expect(fb.textContent).toContain(note);
+      expect(fb.querySelector('button')?.textContent ?? null).toBe(result === 'over_limit' ? 'Draw this diagram' : null);
+    });
+    test('the draw button renders only that diagram with force', async () => {
+      const render = vi.fn<MermaidRenderer['render']>()
+        .mockResolvedValueOnce('over_limit')
+        .mockResolvedValueOnce('over_limit')
+        .mockImplementationOnce(async (host) => {
+          host.setAttribute('data-drawn', '1');
+          return 'rendered';
+        });
+      const { el } = await open(src + src, { mermaid: { render } });
+      const buttons = el.querySelectorAll<HTMLButtonElement>('[data-role="mermaid-fallback"] button');
+      expect(buttons).toHaveLength(2);
+      buttons[1]!.click();
+      await vi.waitFor(() => expect(el.querySelectorAll('[data-role="mermaid-fallback"]')).toHaveLength(1));
+      expect(render).toHaveBeenCalledTimes(3);
+      const [host] = render.mock.calls[2]!;
+      expect(render).toHaveBeenLastCalledWith(host, 'graph TD\n  A --> B', 'light', { force: true });
+      const diagrams = el.querySelectorAll('[data-node="mermaid"]');
+      expect(diagrams[0]!.querySelector('[data-drawn]')).toBeNull();
+      expect(diagrams[1]!.querySelector('[data-drawn]')).toBe(host);
     });
     test('a renderer that throws also falls back to the source', async () => {
       const { el } = await open(src, { mermaid: { render: async () => { throw new Error('boom'); } } });

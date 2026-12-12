@@ -1,6 +1,7 @@
 // What a document costs to draw (R111, R120): pure and linear, shared by the parse Worker (which decides) and the page
-// (which recomputes it on the document it materialized, R116). No imports beyond ProseMirror's types.
+// (which recomputes it on the document it materialized, R116).
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
+import { MAX_AUTO_DIAGRAMS } from './guard-protocol';
 
 /**
  * R111: the DOM nodes (elements and text nodes) each node type's view draws for the node itself; its content is counted
@@ -52,6 +53,7 @@ const isInlineAtom = (node: PmNode) => node.isAtom && !node.isText;
 /** The DOM levels `node` adds below its parent's content, down to its own content or, for a leaf, its deepest node. */
 function levelsOf(node: PmNode): number {
   if (node.isText) return 1 + node.marks.length;
+  if (node.type.name === 'mermaid' && node.attrs.value === '') return LEVELS.mermaid! - 1;
   // R128: highlighting wraps a code block's text in a span, a level the plain block does not draw. Whether a block
   // will be highlighted is decided later (and off this thread), so every block that names a language counts it.
   if (node.type.name === 'code_block' && typeof node.attrs.language === 'string' && node.attrs.language !== '') return LEVELS.code_block! + 1;
@@ -74,6 +76,7 @@ function levelsOf(node: PmNode): number {
 export function drawnWeight(doc: PmNode): { weight: number; depth: number } {
   let weight = 0;
   let depth = 0;
+  let diagrams = 0;
   // [node, the DOM level its children sit at]
   const stack: Array<[PmNode, number]> = [[doc, 1]];
   weight += DRAWN.doc!;
@@ -90,6 +93,12 @@ export function drawnWeight(doc: PmNode): { weight: number; depth: number } {
         return;
       }
       weight += isSoftBreak(node) ? SOFT_BREAK_WEIGHT : (DRAWN[node.type.name] ?? UNKNOWN_WEIGHT);
+      if (node.type.name === 'mermaid') {
+        // The source fallback is larger than the host, iframe and pending note. Its button and label add two nodes
+        // after the automatic draw cap. An empty source draws no text node.
+        if (++diagrams > MAX_AUTO_DIAGRAMS) weight += 2;
+        if (node.attrs.value === '') weight -= 1;
+      }
       if (node.isInline) {
         weight += node.marks.length;
         if (isInlineAtom(node)) {

@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
+import { MermaidFrames } from '../mermaid/frame-manager';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
 import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
@@ -56,6 +57,7 @@ describe('DocumentView', () => {
     expect(guard).toHaveBeenCalledWith('# hi\n', { signal: expect.any(AbortSignal) });
     const o = createEditor.mock.calls[0]![1];
     expect(o).toMatchObject({ doc: { text: '# hi\n', highlight: PLAN }, theme: 'dark', links: { owner: 'acme', repo: 'docs', headOid: OID, path: 'docs/spec.md' } });
+    expect(o.mermaid).toBeInstanceOf(MermaidFrames);
     expect(host.querySelector('[data-role="doc-body"]')).not.toBeNull();
   });
 
@@ -201,6 +203,15 @@ describe('DocumentView', () => {
     await show(gw, { guard: okGuard(), createEditor }, { path: 'b.md' });
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     expect(createEditor.mock.calls.map(([, o]) => [o.doc.text, o.links?.path])).toEqual([['# A\n', 'a.md'], ['# B\n', 'b.md']]);
+    const [first, second] = createEditor.mock.calls.map(([, o]) => o.mermaid);
+    expect(first).toBeInstanceOf(MermaidFrames);
+    expect(second).toBeInstanceOf(MermaidFrames);
+    expect(first).not.toBe(second);
+    const diagram = document.createElement('div');
+    await expect(first!.render(diagram, 'graph TD', 'light')).resolves.toBe('error');
+    await act(async () => root.unmount());
+    await expect(second!.render(diagram, 'graph TD', 'light')).resolves.toBe('error');
+    root = createRoot(host);
   });
 
   test('R112 (protocol #5): switching files or unmounting stops the previous file\'s guard Worker', async () => {

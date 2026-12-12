@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
+import { MermaidFrames } from '../mermaid/frame-manager';
 import './doc.css';
+import { MAX_AUTO_DIAGRAMS } from './guard-protocol';
 import { EXTERNAL_REL, githubFileUrl } from './links';
 import { guardParse, plainSource, type GuardedSource, type GuardedText } from './parse-guard';
 import { putAway } from './put-away';
-import { createReviewEditor, DocumentTooComplex, type MermaidRenderer, noMermaid, type ReviewEditor } from './renderer/editor';
+import { createReviewEditor, DocumentTooComplex, type MermaidRenderer, type ReviewEditor } from './renderer/editor';
 import { SourceView } from './SourceView';
 
 export type DocumentViewProps = {
@@ -13,7 +15,7 @@ export type DocumentViewProps = {
   /** The PR's head commit: the file is read at exactly this commit. */
   headOid: string;
   path: string;
-  /** Draws Mermaid diagrams. Until the sandboxed frames exist, diagrams show as their source. */
+  /** Overrides the sandboxed diagram renderer in tests. */
   mermaid?: MermaidRenderer;
   /** For tests. */
   deps?: { guard?: typeof guardParse; createEditor?: typeof createReviewEditor };
@@ -89,7 +91,6 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   const ready = phase.s === 'ready' && phase.path === path && phase.headOid === headOid ? phase : null;
   const doc = ready?.doc ?? null;
   const source = ready?.source ?? null;
-  const renderer = mermaid ?? noMermaid;
   // R105/R112: the Source view is built the first time it is asked for, then kept (put away, R126) for this guarded file. Each
   // guard answer is a new object, so reopening a file (or another file with the same text) builds nothing until asked.
   const [sourceFor, setSourceFor] = useState<GuardedSource | null>(null);
@@ -106,7 +107,8 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     setDrawFailed(false);
     // Task 17: the editor's image loader fetches through the same gateway (by content hash, or through GitHub's image proxy).
     const images = { gateway, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } };
-    createEditor(el, { doc, theme: themeNow.current, mermaid: renderer, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
+    const frames = new MermaidFrames({ sandboxUrl: '/sandbox/mermaid.html', maxDiagrams: MAX_AUTO_DIAGRAMS, timeoutMs: 10_000 });
+    createEditor(el, { doc, theme: themeNow.current, mermaid: mermaid ?? frames, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
       (e: unknown) => {
         if (!live) return;
@@ -115,9 +117,9 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
         else setDrawFailed(true);
       },
     );
-    return () => { live = false; editor?.destroy(); el.replaceChildren(); };
+    return () => { live = false; frames.disposeAll(); editor?.destroy(); el.replaceChildren(); };
     // `source` belongs to the same guard answer as `doc`
-  }, [doc, renderer, createEditor, gateway, pr.owner, pr.repo, pr.number, headOid, path]);
+  }, [doc, mermaid, createEditor, gateway, pr.owner, pr.repo, pr.number, headOid, path]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
