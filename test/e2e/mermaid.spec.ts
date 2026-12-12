@@ -95,6 +95,19 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
   // payload closed its scope (a `}` breakout) or reached the diagram's siblings, even when no element it matches exists.
   escapingSelectors: (() => {
     const out: string[] = [];
+    // Libraries Mermaid loads add these selectors to the frame's head themselves; a payload cannot.
+    const LIBRARY_SELECTORS = ['.__________cytoscape_container']; // cytoscape adds it for the architecture diagram
+    // At a backslash: 1-6 hex digits plus one optional whitespace character, or else the next character, is part of the
+    // name. Returns the index of the last character consumed.
+    const skipEscape = (text: string, at: number): number => {
+      let j = at + 1;
+      if (j >= text.length) return at;
+      if (!/[0-9a-fA-F]/.test(text[j]!)) return j;
+      let digits = 0;
+      while (j < text.length && digits < 6 && /[0-9a-fA-F]/.test(text[j]!)) { j++; digits++; }
+      if (j < text.length && /\s/.test(text[j]!)) j++;
+      return j - 1;
+    };
     const split = (text: string): string[] => {
       const parts: string[] = [];
       let depth = 0;
@@ -102,7 +115,8 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
       let quote = '';
       for (let i = 0; i < text.length; i++) {
         const c = text[i]!;
-        if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+        if (c === '\\') { i = skipEscape(text, i); continue; }
+        if (quote) { if (c === quote) quote = ''; continue; }
         if (c === '"' || c === "'") quote = c;
         else if (c === '(' || c === '[') depth++;
         else if (c === ')' || c === ']') depth--;
@@ -120,7 +134,8 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
       let i = head[0].length;
       for (; i < selector.length; i++) {
         const c = selector[i]!;
-        if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+        if (c === '\\') { i = skipEscape(selector, i); continue; }
+        if (quote) { if (c === quote) quote = ''; continue; }
         if (c === '"' || c === "'") quote = c;
         else if (c === '(' || c === '[') depth++;
         else if (c === ')' || c === ']') depth--;
@@ -131,8 +146,13 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
     };
     const walk = (rules: CSSRuleList, nested: boolean): void => {
       for (const rule of Array.from(rules)) {
-        if (rule instanceof CSSStyleRule) {
-          for (const selector of split(rule.selectorText)) if (nested || escapes(selector)) out.push(selector);
+        if (rule instanceof CSSImportRule) {
+          out.push(`@import ${rule.href}`);
+        } else if (rule instanceof CSSStyleRule) {
+          for (const selector of split(rule.selectorText)) {
+            if (LIBRARY_SELECTORS.includes(selector)) continue;
+            if (nested || escapes(selector)) out.push(selector);
+          }
           walk(rule.cssRules, true);
         } else if (rule instanceof CSSKeyframesRule || rule instanceof CSSFontFaceRule) {
           continue;
@@ -141,10 +161,8 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
         }
       }
     };
-    // Only sheets in the body: that is where the diagram markup (and anything a payload could add to it) lands. Libraries
-    // Mermaid loads add their own sheets to the head (cytoscape adds `.__________cytoscape_container`); a payload cannot.
-    for (const sheet of Array.from(document.styleSheets)) {
-      if (!(sheet.ownerNode instanceof Node) || !document.body.contains(sheet.ownerNode)) continue;
+    // Every sheet: in the head, in the body, and adopted. Only the exact library selectors above are exempt.
+    for (const sheet of [...Array.from(document.styleSheets), ...document.adoptedStyleSheets]) {
       try { walk(sheet.cssRules, false); } catch { /* a sheet that cannot be read has no rules to check */ }
     }
     return out;
@@ -484,7 +502,14 @@ test.describe('Mermaid in the built app', () => {
         // Rules that leave the diagram's scope: one that does not start with #rmd-diagram, and a sibling combinator.
         const style = document.createElement('style');
         style.id = 'rmd-control-style';
-        style.textContent = 'html { outline-color: inherit } #rmd-diagram + p { outline-color: inherit }';
+        style.textContent = [
+          'html { outline-color: inherit }',
+          '#rmd-diagram + p { outline-color: inherit }',
+          '#rmd-diagram { .z { outline-color: inherit } }',
+          '@media all { html { outline-color: inherit } }',
+          '#rmd-diagram .a\\(, b { outline-color: inherit }',
+          '#rmd-diagram.\\31 23 ~ i { outline-color: inherit }',
+        ].join('\n');
         document.body.append(style);
       });
       let controlFired: string[] = [];
@@ -499,8 +524,12 @@ test.describe('Mermaid in the built app', () => {
         });
       }
       expect(controlFired).toEqual(expect.arrayContaining([
-        'rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)', 'selector html', 'selector #rmd-diagram + p',
+        'rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)', 'selector #rmd-diagram + p', 'selector b',
       ]));
+      expect(controlFired.filter((line) => line === 'selector html').length).toBeGreaterThanOrEqual(2);
+      expect(controlFired.some((line) => line.startsWith('selector ') && line.endsWith('.z'))).toBe(true);
+      expect(controlFired.some((line) => line.startsWith('selector ') && line.endsWith('~ i'))).toBe(true);
+      expect(controlFired.some((line) => line.includes('.a\\('))).toBe(false);
       const stall = await page.evaluate(() => {
         const monitor = (window as unknown as StallWindow).mermaidStall;
         const result = monitor.read();
@@ -729,6 +758,9 @@ test.describe('Mermaid in the built app', () => {
     expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
   });
 
+  const GANTT_LONG_FORMAT = `gantt\n  dateFormat ${'['.repeat(20_000)}\n  excludes 1999-01-01\n  section s\n  t :a1, 2020-01-01, 30d`;
+  const GANTT_TICKS = 'gantt\n  dateFormat YYYY-MM-DD\n  tickInterval 100000hour\n  section s\n  t :a1, 2000-01-01, 3000-01-01';
+
   // The date budget (sandbox/date-budget.ts) caps the work itself, so shapes a text pre-check missed end the same way.
   test('gantt shapes that slipped past the old pre-check all show their source quickly', async ({ browser }, testInfo) => {
     test.setTimeout(90_000);
@@ -741,6 +773,10 @@ test.describe('Mermaid in the built app', () => {
       `gantt\n  dateFormat YYYY\n  excludes 2020\n  section s\n${Array.from({ length: 1000 }, () => '  t :2020, 1d').join('\n')}`,
       // A long date format makes every step several times slower.
       `gantt\n  dateFormat ${'YYYY-MM-DD '.repeat(100).trimEnd()}\n  excludes 1999-01-01\n  section s\n  t :a1, 2020-01-01, 2000000d`,
+      // A 20,000 character format: one call would be quadratic in its length (the format cap refuses it).
+      GANTT_LONG_FORMAT,
+      // D3 steps one hour at a time over a thousand years; every step is a Date setter call, which the budget checkpoints.
+      GANTT_TICKS,
     ];
     // Four charts fill every slot of the frame manager (four draw at once). In a browser that keeps the sandboxed frames
     // in the app's process (Playwright's Chromium does), their date work can run back to back, and must still stay under the bar.
@@ -762,6 +798,46 @@ test.describe('Mermaid in the built app', () => {
       return result;
     });
     await report(testInfo, 'Mermaid gantt bypass shapes', { chromium: browser.version(), ...stall });
+    expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
+  });
+
+  // Four frames draw at once. Three runaway charts must not use up the ordinary chart's budget: only date work is charged.
+  test('an ordinary gantt chart still draws beside three runaway charts', async ({ browser }, testInfo) => {
+    test.setTimeout(90_000);
+    const runaways = [
+      'gantt\n  dateFormat YYYY-MM-DD\n  excludes 1999-01-01\n  section s\n  t :a1, 2020-01-01, 2000000d',
+      GANTT_LONG_FORMAT,
+      GANTT_TICKS,
+    ];
+    const ordinary = [
+      'gantt',
+      '  dateFormat YYYY-MM-DD',
+      '  excludes weekends',
+      '  section s',
+      '  First :a1, 2024-01-01, 3d',
+      '  Second :a2, after a1, 4d',
+      '  Third :a3, after a2, 2d',
+    ].join('\n');
+    const file = await fileLink([...runaways, ordinary].map(fence).join('\n'));
+    await startStallMonitor(page);
+    await file.click();
+    const diagrams = page.locator(DIAGRAM);
+    await expect(diagrams).toHaveCount(4);
+    for (let i = 0; i < runaways.length; i++) {
+      await expect(diagrams.nth(i).locator('pre code')).toHaveText(runaways[i]!, { timeout: 5_000 });
+      await expect(diagrams.nth(i).locator('iframe')).toHaveCount(0);
+    }
+    await diagrams.nth(3).scrollIntoViewIfNeeded();
+    await diagramRendered(diagrams.nth(3));
+    await expect(diagrams.nth(3).locator('pre code')).toHaveCount(0);
+    await page.waitForTimeout(1000);
+    const stall = await page.evaluate(() => {
+      const monitor = (window as unknown as StallWindow).mermaidStall;
+      const result = monitor.read();
+      monitor.stop();
+      return result;
+    });
+    await report(testInfo, 'Mermaid gantt runaway beside ordinary', { chromium: browser.version(), ...stall });
     expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
   });
 

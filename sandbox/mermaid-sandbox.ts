@@ -2,8 +2,13 @@ import { installDateBudget } from './date-budget';
 
 const MAX_SOURCE_CHARS = 50_000;
 /**
- * Up to four frames draw at once, and a browser that keeps sandboxed frames in the app's process runs their work back to
- * back on the app's thread. Four budgets (1,000 ms) stay under the main tab's 1,500 ms bar; ordinary charts take milliseconds.
+ * How much date work one diagram may do. Only date work is charged: the time inside dayjs `add`/`format`/`parse` and `Date`
+ * setters (every step of Mermaid's exclusion loops and D3's tick loops passes through one), plus the short gaps between
+ * those calls. Waits, layout and other frames' work are never charged, so an ordinary chart is not refused for being
+ * drawn on a slow machine or beside heavy diagrams. Format strings over 200 characters are refused, because one call on
+ * them is quadratic and cannot be interrupted. Up to four frames draw at once, and a browser that keeps sandboxed frames
+ * in the app's process runs their work back to back; four budgets (1,000 ms) stay under the main tab's 1,500 ms bar.
+ * Ordinary charts take milliseconds.
  */
 const DATE_BUDGET_MS = 250;
 const budget = installDateBudget(DATE_BUDGET_MS);

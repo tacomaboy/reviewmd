@@ -351,11 +351,30 @@ test('a redraw that succeeds does not call onLost', async () => {
   expect(onLost).not.toHaveBeenCalled();
 });
 
-test('disposeAll with an unloaded host does not call onLost', async () => {
+test('disposeAll during an in-flight redraw does not call onLost', async () => {
   const { onLost, host } = await lostSetup();
   expect(host.querySelector('iframe')).not.toBeNull();
   report(false, host);
   frames.disposeAll();
+  expect(onLost).not.toHaveBeenCalled();
+});
+
+test('disposeAll while the host is unloaded and waiting does not call onLost', async () => {
+  const onLost = vi.fn();
+  await drawn(7);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const result = frames.render(host, SOURCE, 'dark', { onLost });
+  const first = load(host);
+  first.port1.onmessage?.(new MessageEvent('message', { data: { id: first.id, type: 'rendered', height: 60 } }));
+  await expect(result).resolves.toBe('rendered');
+  report(true, host);
+  report(false, host);
+  const next = render();
+  makeVisible(next.host); // takes the slot of the diagram that left the view
+  expect(host.querySelector('iframe')).toBeNull(); // unloaded, and not yet back in view
+  frames.disposeAll();
+  expect(host.querySelector('iframe')).toBeNull();
   expect(onLost).not.toHaveBeenCalled();
 });
 
