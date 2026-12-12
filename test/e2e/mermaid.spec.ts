@@ -519,22 +519,29 @@ test.describe('Mermaid in the built app', () => {
         style.textContent = [
           'html { outline-color: inherit }',
           '#rmd-diagram + p { outline-color: inherit }',
+          // A nested rule with no `&`: the browser reads it back as `& .z`, which the flat scope check flags.
           '#rmd-diagram { .z { outline-color: inherit } }',
-          // A nested rule whose own selector passes the flat scope check: only the nesting clause can flag it.
-          '#rmd-diagram { #rmd-diagram .n { outline-color: inherit } }',
+          // A nested rule whose own selector passes the flat scope check, so only the nesting clause can flag it. The `&`
+          // is written after the start, so the browser keeps the text as written instead of putting `& ` in front.
+          '#rmd-diagram { #rmd-diagram .n & { outline-color: inherit } }',
           '@media all { html { outline-color: inherit } }',
           '#rmd-diagram .a\\(, b { outline-color: inherit }',
           '#rmd-diagram.\\31 23 ~ i { outline-color: inherit }',
           // A no-break space is part of the class name in CSS, so it must not end the leading compound early.
           '#rmd-diagram.a b ~ s { outline-color: inherit }',
-          // cytoscape's selector is exempt only in its own head rule, never in a body sheet.
-          '.__________cytoscape_container { outline-color: inherit }',
+          // cytoscape's exact rule is exempt only in a head sheet, never in a body sheet.
+          '.__________cytoscape_container { position: relative }',
         ].join('\n');
         document.body.append(style);
-        // A head sheet: an @import (the sandbox CSP refuses to load it) and a rule outside the scope.
+        // A head sheet: an @import (the sandbox CSP refuses to load it), a rule outside the scope, and cytoscape's
+        // selector with a declaration cytoscape does not add, which is not exempt even in the head.
         const headStyle = document.createElement('style');
         headStyle.id = 'rmd-control-head-style';
-        headStyle.textContent = '@import url("rmd-control-import.css");\nhtml { outline-color: inherit }';
+        headStyle.textContent = [
+          '@import url("rmd-control-import.css");',
+          'html { outline-color: inherit }',
+          '.__________cytoscape_container { outline-color: inherit }',
+        ].join('\n');
         document.head.append(headStyle);
         // An adopted sheet.
         const adopted = new CSSStyleSheet();
@@ -562,12 +569,15 @@ test.describe('Mermaid in the built app', () => {
         'rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)', 'selector #rmd-diagram + p', 'selector b',
         'selector body', 'selector .__________cytoscape_container',
       ]));
+      // cytoscape's selector: once from the body sheet (exact rule, wrong sheet) and once from the head sheet (right sheet,
+      // wrong declaration). cytoscape's own head rule, where the diagram loads it, is exempt and adds nothing.
+      expect(selectorLines.filter((line) => line === 'selector .__________cytoscape_container')).toHaveLength(2);
       // Plain `html` in the body sheet, inside @media, and in the head sheet.
       expect(selectorLines.filter((line) => line === 'selector html').length).toBeGreaterThanOrEqual(3);
       // `fired()` reports every walker entry as `selector <text>`, the @import one included.
       expect(controlFired.some((line) => line.startsWith('selector @import ') && line.endsWith('rmd-control-import.css'))).toBe(true);
       expect(selectorLines.some((line) => line.endsWith('.z'))).toBe(true);
-      expect(selectorLines.some((line) => line.endsWith('.n'))).toBe(true);
+      expect(selectorLines).toContain('selector #rmd-diagram .n &');
       expect(selectorLines.some((line) => line.endsWith('~ i'))).toBe(true);
       expect(selectorLines.some((line) => line.endsWith('~ s'))).toBe(true);
       expect(controlFired.some((line) => line.includes('.a\\('))).toBe(false);
