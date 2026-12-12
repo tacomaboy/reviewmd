@@ -1,6 +1,8 @@
-// @vitest-environment happy-dom
+// @vitest-environment jsdom
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { describe, expect, test } from 'vitest';
+import { htmlClearance } from '../../guard-work';
+import type { ImageResult, ImageSlots } from '../../images';
 import { createDocParser } from '../schema';
 import { htmlBlockView } from './html-block';
 
@@ -28,5 +30,43 @@ describe('htmlBlockView', () => {
     expect([0, 1, 2].map((i) => previewed(draw(view, doc.child(i))))).toEqual([true, true, false]);
     expect(previewed(draw(view, doc.child(0)))).toBe(true);
     expect(previewed(draw(view, doc.child(2)))).toBe(false);
+  });
+
+  test.each([['source', 'img'], ['img', 'source']] as const)('a failed picture img gets its link when the %s resolves before the %s', async (first, second) => {
+    const doc = (await createDocParser())('<div><picture><source srcset="dark.png"><img src="fallback.png"></picture></div>\n');
+    const callbacks = new Map<string, (result: ImageResult) => void>();
+    const slots: ImageSlots = { watch: (_el, src, apply) => { callbacks.set(src, apply); } };
+    const dom = draw(htmlBlockView(undefined, () => true, undefined, slots), doc.child(0));
+    const href = 'https://example.com/fallback.png';
+    const camo = 'https://camo.githubusercontent.com/dark';
+    const complete = {
+      source: () => callbacks.get('dark.png')!({ kind: 'camo', url: camo }),
+      img: () => callbacks.get('fallback.png')!({ kind: 'placeholder', href }),
+    };
+    complete[first]();
+    complete[second]();
+    expect(dom.querySelector('source')?.getAttribute('srcset')).toBe(camo);
+    expect(dom.querySelector('a > picture')?.parentElement?.getAttribute('href')).toBe(href);
+  });
+
+  test('a preview placeholder gives the link a label and preserves missing and empty alt attributes', async () => {
+    const doc = (await createDocParser())('<div><img src="missing.png"><img src="empty.png" alt=""></div>\n');
+    const slots: ImageSlots = { watch: (_el, src, apply) => { apply({ kind: 'placeholder', href: `https://example.com/${src}` }); } };
+    const dom = draw(htmlBlockView(undefined, () => true, undefined, slots), doc.child(0));
+    const imgs = Array.from(dom.querySelectorAll('a > img'));
+    expect(imgs.map((img) => img.getAttribute('alt'))).toEqual([null, '']);
+    expect(imgs.map((img) => img.parentElement?.getAttribute('aria-label'))).toEqual(['Image not shown', 'Image not shown']);
+  });
+
+  test('the Worker overcounts when sanitizing moves an img into its picture', async () => {
+    const parse = await createDocParser();
+    const plain = parse('<div><picture><img src="logo.png"></picture></div>\n');
+    const nested = parse('<div><picture><form><img src="logo.png"></form></picture></div>\n');
+    const view = htmlBlockView(undefined, () => true);
+    const normal = draw(view, plain.child(0)).querySelector('[data-role="html-preview"]')!;
+    const moved = draw(view, nested.child(0)).querySelector('[data-role="html-preview"]')!;
+    expect(moved.innerHTML).toBe(normal.innerHTML);
+    expect(moved.querySelectorAll('span > picture > img')).toHaveLength(1);
+    expect(htmlClearance(nested).weight - htmlClearance(plain).weight).toBe(2); // the removed form and the unused img wrapper
   });
 });

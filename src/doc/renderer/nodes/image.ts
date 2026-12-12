@@ -33,7 +33,7 @@ export function imageView(slots?: ImageSlots): NodeViewConstructor {
     const label = document.createTextNode(alt === '' ? 'Image' : `Image: ${alt}`);
     dom.append(label);
     const inLink = node.marks.some((m) => m.type.name === 'link');
-    slots?.watch(dom, String(node.attrs.src), (r) => {
+    const stopWatching = slots?.watch(dom, String(node.attrs.src), (r) => {
       if (r.kind !== 'placeholder' && isImageAddress(r.url)) {
         const img = document.createElement('img');
         img.setAttribute('alt', alt);
@@ -46,6 +46,6 @@ export function imageView(slots?: ImageSlots): NodeViewConstructor {
       const href = r.kind === 'placeholder' ? r.href : null;
       if (!inLink && href !== null) setImagePlaceholderLink(dom, href);
     }, { key: node, index: 0 });
-    return { dom, ignoreMutation: () => true };
+    return { dom, ignoreMutation: () => true, destroy: () => stopWatching?.() };
   };
 }

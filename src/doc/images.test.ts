@@ -25,7 +25,10 @@ const le16 = (n: number) => [n & 255, (n >>> 8) & 255];
 const le24 = (n: number) => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255];
 const png = (w: number, h: number) => u8([0x89], 'PNG', [0x0d, 0x0a, 0x1a, 0x0a], be32(13), 'IHDR', be32(w), be32(h), [8, 6, 0, 0, 0], be32(0), be32(0), 'IEND', be32(0));
 const jpeg = (w: number, h: number) => u8([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10], 'JFIF', [0, 1, 1, 0, 0, 1, 0, 1, 0, 0], [0xff, 0xc0, 0x00, 0x11, 0x08], [(h >> 8) & 255, h & 255, (w >> 8) & 255, w & 255], [3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1], [0xff, 0xd9]);
-const gif = (w: number, h: number) => u8('GIF89a', le16(w), le16(h), [0, 0, 0], [0x3b]);
+const gifScreen = (w: number, h: number, flags = 0) => u8('GIF89a', le16(w), le16(h), [flags, 0, 0]);
+const gifFrame = (w: number, h: number, left = 0, top = 0) => u8([0x2c], le16(left), le16(top), le16(w), le16(h), [0]);
+const gif = (w: number, h: number, version = 'GIF89a') => u8(version, le16(w), le16(h), [0x80, 0, 0],
+  [0, 0, 0, 255, 255, 255], [...gifFrame(1, 1)], [2, 2, 0x44, 0x01, 0, 0x3b]);
 const webpX = (w: number, h: number) => u8('RIFF', [30, 0, 0, 0], 'WEBP', 'VP8X', [10, 0, 0, 0], [0, 0, 0, 0], le24(w - 1), le24(h - 1));
 const webpL = (w: number, h: number) => {
   const bits = (w - 1) | ((h - 1) << 14);
@@ -145,7 +148,7 @@ describe('sniffRaster', () => {
     expect(sniffRaster(png(1, 1))).toBe('image/png');
     expect(sniffRaster(jpeg(1, 1))).toBe('image/jpeg');
     expect(sniffRaster(gif(1, 1))).toBe('image/gif');
-    expect(sniffRaster(u8('GIF87a', le16(2), le16(2), [0, 0, 0]))).toBe('image/gif');
+    expect(sniffRaster(gif(2, 2, 'GIF87a'))).toBe('image/gif');
     expect(sniffRaster(webpX(1, 1))).toBe('image/webp');
     expect(sniffRaster(webpL(1, 1))).toBe('image/webp');
     expect(sniffRaster(webpLossy(1, 1))).toBe('image/webp');
@@ -177,6 +180,22 @@ describe('sniffRaster', () => {
     const t0 = performance.now();
     expect(rasterInfo(big)).toBeNull();
     expect(performance.now() - t0).toBeLessThan(500);
+  });
+  test('GIF bounds include the first frame offsets after the global color table and extensions', () => {
+    const bytes = u8([...gifScreen(20, 4, 0x81)], [0x2c, 0x21, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      [0x21, 0xfe, 2, 0x2c, 0x3b, 1, 0x21, 0, 0x21, 0xf9, 4, 0, 0, 0, 0, 0], [...gifFrame(12, 8, 3, 7)], [...gifFrame(300, 300)]);
+    expect(rasterInfo(bytes)).toEqual({ type: 'image/gif', width: 20, height: 15 });
+    expect(rasterInfo(u8([...gifScreen(3, 20)], [...gifFrame(12, 8, 3, 7)]))).toEqual({ type: 'image/gif', width: 15, height: 20 });
+  });
+  test.each([
+    ['no descriptor', u8([...gifScreen(1, 1)], [0x3b])],
+    ['truncated screen', gifScreen(1, 1).slice(0, -1)],
+    ['truncated color table', u8([...gifScreen(1, 1, 0x80)], [0, 0, 0])],
+    ['truncated extension', u8([...gifScreen(1, 1)], [0x21, 0xfe, 4, 0x2c])],
+    ['truncated descriptor', u8([...gifScreen(1, 1)], [...gifFrame(1, 1).slice(0, -1)])],
+    ['zero-width frame', u8([...gifScreen(1, 1)], [...gifFrame(0, 1)])],
+  ])('refuses a GIF with %s', (_, bytes) => {
+    expect(rasterInfo(bytes)).toBeNull();
   });
 });
 
@@ -384,6 +403,20 @@ describe('ImageLoader', () => {
     expect(made).toEqual([]);
     expect((await loader.load('at.png')).kind).toBe('blob');
     expect(types).toEqual(['image/png']);
+    loader.destroy();
+  });
+
+  test('a GIF with a small screen and an over-cap first frame is a placeholder; a normal GIF loads', async () => {
+    const over = u8([...gifScreen(1, 1)], [...gifFrame(8192, 4097)]); // header fixture, without pixel data
+    const g = fakeGateway({
+      'docs/over.gif': { sha: sha(1), bytes: over },
+      'docs/normal.gif': { sha: sha(2), bytes: gif(1, 1) },
+    });
+    const loader = new ImageLoader(g.gw, PR, HEAD, DOC);
+    expect(await loader.load('over.gif')).toEqual({ kind: 'placeholder', href: blobUrl('docs/over.gif') });
+    expect(made).toEqual([]);
+    expect((await loader.load('normal.gif')).kind).toBe('blob');
+    expect(types).toEqual(['image/gif']);
     loader.destroy();
   });
 

@@ -37,9 +37,9 @@ export const SVG_DOC_BUDGET_MS = 1_000;
 export const MAX_PIXELS = 32 * 1024 * 1024;
 
 export type ImageResult = { kind: 'blob' | 'data' | 'camo'; url: string } | { kind: 'placeholder'; href: string | null };
-/** How a view asks for an image: `apply` gets the result once `el` nears the viewport. `slot` identifies the image so a view drawn again counts once. */
+/** A view watches `el` until it nears the viewport and can stop the watch on destroy. A slot counts once across redraws. */
 export type ImageSlots = {
-  watch(el: Element, src: string, apply: (r: ImageResult) => void, slot?: { key: object; index: number }): void;
+  watch(el: Element, src: string, apply: (r: ImageResult) => void, slot?: { key: object; index: number }): (() => void) | void;
 };
 
 const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
@@ -121,10 +121,37 @@ function jpegSize(b: Uint8Array): { width: number; height: number } | null {
   return null;
 }
 
+function gifSize(b: Uint8Array): { width: number; height: number } | null {
+  if (b.length < 13) return null;
+  const flags = b[10]!;
+  let i = 13 + ((flags & 0x80) !== 0 ? 3 * (2 << (flags & 7)) : 0); // skip the global color table
+  let inExtension = false;
+  while (i < b.length) {
+    const code = b[i++]!;
+    if (inExtension) {
+      i += code; // sub-block length, with zero marking the end of the extension
+      inExtension = code !== 0;
+    } else if (code === 0x21) {
+      i++; // extension label
+      inExtension = true;
+    } else if (code === 0x2c && i + 9 <= b.length) {
+      const width = le16(b, i + 4);
+      const height = le16(b, i + 6);
+      if (width === 0 || height === 0) return null;
+      // Chromium can grow the logical screen to cover the first frame's rectangle.
+      return {
+        width: Math.max(le16(b, 6), le16(b, i) + width),
+        height: Math.max(le16(b, 8), le16(b, i + 2) + height),
+      };
+    } else return null; // trailer, truncated descriptor or unrecognized block
+  }
+  return null;
+}
+
 /**
  * The raster type of `bytes` from its magic bytes, with the pixel size read from its header in the same pass (PNG IHDR,
- * GIF logical screen, WebP VP8X/VP8L/VP8 frame header, JPEG SOFn). Null for anything else (SVG, HTML, text), a header
- * cut short, or no pixels. Linear: the JPEG walk steps from segment to segment.
+ * GIF screen and first frame, WebP VP8X/VP8L/VP8 frame header, JPEG SOFn). Null for anything else (SVG, HTML, text), a
+ * header cut short, or no pixels. Linear: the GIF and JPEG walks only advance.
  */
 export function rasterInfo(bytes: Uint8Array): RasterInfo | null {
   const b = bytes;
@@ -133,9 +160,9 @@ export function rasterInfo(bytes: Uint8Array): RasterInfo | null {
   if (b.length >= 24 && PNG_SIG.every((v, k) => b[k] === v) && be32(b, 8) === 13 && ascii(b, 12, 'IHDR')) {
     type = 'image/png';
     size = { width: be32(b, 16), height: be32(b, 20) };
-  } else if (b.length >= 10 && (ascii(b, 0, 'GIF87a') || ascii(b, 0, 'GIF89a'))) {
+  } else if (ascii(b, 0, 'GIF87a') || ascii(b, 0, 'GIF89a')) {
     type = 'image/gif';
-    size = { width: le16(b, 6), height: le16(b, 8) };
+    size = gifSize(b);
   } else if (b.length >= 16 && ascii(b, 0, 'RIFF') && ascii(b, 8, 'WEBP')) {
     type = 'image/webp';
     if (ascii(b, 12, 'VP8X') && b.length >= 30) size = { width: 1 + le24(b, 24), height: 1 + le24(b, 27) };
@@ -274,7 +301,7 @@ export class ImageLoader implements ImageSlots {
   private readonly waiting: Waiter[] = [];
   private svgSpent = 0;
   private observer: IntersectionObserver | null = null;
-  private readonly onVisible = new Map<Element, Array<() => void>>();
+  private readonly onVisible = new Map<Element, Set<() => void>>();
   private readonly slots = new WeakMap<object, Map<number, boolean>>();
 
   constructor(gw: Gateway, pr: PrRef, headOid: string, docPath: string, now: () => number = () => performance.now()) {
@@ -298,7 +325,7 @@ export class ImageLoader implements ImageSlots {
   }
 
   /** One image a view draws: counted now (document order), loaded when `el` nears the viewport, then handed to `apply`. */
-  watch(el: Element, src: string, apply: (r: ImageResult) => void, slot?: { key: object; index: number }): void {
+  watch(el: Element, src: string, apply: (r: ImageResult) => void, slot?: { key: object; index: number }): (() => void) | void {
     if (this.destroyed) return;
     let allowed: boolean | undefined;
     if (slot !== undefined) allowed = this.slots.get(slot.key)?.get(slot.index);
@@ -313,24 +340,39 @@ export class ImageLoader implements ImageSlots {
     }
     if (!allowed) { apply(this.placeholder(src)); return; }
     this.register(src);
-    const run = () => { void this.fetch(src).then((r) => { if (!this.destroyed) apply(r); }); };
+    let watching = true;
+    const run = () => {
+      if (watching) void this.fetch(src).then((r) => { if (watching && !this.destroyed) apply(r); });
+    };
     const IO = (globalThis as { IntersectionObserver?: typeof IntersectionObserver }).IntersectionObserver;
-    if (IO === undefined) { queueMicrotask(run); return; }
-    this.observer ??= new IO((entries) => {
-      for (const e of entries) {
-        if (!e.isIntersecting) continue;
-        const list = this.onVisible.get(e.target);
-        this.onVisible.delete(e.target);
-        this.observer?.unobserve(e.target);
-        for (const f of list ?? []) f();
-      }
-    }, { rootMargin: '600px 0px' });
-    const list = this.onVisible.get(el);
-    if (list !== undefined) list.push(run);
+    if (IO === undefined) queueMicrotask(run);
     else {
-      this.onVisible.set(el, [run]);
-      this.observer.observe(el);
+      this.observer ??= new IO((entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const watchers = this.onVisible.get(e.target);
+          if (watchers === undefined) continue;
+          this.onVisible.delete(e.target);
+          this.observer?.unobserve(e.target);
+          for (const f of watchers) f();
+        }
+      }, { rootMargin: '600px 0px' });
+      const watchers = this.onVisible.get(el);
+      if (watchers !== undefined) watchers.add(run);
+      else {
+        this.onVisible.set(el, new Set([run]));
+        this.observer.observe(el);
+      }
     }
+    return () => {
+      watching = false;
+      const watchers = this.onVisible.get(el);
+      if (watchers === undefined) return;
+      watchers.delete(run);
+      if (watchers.size > 0) return;
+      this.onVisible.delete(el);
+      this.observer?.unobserve(el);
+    };
   }
 
   destroy(): void {
@@ -404,6 +446,7 @@ export class ImageLoader implements ImageSlots {
       return { kind: 'blob', url };
     }
     // Not a known raster: perhaps an SVG. Each UTF-8 character is at most 4 bytes, so a longer file is over the cap.
+    // The last admitted SVG can exceed the 1,000 ms budget by one SVG at the cap (about 176 ms measured), below 1,500 ms total.
     if (bytes.length > SVG_CHARS * 4 || this.svgSpent >= SVG_DOC_BUDGET_MS) return null;
     const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
     const t0 = this.now();
@@ -440,7 +483,7 @@ export class ImageLoader implements ImageSlots {
     }
     if (lines.length === 0) return new Map();
     const r = await this.limited(() => this.gw.call({ op: 'renderMarkdown', pr: this.pr, vars: { text: lines.join('\n') } }));
-    if (r === null || !r.ok || typeof r.data.html !== 'string') return new Map();
+    if (this.destroyed || r === null || !r.ok || typeof r.data.html !== 'string') return new Map();
     const map = camoMap(r.data.html);
     for (const [k, v] of Array.from(map)) if (!map.has(normalized(k))) map.set(normalized(k), v);
     return map;

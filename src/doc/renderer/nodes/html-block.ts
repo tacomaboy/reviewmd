@@ -44,7 +44,8 @@ type PreviewImage = {
   img: Element | null;
   wrapper: HTMLElement;
   pending: number;
-  loaded: boolean;
+  imgLoaded: boolean | null;
+  variantLoaded: boolean;
   fallback: { href: string; order: number } | null;
 };
 
@@ -52,7 +53,7 @@ function wrapPreviewImage(element: Element, img: Element | null): PreviewImage {
   const wrapper = document.createElement('span');
   element.replaceWith(wrapper);
   wrapper.append(element);
-  return { element, img, wrapper, pending: 0, loaded: false, fallback: null };
+  return { element, img, wrapper, pending: 0, imgLoaded: null, variantLoaded: false, fallback: null };
 }
 
 function linkPreviewPlaceholder(image: PreviewImage, href: string): void {
@@ -61,7 +62,7 @@ function linkPreviewPlaceholder(image: PreviewImage, href: string): void {
   if (wrapper.closest('a') !== null || wrapper.querySelector('a') !== null) return;
   const link = document.createElement('a');
   if (!setImagePlaceholderLink(link, href)) return;
-  if (img !== null && !img.getAttribute('alt')) img.setAttribute('alt', 'Image not shown');
+  if (!img?.getAttribute('alt')) link.setAttribute('aria-label', 'Image not shown');
   wrapper.replaceWith(link);
   link.append(element);
 }
@@ -70,7 +71,7 @@ function linkPreviewPlaceholder(image: PreviewImage, href: string): void {
  * The Worker reserves a wrapper around each standalone img and picture. A placeholder changes that wrapper to a link
  * without changing the weight or depth. Picture variants share a wrapper so sources and their img stay together.
  */
-function loadPreviewImages(box: HTMLElement, addresses: ReadonlyArray<string | null>, images: ImageSlots | undefined, key: object): void {
+function loadPreviewImages(box: HTMLElement, addresses: ReadonlyArray<string | null>, images: ImageSlots | undefined, key: object, stops: Array<() => void>): void {
   const pictures = new Map<Node, PreviewImage>();
   const requests: Array<{ el: Element; target: Element; src: string; index: number; image: PreviewImage; isSource: boolean }> = [];
   let index = 0;
@@ -93,17 +94,22 @@ function loadPreviewImages(box: HTMLElement, addresses: ReadonlyArray<string | n
   // Count every candidate before watch can answer synchronously for over-cap slots.
   if (images === undefined) return;
   for (const { el, target, src, index, image, isSource } of requests) {
-    images.watch(target, src, (r) => {
-      if (r.kind !== 'placeholder' && isImageAddress(r.url)) {
+    const stop = images.watch(target, src, (r) => {
+      const loaded = r.kind !== 'placeholder' && isImageAddress(r.url);
+      if (el === image.img) image.imgLoaded = loaded;
+      else if (loaded) image.variantLoaded = true;
+      if (loaded) {
         el.setAttribute(isSource ? 'srcset' : 'src', r.url);
-        image.loaded = true;
       } else if (r.kind === 'placeholder' && r.href !== null && isImagePlaceholderHref(r.href)) {
         // Prefer img originals over sources, in document order within each group.
         const order = isSource ? addresses.length + index : index;
         if (image.fallback === null || order < image.fallback.order) image.fallback = { href: r.href, order };
       }
-      if (--image.pending === 0 && !image.loaded && image.fallback !== null) linkPreviewPlaceholder(image, image.fallback.href);
+      if (--image.pending === 0 && !(image.imgLoaded ?? image.variantLoaded) && image.fallback !== null) {
+        linkPreviewPlaceholder(image, image.fallback.href);
+      }
     }, { key, index });
+    if (stop !== undefined) stops.push(stop);
   }
 }
 
@@ -124,6 +130,8 @@ export function htmlBlockView(
   return (node) => {
     const value = String(node.attrs.value);
     const { dom, body } = chip('html_block', 'Raw HTML (a safe preview; your text is kept as written)');
+    const stops: Array<() => void> = [];
+    const destroy = () => { for (const stop of stops.splice(0)) stop(); };
     let box: HTMLElement | null = null;
     try {
       const known = decided.get(node);
@@ -133,11 +141,12 @@ export function htmlBlockView(
         box = document.createElement('div');
         box.setAttribute('data-role', 'html-preview');
         box.append(clean.cloneNode(true)); // a sanitized DocumentFragment: copied and appended with DOM calls, never written as a string
-        loadPreviewImages(box, previewImages(clean), images, node);
+        loadPreviewImages(box, previewImages(clean), images, node, stops);
       }
       if (t0 !== null) spent += now() - t0;
       if (known === undefined) decided.set(node, clean);
     } catch {
+      destroy();
       box = null;
       decided.set(node, null);
     }
@@ -149,6 +158,6 @@ export function htmlBlockView(
       note.textContent = 'Too complex to preview.';
       body.append(note, sourceDisclosure(value));
     }
-    return { dom, stopEvent: () => true, ignoreMutation: () => true };
+    return { dom, stopEvent: () => true, ignoreMutation: () => true, destroy };
   };
 }

@@ -180,6 +180,7 @@ ${deep}
         disconnect() { watched.clear(); disconnected++; }
       }
       vi.stubGlobal('IntersectionObserver', IO);
+      return watched;
     }
     function gateway() {
       const ops: string[] = [];
@@ -240,6 +241,33 @@ ${deep}
       expect(el.querySelector('source')?.getAttribute('srcset')).toMatch(/^blob:/);
     });
 
+    test('redrawing image node views unobserves the replaced Markdown and picture targets', async () => {
+      const watched = fakeIO();
+      const { gw } = gateway();
+      const el = document.createElement('div');
+      document.body.append(el);
+      const g = await guarded('![Chart](a.png)\n\n<div><picture><source srcset="dark.png"><img src="light.png"></picture></div>\n');
+      const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub, links, images: { gateway: gw as never, pr } });
+      opened.push(ed);
+      const targets = () => Array.from(el.querySelectorAll('[data-node="image"], picture img'));
+      const replaced = targets();
+      expect(replaced).toHaveLength(2);
+      expect(watched).toEqual(new Set(replaced));
+      ed.view.setProps({ nodeViews: { ...ed.view.props.nodeViews, paragraph: () => {
+        const dom = document.createElement('p');
+        return { dom, contentDOM: dom };
+      } } });
+      const current = targets();
+      expect(current).toHaveLength(2);
+      for (const target of replaced) {
+        expect(target.isConnected).toBe(false);
+        expect(watched.has(target)).toBe(false);
+        visible!(target);
+      }
+      expect(watched).toEqual(new Set(current));
+      expect(gw.call).not.toHaveBeenCalled();
+    });
+
     test('the first visible external image batches the offscreen Markdown and preview images', async () => {
       fakeIO();
       const { gw } = gateway();
@@ -290,7 +318,9 @@ ${deep}
         expect(preview.querySelector('picture source')?.getAttribute('srcset')).toMatch(/^blob:/);
       });
       expect(preview.querySelector('picture img')?.hasAttribute('src')).toBe(false);
-      expect(preview.querySelector('picture')?.closest('a')).toBeNull();
+      expect(preview.querySelector('picture')?.closest('a')?.getAttribute('href')).toBe(
+        `https://github.com/acme/docs/blob/${links.headOid}/docs/fallback.png`,
+      );
       expect(preview.querySelector('img[alt="Over cap"]')?.closest('a')?.getAttribute('href')).toBe(
         `https://github.com/acme/docs/blob/${links.headOid}/docs/over-preview.png`,
       );
