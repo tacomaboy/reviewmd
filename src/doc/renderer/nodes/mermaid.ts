@@ -3,7 +3,11 @@ import { sourceBlock } from './chip';
 
 /** Draws a diagram into `host` using a sandboxed frame. */
 export type MermaidRenderer = {
-  render(host: HTMLElement, source: string, theme: 'light' | 'dark', options?: { force?: boolean }): Promise<'rendered' | 'error' | 'over_limit' | 'timeout'>;
+  render(host: HTMLElement, source: string, theme: 'light' | 'dark', options?: {
+    force?: boolean;
+    /** Called if a drawn diagram later fails to draw again. */
+    onLost?: () => void;
+  }): Promise<'rendered' | 'error' | 'over_limit' | 'timeout'>;
 };
 
 /** Shows every diagram as source. */
@@ -58,10 +62,12 @@ export function mermaidView(o: { mermaid: MermaidRenderer; theme: 'light' | 'dar
       box.append(sourceBlock(source));
       dom.replaceChildren(box);
     };
+    // A drawn diagram that was unloaded and then failed to draw again would leave an empty box.
+    const onLost = () => { if (!gone) fallback('error'); };
     const draw = async (force = false) => {
       if (gone) return;
       try {
-        const result = force ? await o.mermaid.render(host, source, o.theme, { force: true }) : await o.mermaid.render(host, source, o.theme);
+        const result = await o.mermaid.render(host, source, o.theme, force ? { force: true, onLost } : { onLost });
         if (gone) return;
         if (result === 'rendered') status.remove();
         else fallback(result);

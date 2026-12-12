@@ -27,6 +27,7 @@
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.0",
     "@milkdown/kit": "7.23.1",
+    "dayjs": "1.11.23",
     "dompurify": "3.5.0",
     "lowlight": "3.3.0",
     "mermaid": "12.4.1",

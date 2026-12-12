@@ -307,3 +307,76 @@ test('disposeAll leaves no timers, ports or frames, including unloaded and waiti
   expect(vi.getTimerCount()).toBe(0);
   for (const { port1 } of channels) expect(port1.close).toHaveBeenCalled();
 });
+
+/** Seven drawn diagrams plus one with an `onLost` callback; that one is unloaded, then comes back into view. */
+async function lostSetup() {
+  const onLost = vi.fn();
+  const others = await drawn(7);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const result = frames.render(host, SOURCE, 'dark', { onLost });
+  const first = load(host);
+  first.port1.onmessage?.(new MessageEvent('message', { data: { id: first.id, type: 'rendered', height: 60 } }));
+  await expect(result).resolves.toBe('rendered');
+  report(true, host);
+  report(false, host);
+  const next = render();
+  makeVisible(next.host); // takes the slot of the diagram that left the view
+  expect(host.querySelector('iframe')).toBeNull();
+  report(false, others[0]!.host); // room for the redraw
+  report(true, host);
+  const frame = host.querySelector('iframe')!;
+  expect(frame).not.toBeNull();
+  return { onLost, host, frame };
+}
+
+test('a redraw that errors after an unload calls onLost once', async () => {
+  const { onLost, frame } = await lostSetup();
+  frame.dispatchEvent(new Event('load'));
+  channels.at(-1)!.port1.onmessage?.(new MessageEvent('message', { data: { id: 1, type: 'error', message: 'x' } }));
+  expect(onLost).toHaveBeenCalledOnce();
+});
+
+test('a redraw that times out after an unload calls onLost once', async () => {
+  const { onLost, host } = await lostSetup();
+  vi.advanceTimersByTime(10_000);
+  expect(host.querySelector('iframe')).toBeNull();
+  expect(onLost).toHaveBeenCalledOnce();
+});
+
+test('a redraw that succeeds does not call onLost', async () => {
+  const { onLost, frame } = await lostSetup();
+  frame.dispatchEvent(new Event('load'));
+  channels.at(-1)!.port1.onmessage?.(new MessageEvent('message', { data: { id: 1, type: 'rendered', height: 61 } }));
+  expect(onLost).not.toHaveBeenCalled();
+});
+
+test('disposeAll with an unloaded host does not call onLost', async () => {
+  const { onLost, host } = await lostSetup();
+  expect(host.querySelector('iframe')).not.toBeNull();
+  report(false, host);
+  frames.disposeAll();
+  expect(onLost).not.toHaveBeenCalled();
+});
+
+test('twelve drawn frames that are all off screen drop to eight when a new diagram comes into view', async () => {
+  const diagrams = await drawn(12);
+  expect(document.querySelectorAll('iframe')).toHaveLength(12);
+  report(false, ...diagrams.map(({ host }) => host));
+  const next = render();
+  makeVisible(next.host);
+  expect(document.querySelectorAll('iframe')).toHaveLength(8);
+  expect(next.host.querySelector('iframe')).not.toBeNull();
+});
+
+test('a redrawn frame starts at the last drawn height, before any reply', async () => {
+  const diagrams = await drawn(8);
+  const first = diagrams[0]!.host; // drawn at height 100
+  report(false, first);
+  const next = render();
+  makeVisible(next.host);
+  expect(first.querySelector('iframe')).toBeNull();
+  report(false, diagrams[1]!.host);
+  report(true, first);
+  expect(first.querySelector('iframe')!.height).toBe('100');
+});

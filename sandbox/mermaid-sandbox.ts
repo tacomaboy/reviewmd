@@ -1,6 +1,12 @@
-import { ganttWithinBound } from './gantt-bound';
+import { installDateBudget } from './date-budget';
 
 const MAX_SOURCE_CHARS = 50_000;
+/**
+ * Up to four frames draw at once, and a browser that keeps sandboxed frames in the app's process runs their work back to
+ * back on the app's thread. Four budgets (1,000 ms) stay under the main tab's 1,500 ms bar; ordinary charts take milliseconds.
+ */
+const DATE_BUDGET_MS = 250;
+const budget = installDateBudget(DATE_BUDGET_MS);
 
 function connect(event: MessageEvent<unknown>): void {
   if (event.source !== window.parent || event.ports.length !== 1) return;
@@ -26,7 +32,6 @@ function connect(event: MessageEvent<unknown>): void {
     // The parent creates one frame for each diagram, so its validated request supplies the theme at initialization.
     used = true;
     try {
-      if (!ganttWithinBound(data.source)) throw new Error('gantt scan over the bound');
       const { default: mermaid } = await import('mermaid');
       mermaid.initialize({
         securityLevel: 'strict',
@@ -44,7 +49,9 @@ function connect(event: MessageEvent<unknown>): void {
       document.body.style.margin = '0';
       const host = document.createElement('div');
       document.body.append(host);
+      budget.arm();
       const { svg } = await mermaid.render('rmd-diagram', data.source);
+      if (budget.tripped) throw new Error('date work over the budget');
       host.innerHTML = svg;
       port.postMessage({ id, type: 'rendered', height: host.getBoundingClientRect().height });
     } catch {

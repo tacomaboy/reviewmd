@@ -426,7 +426,7 @@ ${deep}
       await vi.waitFor(() => expect(el.querySelectorAll('[data-role="mermaid-fallback"]')).toHaveLength(1));
       expect(render).toHaveBeenCalledTimes(3);
       const [host] = render.mock.calls[2]!;
-      expect(render).toHaveBeenLastCalledWith(host, 'graph TD\n  A --> B', 'light', { force: true });
+      expect(render).toHaveBeenLastCalledWith(host, 'graph TD\n  A --> B', 'light', expect.objectContaining({ force: true }));
       const diagrams = el.querySelectorAll('[data-node="mermaid"]');
       expect(diagrams[0]!.querySelector('[data-drawn]')).toBeNull();
       expect(diagrams[1]!.querySelector('[data-drawn]')).toBe(host);

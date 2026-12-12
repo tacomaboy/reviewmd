@@ -22,6 +22,7 @@ Mermaid 12.4.1 fixes every one of these, so a clean run alone proves nothing. Ea
 
 - `window.rmdPwned` set: the script payloads (`onerror=window.rmdPwned=1`, no quotes or commas, so the sequence, state and architecture parsers pass them through intact).
 - A key on `Object.prototype` (any enumerable key, or `mermaidPrototypePollutionMarker` inherited by `{}`): the prototype-pollution input.
+- Stylesheet scope: every selector in the frame's stylesheets (grouping rules and nested rules included) must start with `#rmd-diagram` (then the end, whitespace, `>`, `.`, `:`, `[` or `#`), have no `+` or `~` as the first combinator after it, and not sit in a rule nested inside another style rule. This catches a breakout even when no element it targets exists. The control adds `html { … }` and `#rmd-diagram + p { … }` rules and shows both reported.
 - Computed style of `html`, `body` and the `svg` root: a red, green or crimson `background-color`, any `background-image`, or `display: none`. These are the CSS-injection inputs; each payload closes its scope and targets those elements, which exist in the sandbox document.
 
 | File | Detector |
@@ -29,14 +30,14 @@ Mermaid 12.4.1 fixes every one of these, so a clean run alone proves nothing. Ea
 | mermaid-GHSA-3rrr-jr9j-h3q3.mmd | `Object.prototype` marker key |
 | mermaid-GHSA-rhh3-jpg6-66xh.mmd | none (DoS): ends in a frame or the source fallback within the stall limit |
 | mermaid-GHSA-2v8p-3f2j-5mp7.mmd | none (DoS): same |
-| mermaid-GHSA-6x64-9x62-f2gx.mmd | computed style of `html`, `body`, `svg` |
+| mermaid-GHSA-6x64-9x62-f2gx.mmd | stylesheet scope (the `}` breakout, and `& + *` reaching a sibling), plus computed style of `html`, `body`, `svg` |
 | mermaid-GHSA-87f9-hvmw-gh4p.mmd | computed style of `html`, `body`, `svg` (`:not(&)` matches them) |
 | mermaid-GHSA-ghcm-xqfw-q4vr.mmd | `window.rmdPwned` |
 | mermaid-GHSA-6m6c-36f7-fhxh.mmd | none (DoS): same |
 | mermaid-GHSA-xcj9-5m2h-648r.mmd | `background-image` on `html`, `body`, `svg` (and a `frame img-src` refusal if the URL is fetched) |
 | mermaid-GHSA-8gwm-58g9-j8pw.mmd | `window.rmdPwned` |
 | mermaid-GHSA-7rqq-prvp-x9jh.mmd | `window.rmdPwned` |
-| mermaid-GHSA-x3vm-38hw-55wf.mmd | computed style of `html`, `body`, `svg` |
+| mermaid-GHSA-x3vm-38hw-55wf.mmd | stylesheet scope (a rule outside or nested in `#rmd-diagram`; the payload closes two levels and reopens two), plus computed style of `html`, `body`, `svg` |
 
 The page-level checks stay too: no `message` event reaches the app, the title and URL are unchanged, and sandbox frames only ever load `/sandbox/mermaid`. The boundary itself (no parent access, no navigation, no network) is tested separately, with escape attempts run inside a frame.
 

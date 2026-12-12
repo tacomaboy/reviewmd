@@ -12,6 +12,10 @@ type RenderJob = {
   source: string;
   theme: 'light' | 'dark';
   resolve: (result: FrameResult) => void;
+  /** Called if a drawn diagram later fails to draw again, after it was unloaded. */
+  onLost?: () => void;
+  /** The last drawn height, for a redraw: the frame starts at it so the page does not jump. */
+  height?: number;
 };
 
 /** A frame in the page: rendering, or drawn and kept while it can be seen. */
@@ -41,7 +45,7 @@ export class MermaidFrames implements MermaidRenderer {
 
   constructor(private readonly o: { sandboxUrl: string; maxDiagrams: number; timeoutMs: number }) {}
 
-  render(host: HTMLElement, source: string, theme: 'light' | 'dark', options?: { force?: boolean }): Promise<FrameResult | 'over_limit'> {
+  render(host: HTMLElement, source: string, theme: 'light' | 'dark', options?: { force?: boolean; onLost?: () => void }): Promise<FrameResult | 'over_limit'> {
     if (this.disposed || this.observed.has(host)) return Promise.resolve('error');
     if (!options?.force) {
       if (this.count >= this.o.maxDiagrams) return Promise.resolve('over_limit');
@@ -50,7 +54,7 @@ export class MermaidFrames implements MermaidRenderer {
     if (source.length > MAX_SOURCE_CHARS) return Promise.resolve('error');
 
     return new Promise((resolve) => {
-      this.observed.set(host, { host, source, theme, resolve });
+      this.observed.set(host, { host, source, theme, resolve, onLost: options?.onLost });
       if (typeof IntersectionObserver === 'undefined') {
         queueMicrotask(() => { this.enqueue(host); this.drain(); });
         return;
@@ -80,14 +84,15 @@ export class MermaidFrames implements MermaidRenderer {
   private drain(): void {
     while (!this.disposed && this.active < MAX_IN_FLIGHT && this.waiting.length > 0) {
       // Without an observer nothing is known about visibility, so nothing is ever unloaded.
-      if (this.observer !== null && this.resident.size >= MAX_RESIDENT) {
+      // A diagram in view always draws. When every resident frame is on screen or still rendering, the page holds
+      // more than the cap until frames leave and new diagrams need the room; residency is then bounded by what is in view.
+      while (this.observer !== null && this.resident.size >= MAX_RESIDENT) {
         let victim: Resident | undefined;
         for (const frame of this.resident.values()) {
           if (frame.drawn && !frame.visible && (victim === undefined || frame.leftAt < victim.leftAt)) victim = frame;
         }
-        // A diagram in view always draws. When every resident frame is on screen or still rendering, the page holds
-        // more than the cap until frames leave and new diagrams need the room; residency is then bounded by what is in view.
-        victim?.unload();
+        if (victim === undefined) break;
+        victim.unload();
       }
       this.start(this.waiting.shift()!);
     }
@@ -104,6 +109,7 @@ export class MermaidFrames implements MermaidRenderer {
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.style.width = '100%';
     frame.style.border = '0';
+    if (job.height !== undefined) frame.height = String(job.height);
     frame.src = this.o.sandboxUrl;
 
     let pending = true;
@@ -115,7 +121,11 @@ export class MermaidFrames implements MermaidRenderer {
       unload: () => {
         remove();
         job.host.style.minHeight = `${entry.height}px`;
-        this.observed.set(job.host, { ...job, resolve: () => undefined });
+        this.observed.set(job.host, {
+          ...job,
+          height: entry.height,
+          resolve: (result) => { if (result !== 'rendered' && !this.disposed) job.onLost?.(); },
+        });
         this.observer?.observe(job.host);
       },
     };

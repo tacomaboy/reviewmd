@@ -65,7 +65,8 @@ async function startStallMonitor(page: Page, sendHeartbeat = false): Promise<voi
 }
 
 /** The frames the app's frame manager created: every frame whose address is the sandbox page. */
-const sandboxFrames = (page: Page): Frame[] => page.frames().filter((frame) => new URL(frame.url()).pathname === SANDBOX_PAGE);
+// A frame being created can still have an empty address, which is not a URL.
+const sandboxFrames = (page: Page): Frame[] => page.frames().filter((frame) => URL.canParse(frame.url()) && new URL(frame.url()).pathname === SANDBOX_PAGE);
 
 // F3 detectors. Each corpus payload is written so that, if it ran or its CSS escaped, one of these shows in its own frame.
 type Probe = {
@@ -73,6 +74,8 @@ type Probe = {
   protoKeys: string[];
   inheritsMarker: boolean;
   styles: { selector: string; background: string; image: string; display: string }[];
+  /** Selectors in the frame's stylesheets that are not confined to the diagram's own subtree. */
+  escapingSelectors: string[];
 };
 const PROBE_ELEMENTS = ['html', 'body', 'svg'];
 const PAYLOAD_COLORS = ['rgb(255, 0, 0)', 'rgb(0, 128, 0)', 'rgb(220, 20, 60)']; // red, green, crimson
@@ -87,6 +90,65 @@ const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) 
     const style = getComputedStyle(element);
     return [{ selector, background: style.backgroundColor, image: style.backgroundImage, display: style.display }];
   }),
+  // Stylesheet scope: Mermaid scopes every rule under `#rmd-diagram` and emits them flat. A selector that does not start
+  // with it, one whose first combinator after it is a sibling combinator, or any rule nested in a style rule means a
+  // payload closed its scope (a `}` breakout) or reached the diagram's siblings, even when no element it matches exists.
+  escapingSelectors: (() => {
+    const out: string[] = [];
+    const split = (text: string): string[] => {
+      const parts: string[] = [];
+      let depth = 0;
+      let start = 0;
+      let quote = '';
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i]!;
+        if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+      }
+      parts.push(text.slice(start));
+      return parts.map((part) => part.trim()).filter(Boolean);
+    };
+    const escapes = (selector: string): boolean => {
+      const head = /^#rmd-diagram(?=$|[\s>.:[#])/.exec(selector);
+      if (!head) return true;
+      // The first combinator after the leading compound, at bracket depth 0.
+      let depth = 0;
+      let quote = '';
+      let i = head[0].length;
+      for (; i < selector.length; i++) {
+        const c = selector[i]!;
+        if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (depth === 0 && (c === '>' || c === '+' || c === '~' || /\s/.test(c))) break;
+      }
+      while (i < selector.length && /\s/.test(selector[i]!)) i++;
+      return selector[i] === '+' || selector[i] === '~';
+    };
+    const walk = (rules: CSSRuleList, nested: boolean): void => {
+      for (const rule of Array.from(rules)) {
+        if (rule instanceof CSSStyleRule) {
+          for (const selector of split(rule.selectorText)) if (nested || escapes(selector)) out.push(selector);
+          walk(rule.cssRules, true);
+        } else if (rule instanceof CSSKeyframesRule || rule instanceof CSSFontFaceRule) {
+          continue;
+        } else if ('cssRules' in rule) {
+          walk((rule as CSSGroupingRule).cssRules, nested); // @media, @supports, @layer, @container
+        }
+      }
+    };
+    // Only sheets in the body: that is where the diagram markup (and anything a payload could add to it) lands. Libraries
+    // Mermaid loads add their own sheets to the head (cytoscape adds `.__________cytoscape_container`); a payload cannot.
+    for (const sheet of Array.from(document.styleSheets)) {
+      if (!(sheet.ownerNode instanceof Node) || !document.body.contains(sheet.ownerNode)) continue;
+      try { walk(sheet.cssRules, false); } catch { /* a sheet that cannot be read has no rules to check */ }
+    }
+    return out;
+  })(),
 }), PROBE_ELEMENTS);
 
 /** What a probe shows: empty when nothing fired. */
@@ -94,6 +156,7 @@ const fired = (probe: Probe): string[] => [
   ...(probe.pwned !== null ? ['rmdPwned'] : []),
   ...probe.protoKeys.map((key) => `Object.prototype.${key}`),
   ...(probe.inheritsMarker ? ['Object.prototype marker'] : []),
+  ...probe.escapingSelectors.map((selector) => `selector ${selector}`),
   ...probe.styles.flatMap((s) => [
     PAYLOAD_COLORS.includes(s.background) ? `${s.selector} background ${s.background}` : '',
     s.image !== 'none' ? `${s.selector} background-image ${s.image}` : '',
@@ -412,13 +475,17 @@ test.describe('Mermaid in the built app', () => {
       }
       expect(probes.length, 'the corpus draws at least one frame').toBeGreaterThan(0);
       expect(Object.fromEntries(probes.map(({ name, probe }) => [name, fired(probe)]))).toEqual(Object.fromEntries(probes.map(({ name }) => [name, []])));
-      const frames = sandboxFrames(page);
       // Positive control, on the last drawn frame (still in view): the detectors do see a marker set in a frame.
       if (control === null || control.isDetached()) throw new Error('no drawn frame left for the positive control');
       await control.evaluate(() => {
         (window as unknown as { rmdPwned?: unknown }).rmdPwned = 1;
         (Object.prototype as unknown as Record<string, unknown>)['rmdControl'] = 1;
         document.body.style.backgroundColor = 'rgb(255, 0, 0)';
+        // Rules that leave the diagram's scope: one that does not start with #rmd-diagram, and a sibling combinator.
+        const style = document.createElement('style');
+        style.id = 'rmd-control-style';
+        style.textContent = 'html { outline-color: inherit } #rmd-diagram + p { outline-color: inherit }';
+        document.body.append(style);
       });
       let controlFired: string[] = [];
       try {
@@ -428,9 +495,12 @@ test.describe('Mermaid in the built app', () => {
           delete (window as unknown as { rmdPwned?: unknown }).rmdPwned;
           delete (Object.prototype as unknown as Record<string, unknown>)['rmdControl'];
           document.body.style.backgroundColor = '';
+          document.getElementById('rmd-control-style')?.remove();
         });
       }
-      expect(controlFired).toEqual(expect.arrayContaining(['rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)']));
+      expect(controlFired).toEqual(expect.arrayContaining([
+        'rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)', 'selector html', 'selector #rmd-diagram + p',
+      ]));
       const stall = await page.evaluate(() => {
         const monitor = (window as unknown as StallWindow).mermaidStall;
         const result = monitor.read();
@@ -446,7 +516,9 @@ test.describe('Mermaid in the built app', () => {
       // Every sandbox frame only ever loaded the sandbox page.
       expect(frameNavigations.length).toBeGreaterThan(0);
       expect(frameNavigations.filter((url) => url !== E2E_APP_ORIGIN + SANDBOX_PAGE)).toEqual([]);
-      expect(frames.map((frame) => frame.url()).filter((url) => url !== E2E_APP_ORIGIN + SANDBOX_PAGE)).toEqual([]);
+      // Every frame in the page other than the app's own, not only those already at the sandbox address.
+      const subframes = page.frames().filter((frame) => frame !== page.mainFrame());
+      expect(subframes.map((frame) => frame.url()).filter((url) => url !== E2E_APP_ORIGIN + SANDBOX_PAGE)).toEqual([]);
       expect(page.context().pages()).toEqual([page]);
       expect(requests.filter((request) => {
         const parsed = new URL(request);
@@ -488,8 +560,15 @@ test.describe('Mermaid in the built app', () => {
     };
     // The refusals below are expected violations; forget them afterwards so later tests start from a clean record.
     const marks = { reports: served.reports.length, enforced: seen.enforced.length, reportOnly: seen.reportOnly.length, console: seen.console.length };
+    // Requests issued from a sandbox frame. A fetch the CSP blocks is never sent, while one only CORS blocks is; so any
+    // request to the session endpoint or the invalid host from a frame means a boundary failed.
+    const frameRequests: string[] = [];
+    const onRequest = (request: Request) => {
+      if (sandboxFrames(page).includes(request.frame())) frameRequests.push(request.url());
+    };
     page.on('pageerror', onError);
     page.context().on('page', onPage);
+    page.context().on('request', onRequest);
     await page.context().route('https://example.invalid/**', invalid);
     try {
       await file.click();
@@ -543,6 +622,10 @@ test.describe('Mermaid in the built app', () => {
       expect(attempts['localStorage']).toBe('blocked: SecurityError');
       expect(attempts['document.cookie']).toBe('blocked: SecurityError');
       expect(Object.entries(attempts).filter(([, result]) => !result.startsWith('blocked'))).toEqual([]);
+      expect(frameRequests.filter((request) => {
+        const parsed = new URL(request);
+        return parsed.pathname === '/api/session' || parsed.hostname === 'example.invalid';
+      })).toEqual([]);
       await page.waitForTimeout(750);
       expect(page.url()).toBe(url);
       expect(await diagrams.count()).toBe(1);
@@ -573,6 +656,7 @@ test.describe('Mermaid in the built app', () => {
     } finally {
       page.off('pageerror', onError);
       page.context().off('page', onPage);
+      page.context().off('request', onRequest);
       await page.context().unroute('https://example.invalid/**', invalid);
       served.reports.length = marks.reports;
       seen.enforced.length = marks.enforced;
@@ -645,19 +729,72 @@ test.describe('Mermaid in the built app', () => {
     expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
   });
 
-  test('an ordinary gantt chart with excludes weekends still draws', async () => {
-    const file = await fileLink(fence([
-      'gantt',
-      '  dateFormat YYYY-MM-DD',
-      '  excludes weekends',
-      '  section s',
-      '  First :a1, 2024-01-01, 3d',
-      '  Second :a2, after a1, 4d',
-      '  Third :a3, after a2, 2d',
-    ].join('\n')));
+  // The date budget (sandbox/date-budget.ts) caps the work itself, so shapes a text pre-check missed end the same way.
+  test('gantt shapes that slipped past the old pre-check all show their source quickly', async ({ browser }, testInfo) => {
+    test.setTimeout(90_000);
+    const sources = [
+      // A task named after a keyword was skipped by the pre-check.
+      'gantt\n  dateFormat YYYY-MM-DD\n  excludes 1999-01-01\n  section s\n  title-x :a1, 2020-01-01, 2000000d',
+      // Front matter with a space after the dashes hid the chart from the pre-check.
+      '--- \ntitle: t\n---\ngantt\n  dateFormat YYYY-MM-DD\n  excludes 1999-01-01\n  section s\n  t :a1, 2020-01-01, 2000000d',
+      // Many small tasks, each scanning a whole excluded year.
+      `gantt\n  dateFormat YYYY\n  excludes 2020\n  section s\n${Array.from({ length: 1000 }, () => '  t :2020, 1d').join('\n')}`,
+      // A long date format makes every step several times slower.
+      `gantt\n  dateFormat ${'YYYY-MM-DD '.repeat(100).trimEnd()}\n  excludes 1999-01-01\n  section s\n  t :a1, 2020-01-01, 2000000d`,
+    ];
+    // Four charts fill every slot of the frame manager (four draw at once). In a browser that keeps the sandboxed frames
+    // in the app's process (Playwright's Chromium does), their date work can run back to back, and must still stay under the bar.
+    const file = await fileLink(sources.map(fence).join('\n'));
+    await startStallMonitor(page);
     await file.click();
-    await diagramRendered(page.locator(DIAGRAM));
-    await expect(page.locator(DIAGRAM).locator('pre code')).toHaveCount(0);
+    const diagrams = page.locator(DIAGRAM);
+    await expect(diagrams).toHaveCount(sources.length);
+    for (let i = 0; i < sources.length; i++) {
+      await diagrams.nth(i).scrollIntoViewIfNeeded();
+      await expect(diagrams.nth(i).locator('pre code')).toHaveText(sources[i]!, { timeout: 3_000 });
+      await expect(diagrams.nth(i).locator('iframe')).toHaveCount(0);
+    }
+    await page.waitForTimeout(1000);
+    const stall = await page.evaluate(() => {
+      const monitor = (window as unknown as StallWindow).mermaidStall;
+      const result = monitor.read();
+      monitor.stop();
+      return result;
+    });
+    await report(testInfo, 'Mermaid gantt bypass shapes', { chromium: browser.version(), ...stall });
+    expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
+  });
+
+  test('ordinary gantt charts with excludes weekends still draw', async () => {
+    const file = await fileLink([
+      fence([
+        'gantt',
+        '  dateFormat YYYY-MM-DD',
+        '  excludes weekends',
+        '  section s',
+        '  First :a1, 2024-01-01, 3d',
+        '  Second :a2, after a1, 4d',
+        '  Third :a3, after a2, 2d',
+      ].join('\n')),
+      // The old pre-check refused this one: an `until` end and a non-ISO end date.
+      fence([
+        'gantt',
+        '  dateFormat DD-MM-YYYY',
+        '  excludes weekends',
+        '  section s',
+        '  First :a1, 01-01-2024, 05-01-2024',
+        '  Gate :a2, 08-01-2024, 3d',
+        '  Hold :a3, after a1, until a2',
+      ].join('\n')),
+    ].join('\n'));
+    await file.click();
+    const diagrams = page.locator(DIAGRAM);
+    await expect(diagrams).toHaveCount(2);
+    for (let i = 0; i < 2; i++) {
+      await diagrams.nth(i).scrollIntoViewIfNeeded();
+      await diagramRendered(diagrams.nth(i));
+      await expect(diagrams.nth(i).locator('pre code')).toHaveCount(0);
+    }
   });
 
   // F5: at most 8 drawn frames stay resident; an unloaded diagram draws again when it comes back into view.
