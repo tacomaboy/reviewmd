@@ -23,7 +23,7 @@ The Markdown test documents in `test/corpus/markdown/` are deliberately stored w
 
 Other commands: `npm test`, `npm run typecheck`, `npm run lint`, `npm run build`. Some of `npm test`'s checks look at the built app, so run `npm run build` first: without `dist/` those checks are skipped on your machine and fail in CI (which builds before testing). `npm run test:contract` runs live checks against a GitHub test org and does nothing unless you set it up; see `contract/README.md`.
 
-Dev, production and browser-test builds first bundle Mermaid into the script for `/sandbox/mermaid.html`. The sandbox draws the SVG in its own document. The app bundles never load Mermaid.
+Dev, production and browser-test builds first bundle Mermaid into the script for `/sandbox/mermaid`. The sandbox draws the SVG in its own document. The app bundles never load Mermaid.
 
 Mermaid diagrams draw only in sandboxed frames with no access to the page. A document draws at most 50 diagrams; the 51st shows its source with a "Draw this diagram" button. Diagrams draw lazily as they scroll into view, four at a time, and a diagram that has not finished after 10 seconds is dropped and shown as its source. A diagram keeps the light or dark theme it was drawn with; changing the theme later does not redraw it.
 

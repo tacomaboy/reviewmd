@@ -54,6 +54,8 @@
 :root[data-theme='dark'] .rmd-alert[data-kind='caution'] { --alert-color: #f85149; }
 
 .rmd-mermaid { margin: 1em 0; }
+/* The diagram frame's document declares no colour scheme. In the dark theme a frame whose scheme differs from the page's gets an opaque white backdrop, so it matches the document and stays transparent. */
+.rmd-mermaid iframe { color-scheme: normal; }
 .rmd-image { display: inline-block; padding: 0 0.4em; border: 1px dashed var(--border); border-radius: 4px; color: var(--muted); font-size: 0.85em; }
 
 /* Highlight.js token colours (lowlight classes), light and dark. */

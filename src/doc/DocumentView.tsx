@@ -107,7 +107,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     setDrawFailed(false);
     // Task 17: the editor's image loader fetches through the same gateway (by content hash, or through GitHub's image proxy).
     const images = { gateway, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } };
-    const frames = new MermaidFrames({ sandboxUrl: '/sandbox/mermaid.html', maxDiagrams: MAX_AUTO_DIAGRAMS, timeoutMs: 10_000 });
+    const frames = new MermaidFrames({ sandboxUrl: '/sandbox/mermaid', maxDiagrams: MAX_AUTO_DIAGRAMS, timeoutMs: 10_000 });
     createEditor(el, { doc, theme: themeNow.current, mermaid: mermaid ?? frames, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
       (e: unknown) => {

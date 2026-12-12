@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { MermaidFrames } from './frame-manager';
 
 const SOURCE = 'flowchart TD\n  A --> B';
-const SANDBOX = '/sandbox/mermaid.html';
+const SANDBOX = '/sandbox/mermaid';
 
 class TestPort {
   onmessage: ((event: MessageEvent) => void) | null = null;
@@ -67,7 +67,8 @@ function makeVisible(...hosts: HTMLElement[]) {
 function load(host: HTMLElement) {
   makeVisible(host);
   const frame = host.querySelector('iframe')!;
-  const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+  // No real delivery: jsdom queues each postMessage on a timer, which would count as a leaked timer.
+  const post = vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => undefined);
   frame.dispatchEvent(new Event('load'));
   const { port1, port2 } = channels.at(-1)!;
   const { id } = port1.postMessage.mock.calls[0]![0];
@@ -179,4 +180,130 @@ test('only four visible frames render at once, and disposal clears pending work'
   expect(disconnect).toHaveBeenCalledTimes(1);
   expect(document.querySelectorAll('iframe')).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+function report(visible: boolean, ...hosts: HTMLElement[]) {
+  const rect = new DOMRect();
+  visibility(hosts.map((target) => ({
+    target, isIntersecting: visible, intersectionRatio: visible ? 1 : 0, time: 0,
+    boundingClientRect: rect, intersectionRect: rect, rootBounds: rect,
+  })), {} as IntersectionObserver);
+}
+
+/** Draws diagrams one at a time (each gets a frame and a reply), then reports them all in view. */
+async function drawn(count: number) {
+  const out: ReturnType<typeof render>[] = [];
+  for (let i = 0; i < count; i++) {
+    const diagram = render();
+    const { port1, id } = load(diagram.host);
+    port1.onmessage?.(new MessageEvent('message', { data: { id, type: 'rendered', height: 100 + i } }));
+    await expect(diagram.result).resolves.toBe('rendered');
+    out.push(diagram);
+  }
+  report(true, ...out.map(({ host }) => host));
+  return out;
+}
+
+test('a ninth diagram unloads the least recently visible frame that is not in view', async () => {
+  const diagrams = await drawn(8);
+  const [a, b, c] = [diagrams[0]!.host, diagrams[1]!.host, diagrams[2]!.host];
+  report(false, c); // left first
+  report(false, a);
+  report(false, b);
+  const next = render();
+  makeVisible(next.host);
+  expect(document.querySelectorAll('iframe')).toHaveLength(8);
+  expect(c.querySelector('iframe')).toBeNull();
+  expect(c.style.minHeight).toBe('102px'); // its last drawn height, from the reply
+  expect(a.querySelector('iframe')).not.toBeNull();
+  expect(b.querySelector('iframe')).not.toBeNull();
+  expect(next.host.querySelector('iframe')).not.toBeNull();
+});
+
+test('a diagram in view draws even when all eight resident frames are in view; room is made once one leaves', async () => {
+  const diagrams = await drawn(8);
+  const next = render();
+  makeVisible(next.host);
+  expect(next.host.querySelector('iframe')).not.toBeNull();
+  expect(document.querySelectorAll('iframe')).toHaveLength(9);
+  report(false, diagrams[5]!.host);
+  const later = render();
+  makeVisible(later.host);
+  expect(diagrams[5]!.host.querySelector('iframe')).toBeNull();
+  expect(later.host.querySelector('iframe')).not.toBeNull();
+  expect(document.querySelectorAll('iframe')).toHaveLength(9);
+});
+
+test('frames that are still rendering are never unloaded', async () => {
+  const diagrams = await drawn(5);
+  const rendering = Array.from({ length: 3 }, render);
+  makeVisible(...rendering.map(({ host }) => host));
+  report(false, ...diagrams.map(({ host }) => host), ...rendering.map(({ host }) => host));
+  const next = render();
+  makeVisible(next.host);
+  expect(rendering.every(({ host }) => host.querySelector('iframe') !== null)).toBe(true);
+  expect(next.host.querySelector('iframe')).not.toBeNull();
+  expect(diagrams[0]!.host.querySelector('iframe')).toBeNull();
+});
+
+test('an unloaded diagram draws again when it returns, with its first theme and a new watchdog', async () => {
+  const diagrams = await drawn(8);
+  const first = diagrams[0]!.host;
+  report(false, first);
+  const next = render();
+  makeVisible(next.host);
+  expect(first.querySelector('iframe')).toBeNull();
+  report(false, diagrams[1]!.host);
+  report(true, first);
+  const frame = first.querySelector('iframe')!;
+  expect(frame).not.toBeNull();
+  frame.dispatchEvent(new Event('load'));
+  const redraw = channels.at(-1)!.port1;
+  expect(redraw.postMessage).toHaveBeenCalledExactlyOnceWith({ id: 1, type: 'render', source: SOURCE, theme: 'dark' });
+  redraw.onmessage?.(new MessageEvent('message', { data: { id: 1, type: 'rendered', height: 77 } }));
+  expect(frame.height).toBe('77');
+  expect(first.style.minHeight).toBe('');
+
+  // A fresh watchdog: unload it again, bring it back, and a redraw with no reply is removed after the full timeout.
+  report(false, first);
+  report(false, diagrams[2]!.host);
+  const after = render();
+  makeVisible(after.host); // takes first's slot: it left the view first
+  expect(first.querySelector('iframe')).toBeNull();
+  report(true, first);
+  expect(first.querySelector('iframe')).not.toBeNull();
+  vi.advanceTimersByTime(9_999);
+  expect(first.querySelector('iframe')).not.toBeNull();
+  vi.advanceTimersByTime(1);
+  expect(first.querySelector('iframe')).toBeNull();
+});
+
+test('forced draws count toward the eight', async () => {
+  const diagrams = await drawn(7);
+  const host = document.createElement('div');
+  document.body.append(host);
+  void frames.render(host, SOURCE, 'dark', { force: true });
+  const { port1, id } = load(host);
+  port1.onmessage?.(new MessageEvent('message', { data: { id, type: 'rendered', height: 50 } }));
+  report(true, host);
+  expect(document.querySelectorAll('iframe')).toHaveLength(8);
+  report(false, diagrams[0]!.host);
+  const next = render();
+  makeVisible(next.host);
+  expect(diagrams[0]!.host.querySelector('iframe')).toBeNull();
+  expect(host.querySelector('iframe')).not.toBeNull();
+  expect(document.querySelectorAll('iframe')).toHaveLength(8);
+});
+
+test('disposeAll leaves no timers, ports or frames, including unloaded and waiting diagrams', async () => {
+  const diagrams = await drawn(8);
+  report(false, diagrams[0]!.host);
+  const waiting = render();
+  makeVisible(waiting.host);
+  const pending = render();
+  frames.disposeAll();
+  await expect(pending.result).resolves.toBe('error');
+  expect(document.querySelectorAll('iframe')).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+  for (const { port1 } of channels) expect(port1.close).toHaveBeenCalled();
 });

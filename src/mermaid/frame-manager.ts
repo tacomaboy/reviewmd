@@ -1,6 +1,8 @@
 import type { MermaidRenderer } from '../doc/renderer/nodes/mermaid';
 
 const MAX_IN_FLIGHT = 4;
+/** Frames that stay in the page at once (rendering or drawn). Beyond this, a drawn frame that is off screen is unloaded. */
+const MAX_RESIDENT = 8;
 const MAX_SOURCE_CHARS = 50_000;
 const MAX_HEIGHT = 10_000;
 
@@ -11,6 +13,9 @@ type RenderJob = {
   theme: 'light' | 'dark';
   resolve: (result: FrameResult) => void;
 };
+
+/** A frame in the page: rendering, or drawn and kept while it can be seen. */
+type Resident = { visible: boolean; leftAt: number; drawn: boolean; height: number; unload: () => void };
 
 /** The only successful reply shape has three fixed keys and finite numbers, well under 1 KB. */
 function replyHeight(reply: unknown, id: number): number | null {
@@ -27,6 +32,8 @@ export class MermaidFrames implements MermaidRenderer {
   private readonly observed = new Map<Element, RenderJob>();
   private readonly waiting: RenderJob[] = [];
   private readonly cancelFrames = new Set<() => void>();
+  private readonly resident = new Map<Element, Resident>();
+  private tick = 0;
   private observer: IntersectionObserver | null = null;
   private disposed = false;
   private count = 0;
@@ -49,7 +56,13 @@ export class MermaidFrames implements MermaidRenderer {
         return;
       }
       this.observer ??= new IntersectionObserver((entries) => {
-        for (const entry of entries) if (entry.isIntersecting) this.enqueue(entry.target);
+        for (const entry of entries) {
+          const frame = this.resident.get(entry.target);
+          if (frame !== undefined) {
+            if (frame.visible && !entry.isIntersecting) frame.leftAt = ++this.tick;
+            frame.visible = entry.isIntersecting;
+          } else if (entry.isIntersecting) this.enqueue(entry.target);
+        }
         this.drain();
       }, { rootMargin: '600px 0px' });
       this.observer.observe(host);
@@ -65,10 +78,18 @@ export class MermaidFrames implements MermaidRenderer {
   }
 
   private drain(): void {
-    while (!this.disposed && this.active < MAX_IN_FLIGHT) {
-      const job = this.waiting.shift();
-      if (job === undefined) return;
-      this.start(job);
+    while (!this.disposed && this.active < MAX_IN_FLIGHT && this.waiting.length > 0) {
+      // Without an observer nothing is known about visibility, so nothing is ever unloaded.
+      if (this.observer !== null && this.resident.size >= MAX_RESIDENT) {
+        let victim: Resident | undefined;
+        for (const frame of this.resident.values()) {
+          if (frame.drawn && !frame.visible && (victim === undefined || frame.leftAt < victim.leftAt)) victim = frame;
+        }
+        // A diagram in view always draws. When every resident frame is on screen or still rendering, the page holds
+        // more than the cap until frames leave and new diagrams need the room; residency is then bounded by what is in view.
+        victim?.unload();
+      }
+      this.start(this.waiting.shift()!);
     }
   }
 
@@ -88,10 +109,21 @@ export class MermaidFrames implements MermaidRenderer {
     let pending = true;
     let loaded = false;
     let port: MessagePort | undefined;
+    const entry: Resident = {
+      visible: true, leftAt: 0, drawn: false, height: 0,
+      // Back to the pending state at the last drawn height, with the first theme; the next time it is seen it draws again.
+      unload: () => {
+        remove();
+        job.host.style.minHeight = `${entry.height}px`;
+        this.observed.set(job.host, { ...job, resolve: () => undefined });
+        this.observer?.observe(job.host);
+      },
+    };
     const remove = () => {
       frame.removeEventListener('load', load);
       frame.remove();
       this.cancelFrames.delete(cancel);
+      if (this.resident.get(job.host) === entry) this.resident.delete(job.host);
     };
     const finish = (result: FrameResult) => {
       if (!pending) return;
@@ -103,6 +135,11 @@ export class MermaidFrames implements MermaidRenderer {
         port.close();
       }
       if (result !== 'rendered') remove();
+      else {
+        entry.drawn = true;
+        job.host.style.minHeight = '';
+        this.observer?.observe(job.host); // reports whether it is on screen now, and each time that changes
+      }
       this.active--;
       job.resolve(result);
       this.drain();
@@ -122,6 +159,7 @@ export class MermaidFrames implements MermaidRenderer {
           const height = replyHeight(event.data, id);
           if (height === null) { finish('error'); return; }
           frame.height = String(height);
+          entry.height = height;
           finish('rendered');
         };
         port.onmessageerror = () => finish('error');
@@ -134,6 +172,7 @@ export class MermaidFrames implements MermaidRenderer {
     };
 
     this.active++;
+    this.resident.set(job.host, entry);
     this.cancelFrames.add(cancel);
     const timer = setTimeout(() => finish('timeout'), this.o.timeoutMs);
     frame.addEventListener('load', load);
@@ -148,6 +187,7 @@ export class MermaidFrames implements MermaidRenderer {
     this.observed.clear();
     for (const job of this.waiting) job.resolve('error');
     this.waiting.length = 0;
-    for (const cancel of this.cancelFrames) cancel();
+    for (const cancel of [...this.cancelFrames]) cancel();
+    this.resident.clear();
   }
 }

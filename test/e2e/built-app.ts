@@ -53,7 +53,7 @@ export function reportingHeaders(): Record<string, string> {
 export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes = false } = {}): Promise<Served> {
   const served: Served = { reports: [], requests: [] };
   const headers = reportingHeaders();
-  const sandboxHeaders = builtHeaders('/sandbox/mermaid.html');
+  const sandboxHeaders = builtHeaders('/sandbox/mermaid');
   if (enforceTrustedTypes) {
     // Preserve both generated policies and also enforce the Trusted Types directives in this test context.
     expect(headers['content-security-policy-report-only']).toContain("require-trusted-types-for 'script'");
@@ -73,7 +73,12 @@ export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes 
       return;
     }
     served.requests.push(pathname);
-    let file = join(CLIENT, pathname === '/' ? 'index.html' : pathname);
+    // Cloudflare's HTML handling: /sandbox/mermaid serves mermaid.html, and the .html address redirects to it (307).
+    if (pathname === '/sandbox/mermaid.html') {
+      await route.fulfill({ status: 307, body: '', headers: { ...sandboxHeaders, location: '/sandbox/mermaid' } });
+      return;
+    }
+    let file = join(CLIENT, pathname === '/' ? 'index.html' : pathname === '/sandbox/mermaid' ? '/sandbox/mermaid.html' : pathname);
     if (!file.startsWith(CLIENT) || !existsSync(file)) file = join(CLIENT, 'index.html'); // single-page fallback
     const responseHeaders = pathname.startsWith('/sandbox/') ? sandboxHeaders : headers;
     await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...responseHeaders, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
@@ -117,10 +122,14 @@ export async function watch(page: Page): Promise<Seen> {
   page.on('pageerror', (e) => seen.console.push(`page error: ${e.message}`));
   // Any CSP line in the console counts (review Minor 7: connect-src lines are no longer filtered out).
   page.on('console', (m) => { if (/Content Security Policy|Refused to|violates the following|Trusted Type/i.test(m.text())) seen.console.push(m.text()); });
-  await page.exposeFunction('__csp', (disposition: string, text: string) => { (disposition === 'enforce' ? seen.enforced : seen.reportOnly).push(text); });
+  // A violation raised in a subframe (the Mermaid sandbox frames) is recorded with a `frame ` prefix, so a spec can tell
+  // the frame's refusals from the app document's own.
+  await page.exposeFunction('__csp', (disposition: string, text: string, inFrame: boolean) => {
+    (disposition === 'enforce' ? seen.enforced : seen.reportOnly).push(inFrame ? `frame ${text}` : text);
+  });
   await page.addInitScript(() => {
     document.addEventListener('securitypolicyviolation', (e) => {
-      (window as unknown as { __csp(d: string, t: string): void }).__csp(e.disposition, `${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`);
+      (window as unknown as { __csp(d: string, t: string, f: boolean): void }).__csp(e.disposition, `${e.violatedDirective} ${e.blockedURI} ${e.sourceFile}:${e.lineNumber}`, window !== window.top);
     });
   });
   return seen;

@@ -1,3 +1,5 @@
+import { ganttWithinBound } from './gantt-bound';
+
 const MAX_SOURCE_CHARS = 50_000;
 
 function connect(event: MessageEvent<unknown>): void {
@@ -24,6 +26,7 @@ function connect(event: MessageEvent<unknown>): void {
     // The parent creates one frame for each diagram, so its validated request supplies the theme at initialization.
     used = true;
     try {
+      if (!ganttWithinBound(data.source)) throw new Error('gantt scan over the bound');
       const { default: mermaid } = await import('mermaid');
       mermaid.initialize({
         securityLevel: 'strict',

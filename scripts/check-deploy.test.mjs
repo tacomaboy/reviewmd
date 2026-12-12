@@ -19,6 +19,10 @@ function goodRoutes() {
       status: 404,
       headers: {}
     },
+    'https://vault.app.example/sandbox/mermaid': {
+      status: 404,
+      headers: {}
+    },
     'https://vault.app.example/sandbox/mermaid.html': {
       status: 404,
       headers: {}
@@ -89,6 +93,7 @@ describe('checkDeploy', () => {
   test.each([
     '/',
     '/index.html',
+    '/sandbox/mermaid',
     '/sandbox/mermaid.html',
     '/assets/x.js'
   ])('fails when vault path %s returns 200', async (path) => {
@@ -137,6 +142,7 @@ describe('checkDeploy', () => {
     'https://app.example/some/deep/path',
     'https://vault.app.example/',
     'https://vault.app.example/index.html',
+    'https://vault.app.example/sandbox/mermaid',
     'https://vault.app.example/sandbox/mermaid.html',
     'https://vault.app.example/assets/x.js',
     'https://vault.app.example/keys.html',

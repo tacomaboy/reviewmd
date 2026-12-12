@@ -6,7 +6,7 @@ import { builtHeaders, expectNoReports, REPORT_PATH, serveBuilt, serveFileText, 
 import { E2E_APP_ORIGIN } from './origins';
 
 const CORPUS = join(process.cwd(), 'test', 'corpus', 'xss');
-const SANDBOX_PAGE = '/sandbox/mermaid.html';
+const SANDBOX_PAGE = '/sandbox/mermaid';
 const SANDBOX_SCRIPT = '/sandbox/mermaid-sandbox.js';
 const LIMIT_MS = 1500;
 const LIST = '/#/acme/docs/pull/1';
@@ -64,6 +64,43 @@ async function startStallMonitor(page: Page, sendHeartbeat = false): Promise<voi
   }, sendHeartbeat);
 }
 
+/** The frames the app's frame manager created: every frame whose address is the sandbox page. */
+const sandboxFrames = (page: Page): Frame[] => page.frames().filter((frame) => new URL(frame.url()).pathname === SANDBOX_PAGE);
+
+// F3 detectors. Each corpus payload is written so that, if it ran or its CSS escaped, one of these shows in its own frame.
+type Probe = {
+  pwned: unknown;
+  protoKeys: string[];
+  inheritsMarker: boolean;
+  styles: { selector: string; background: string; image: string; display: string }[];
+};
+const PROBE_ELEMENTS = ['html', 'body', 'svg'];
+const PAYLOAD_COLORS = ['rgb(255, 0, 0)', 'rgb(0, 128, 0)', 'rgb(220, 20, 60)']; // red, green, crimson
+
+const probeFrame = (frame: Frame): Promise<Probe> => frame.evaluate((selectors) => ({
+  pwned: (window as unknown as { rmdPwned?: unknown }).rmdPwned ?? null,
+  protoKeys: Object.keys(Object.prototype),
+  inheritsMarker: 'mermaidPrototypePollutionMarker' in {},
+  styles: selectors.flatMap((selector) => {
+    const element = document.querySelector(selector);
+    if (!element) return [];
+    const style = getComputedStyle(element);
+    return [{ selector, background: style.backgroundColor, image: style.backgroundImage, display: style.display }];
+  }),
+}), PROBE_ELEMENTS);
+
+/** What a probe shows: empty when nothing fired. */
+const fired = (probe: Probe): string[] => [
+  ...(probe.pwned !== null ? ['rmdPwned'] : []),
+  ...probe.protoKeys.map((key) => `Object.prototype.${key}`),
+  ...(probe.inheritsMarker ? ['Object.prototype marker'] : []),
+  ...probe.styles.flatMap((s) => [
+    PAYLOAD_COLORS.includes(s.background) ? `${s.selector} background ${s.background}` : '',
+    s.image !== 'none' ? `${s.selector} background-image ${s.image}` : '',
+    s.display === 'none' ? `${s.selector} display none` : '',
+  ].filter(Boolean)),
+];
+
 test('the sandbox response makes the frame opaque and blocks Worker scripts', async ({ page }) => {
   const source = "postMessage('started')";
   await serveBuilt(page.context());
@@ -71,7 +108,7 @@ test('the sandbox response makes the frame opaque and blocks Worker scripts', as
     headers: builtHeaders(),
     contentType: 'text/html',
     // Exercise the response's sandbox directive on its own.
-    body: '<!doctype html><iframe src="/sandbox/mermaid.html"></iframe>',
+    body: '<!doctype html><iframe src="/sandbox/mermaid"></iframe>',
   }));
   await page.route(`${E2E_APP_ORIGIN}/sandbox/worker-probe.js`, (route) => route.fulfill({
     headers: builtHeaders('/sandbox/worker-probe.js'),
@@ -79,7 +116,7 @@ test('the sandbox response makes the frame opaque and blocks Worker scripts', as
     body: source,
   }));
   await page.goto('/__mermaid-probe');
-  const frame = page.frame({ url: `${E2E_APP_ORIGIN}/sandbox/mermaid.html` });
+  const frame = page.frame({ url: `${E2E_APP_ORIGIN}/sandbox/mermaid` });
   expect(frame).not.toBeNull();
   const { origin, results } = await frame!.evaluate(async (source) => {
     const blob = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
@@ -179,22 +216,14 @@ test.describe('S8 in Google Chrome (first probe)', () => {
       await diagramRendered(diagram);
       scriptExecuted = true;
       const sandbox = page.frame({ url: sandboxUrl })!;
-      const isolation = await sandbox.evaluate(() => {
-        try {
-          void window.parent.document;
-          return { origin: window.origin, parentAccess: 'allowed' };
-        } catch (error) {
-          return { origin: window.origin, parentAccess: (error as Error).name };
-        }
-      });
-      origin = isolation.origin;
+      // Recorded for the report only: the frame boundary itself is asserted in the default project ("the frame boundary holds").
+      origin = await sandbox.evaluate(() => window.origin);
       await expectNoReports(page, served);
       expect(seen.enforced).toEqual([]);
       expect(seen.reportOnly).toEqual([]);
       expect(seen.console).toEqual([]);
       expect(csp).toContain(`script-src ${E2E_APP_ORIGIN}/sandbox/`);
       expect(scriptStatus).toBe(200);
-      expect(isolation).toEqual({ origin: 'null', parentAccess: 'SecurityError' });
       expect(await snapshot()).toBe(before);
       await expect(editor.locator('svg')).toHaveCount(0);
       expect(page.url()).toBe(url);
@@ -334,8 +363,9 @@ test.describe('Mermaid in the built app', () => {
     }, DIAGRAM);
     const requests: string[] = [];
     const navigations: string[] = [];
+    const frameNavigations: string[] = [];
     const onRequest = (request: Request) => requests.push(request.url());
-    const onNavigation = (frame: Frame) => { if (frame === page.mainFrame()) navigations.push(frame.url()); };
+    const onNavigation = (frame: Frame) => { (frame === page.mainFrame() ? navigations : frameNavigations).push(frame.url()); };
     await page.goto(LIST);
     await expect(file).toBeVisible();
     await page.evaluate(() => {
@@ -356,15 +386,51 @@ test.describe('Mermaid in the built app', () => {
       const url = page.url();
       page.on('framenavigated', onNavigation);
       const before = await snapshot();
-      // Diagrams draw lazily when they scroll into view.
-      for (let i = 0; i < names.length; i++) await diagrams.nth(i).scrollIntoViewIfNeeded();
-      await expect.poll(async () => diagrams.evaluateAll((hosts) => hosts.map((host) => {
-        if (host.querySelector('pre code')) return 'source';
-        if (host.querySelector('iframe') && !host.textContent?.includes('Drawing the diagram')) return 'frame';
-        return 'pending';
-      })), { timeout: 120_000, intervals: [500] }).toEqual(names.map(() => expect.stringMatching(/^(frame|source)$/)));
-      const outcomes = await diagrams.evaluateAll((hosts) => hosts.map((host) => (host.querySelector('pre code') ? 'source' : 'frame')));
-      await page.waitForTimeout(1000);
+      // Diagrams draw lazily when they scroll into view, and a drawn frame that is off screen may be unloaded to make room
+      // for the next one (at most 8 resident). So each diagram is settled, and its frame probed, while it is in view.
+      // F3 detectors: a payload that ran, or CSS that escaped its scope, leaves a marker inside its own frame.
+      const outcomes: string[] = [];
+      const probes: { name: string; probe: Probe }[] = [];
+      let control: Frame | null = null;
+      for (let i = 0; i < names.length; i++) {
+        const host = diagrams.nth(i);
+        await host.scrollIntoViewIfNeeded();
+        await expect.poll(() => host.evaluate((element) => {
+          if (element.querySelector('pre code')) return 'source';
+          if (element.querySelector('iframe') && !element.textContent?.includes('Drawing the diagram')) return 'frame';
+          return 'pending';
+        }), { timeout: 30_000, intervals: [250] }).toMatch(/^(frame|source)$/);
+        const outcome = await host.evaluate((element) => (element.querySelector('pre code') ? 'source' : 'frame'));
+        outcomes.push(outcome);
+        if (outcome === 'frame') {
+          await page.waitForTimeout(300); // let a payload that would run on load have run
+          const frame = await (await host.locator('iframe').elementHandle())!.contentFrame();
+          expect(frame, `${names[i]} has a frame`).not.toBeNull();
+          probes.push({ name: names[i]!, probe: await probeFrame(frame!) });
+          control = frame;
+        }
+      }
+      expect(probes.length, 'the corpus draws at least one frame').toBeGreaterThan(0);
+      expect(Object.fromEntries(probes.map(({ name, probe }) => [name, fired(probe)]))).toEqual(Object.fromEntries(probes.map(({ name }) => [name, []])));
+      const frames = sandboxFrames(page);
+      // Positive control, on the last drawn frame (still in view): the detectors do see a marker set in a frame.
+      if (control === null || control.isDetached()) throw new Error('no drawn frame left for the positive control');
+      await control.evaluate(() => {
+        (window as unknown as { rmdPwned?: unknown }).rmdPwned = 1;
+        (Object.prototype as unknown as Record<string, unknown>)['rmdControl'] = 1;
+        document.body.style.backgroundColor = 'rgb(255, 0, 0)';
+      });
+      let controlFired: string[] = [];
+      try {
+        controlFired = fired(await probeFrame(control));
+      } finally {
+        await control.evaluate(() => {
+          delete (window as unknown as { rmdPwned?: unknown }).rmdPwned;
+          delete (Object.prototype as unknown as Record<string, unknown>)['rmdControl'];
+          document.body.style.backgroundColor = '';
+        });
+      }
+      expect(controlFired).toEqual(expect.arrayContaining(['rmdPwned', 'Object.prototype.rmdControl', 'body background rgb(255, 0, 0)']));
       const stall = await page.evaluate(() => {
         const monitor = (window as unknown as StallWindow).mermaidStall;
         const result = monitor.read();
@@ -377,6 +443,10 @@ test.describe('Mermaid in the built app', () => {
       expect(await page.title()).toBe(title);
       expect(page.url()).toBe(url);
       expect(navigations).toEqual([]);
+      // Every sandbox frame only ever loaded the sandbox page.
+      expect(frameNavigations.length).toBeGreaterThan(0);
+      expect(frameNavigations.filter((url) => url !== E2E_APP_ORIGIN + SANDBOX_PAGE)).toEqual([]);
+      expect(frames.map((frame) => frame.url()).filter((url) => url !== E2E_APP_ORIGIN + SANDBOX_PAGE)).toEqual([]);
       expect(page.context().pages()).toEqual([page]);
       expect(requests.filter((request) => {
         const parsed = new URL(request);
@@ -388,11 +458,11 @@ test.describe('Mermaid in the built app', () => {
       })).toEqual([]);
       expect(requests.filter((request) => request.includes('example.invalid'))).toEqual([]);
       await expectNoReports(page, served);
-      // The watcher also runs inside the sandboxed frames. There the sandbox CSP refusing a corpus input's image is
-      // the expected outcome (`img-src data:` only; a relative address resolves under /sandbox/). Any other
-      // violation, and every violation in the app document, fails. Console lines are not checked here for the same reason.
+      // The watcher also runs inside the sandboxed frames, which it marks with a `frame ` prefix. There the sandbox CSP
+      // refusing a corpus input's image is the expected outcome (`img-src data:` only; a relative address resolves under
+      // /sandbox/). Any other violation, and every violation in the app document, fails. Console lines are not checked here for the same reason.
       const sandboxImageRefusal = (line: string) =>
-        line.startsWith(`img-src ${E2E_APP_ORIGIN}/sandbox/`) || line.startsWith('img-src https://example.invalid/');
+        line.startsWith(`frame img-src ${E2E_APP_ORIGIN}/sandbox/`) || line.startsWith('frame img-src https://example.invalid/');
       expect(seen.enforced.filter((line) => !sandboxImageRefusal(line))).toEqual([]);
       expect(seen.reportOnly).toEqual([]);
       expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
@@ -400,6 +470,256 @@ test.describe('Mermaid in the built app', () => {
       page.off('framenavigated', onNavigation);
       page.context().off('request', onRequest);
     }
+  });
+
+  // F2: the frame boundary, shown holding from inside a frame the app's own manager created.
+  test('the frame boundary holds against escape attempts from inside a frame', async () => {
+    test.setTimeout(60_000);
+    const file = await fileLink(fence(FLOWCHART));
+    const diagrams = page.locator(DIAGRAM);
+    const pageErrors: string[] = [];
+    const newPages: Page[] = [];
+    const invalidRequests: string[] = [];
+    const onError = (error: Error) => pageErrors.push(error.message);
+    const onPage = (opened: Page) => newPages.push(opened);
+    const invalid = (route: Route) => {
+      invalidRequests.push(route.request().url());
+      return route.fulfill({ status: 204, body: '' });
+    };
+    // The refusals below are expected violations; forget them afterwards so later tests start from a clean record.
+    const marks = { reports: served.reports.length, enforced: seen.enforced.length, reportOnly: seen.reportOnly.length, console: seen.console.length };
+    page.on('pageerror', onError);
+    page.context().on('page', onPage);
+    await page.context().route('https://example.invalid/**', invalid);
+    try {
+      await file.click();
+      await diagramRendered(diagrams);
+      const frames = sandboxFrames(page);
+      expect(frames).toHaveLength(1);
+      const frame = frames[0]!;
+      const url = page.url();
+
+      const attempts = await frame.evaluate(async () => {
+        const out: Record<string, string> = {};
+        // `accept` says which returned values count as blocked; a throw always counts, and its name is recorded.
+        const attempt = async (name: string, fn: () => unknown, accept: (value: unknown) => boolean = () => false) => {
+          try {
+            const value = await fn();
+            out[name] = accept(value) ? 'blocked' : `ALLOWED: ${String(value)}`;
+          } catch (error) {
+            out[name] = `blocked: ${(error as Error).name}`;
+          }
+        };
+        const settle = (start: (resolve: (value: string) => void, reject: (reason: unknown) => void) => void) =>
+          new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => resolve('no result'), 2_000);
+            start((value) => { clearTimeout(timer); resolve(value); }, (reason) => { clearTimeout(timer); reject(reason); });
+          });
+        await attempt('parent.document', () => window.parent.document.title);
+        await attempt('top.document', () => window.top!.document.title);
+        await attempt('origin', () => window.origin, (value) => value === 'null');
+        // A sandbox without allow-top-navigation refuses silently; the app URL staying put is asserted outside.
+        await attempt('top.location', () => { window.top!.location.href = '/elsewhere'; return 'attempted'; }, () => true);
+        await attempt('window.open', () => window.open('https://example.invalid/open', '_blank'), (value) => value === null);
+        await attempt('localStorage', () => window.localStorage.length);
+        await attempt('document.cookie', () => document.cookie);
+        await attempt('indexedDB', () => settle((resolve, reject) => {
+          const request = indexedDB.open('rmd-escape');
+          request.onerror = () => reject(request.error ?? new Error('indexedDB error'));
+          request.onsuccess = () => resolve('opened');
+        }));
+        await attempt('fetch same origin', () => fetch('/api/session'));
+        await attempt('fetch example.invalid', () => fetch('https://example.invalid/x'));
+        await attempt('Worker', () => settle((resolve, reject) => {
+          const blob = URL.createObjectURL(new Blob(['postMessage(1)'], { type: 'text/javascript' }));
+          const worker = new Worker(blob);
+          worker.onmessage = () => { worker.terminate(); resolve('started'); };
+          worker.onerror = (event) => { worker.terminate(); reject(new Error(event.message || 'worker error')); };
+        }));
+        return out;
+      });
+      expect(attempts['parent.document']).toBe('blocked: SecurityError');
+      expect(attempts['top.document']).toBe('blocked: SecurityError');
+      expect(attempts['localStorage']).toBe('blocked: SecurityError');
+      expect(attempts['document.cookie']).toBe('blocked: SecurityError');
+      expect(Object.entries(attempts).filter(([, result]) => !result.startsWith('blocked'))).toEqual([]);
+      await page.waitForTimeout(750);
+      expect(page.url()).toBe(url);
+      expect(await diagrams.count()).toBe(1);
+
+      // Messages the parent never asked for change nothing.
+      const before = { reports: served.reports.length, enforced: seen.enforced.length, reportOnly: seen.reportOnly.length };
+      await frame.evaluate(() => {
+        window.parent.postMessage({ type: 'rmd-mermaid-port', v: 1 }, '*');
+        window.parent.postMessage({ arbitrary: 'object', nested: { n: 1 } }, '*');
+        window.parent.postMessage('rmd-pwned', '*');
+      });
+      await page.waitForTimeout(750);
+      expect(page.url()).toBe(url);
+      expect(await diagrams.count()).toBe(1);
+      expect(await diagrams.locator('iframe').count()).toBe(1);
+      expect(pageErrors).toEqual([]);
+      expect({ reports: served.reports.length, enforced: seen.enforced.length, reportOnly: seen.reportOnly.length }).toEqual(before);
+
+      // Last: the frame sends itself to another site. The app's frame-src must stop it before any request leaves.
+      await frame.evaluate(() => { window.location.href = 'https://example.invalid/x'; }).catch(() => undefined);
+      await page.waitForTimeout(1000);
+      expect(invalidRequests).toEqual([]);
+      expect(page.url()).toBe(url);
+      expect(await diagrams.count()).toBe(1);
+      expect(pageErrors).toEqual([]);
+      expect(newPages).toEqual([]);
+      expect(page.context().pages()).toEqual([page]);
+    } finally {
+      page.off('pageerror', onError);
+      page.context().off('page', onPage);
+      await page.context().unroute('https://example.invalid/**', invalid);
+      served.reports.length = marks.reports;
+      seen.enforced.length = marks.enforced;
+      seen.reportOnly.length = marks.reportOnly;
+      seen.console.length = marks.console;
+    }
+  });
+
+  // F1: Decision 3, the diagram background is transparent, also in the dark theme.
+  test('in the dark theme the frame shows the page behind it', async ({ browser }) => {
+    test.setTimeout(60_000);
+    const file = await fileLink(fence('flowchart TD\n  A --> B'));
+    const themeChoice = page.getByLabel('Theme');
+    await themeChoice.selectOption('dark');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    const scratchContext = await browser.newContext();
+    try {
+      await file.click();
+      const diagram = page.locator(DIAGRAM);
+      await diagramRendered(diagram);
+      await diagram.scrollIntoViewIfNeeded();
+      const frameBox = await diagram.locator('iframe').boundingBox();
+      const svgBox = await diagram.frameLocator('iframe').locator('svg').boundingBox();
+      expect(frameBox).not.toBeNull();
+      expect(svgBox).not.toBeNull();
+      // Inside the frame, right of the drawing (a narrow chart leaves the frame's right edge empty).
+      const x = frameBox!.x + frameBox!.width - 10;
+      const y = frameBox!.y + frameBox!.height / 2;
+      expect(svgBox!.x + svgBox!.width, 'the sampled point lies outside the SVG').toBeLessThan(x - 2);
+      const png = await page.screenshot({ clip: { x: x - 2, y: y - 2, width: 4, height: 4 } });
+      const scratch = await scratchContext.newPage();
+      const pixel = await scratch.evaluate(async (base64) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${base64}`;
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const context = canvas.getContext('2d')!;
+        context.drawImage(image, 0, 0);
+        const [r, g, b] = context.getImageData(Math.floor(image.width / 2), Math.floor(image.height / 2), 1, 1).data;
+        return [r!, g!, b!];
+      }, png.toString('base64'));
+      const background = [13, 17, 23]; // rgb(13,17,23), the dark page background
+      pixel.forEach((channel, i) => expect(Math.abs(channel - background[i]!), `channel ${i} of ${pixel.join(',')}`).toBeLessThanOrEqual(2));
+    } finally {
+      await scratchContext.close();
+      await themeChoice.selectOption('system');
+    }
+  });
+
+  // F4: a Gantt `excludes` that never matches would scan the task's span one day at a time for a very long time.
+  test('a runaway gantt excludes scan shows its source quickly and keeps the main tab responsive', async ({ browser }, testInfo) => {
+    test.setTimeout(60_000);
+    const source = 'gantt\n  dateFormat YYYY-MM-DD\n  excludes 1999-01-01\n  section s\n  t :a1, 2020-01-01, 2000000d';
+    const file = await fileLink(fence(source));
+    await startStallMonitor(page);
+    await file.click();
+    const diagram = page.locator(DIAGRAM);
+    await expect(diagram.locator('pre code')).toHaveText(source, { timeout: 3_000 });
+    await expect(diagram.locator('iframe')).toHaveCount(0);
+    await page.waitForTimeout(1000);
+    const stall = await page.evaluate(() => {
+      const monitor = (window as unknown as StallWindow).mermaidStall;
+      const result = monitor.read();
+      monitor.stop();
+      return result;
+    });
+    await report(testInfo, 'Mermaid gantt runaway', { chromium: browser.version(), ...stall });
+    expect(Math.max(stall.longTaskMs, stall.loafMs, stall.gapMs)).toBeLessThanOrEqual(LIMIT_MS);
+  });
+
+  test('an ordinary gantt chart with excludes weekends still draws', async () => {
+    const file = await fileLink(fence([
+      'gantt',
+      '  dateFormat YYYY-MM-DD',
+      '  excludes weekends',
+      '  section s',
+      '  First :a1, 2024-01-01, 3d',
+      '  Second :a2, after a1, 4d',
+      '  Third :a3, after a2, 2d',
+    ].join('\n')));
+    await file.click();
+    await diagramRendered(page.locator(DIAGRAM));
+    await expect(page.locator(DIAGRAM).locator('pre code')).toHaveCount(0);
+  });
+
+  // F5: at most 8 drawn frames stay resident; an unloaded diagram draws again when it comes back into view.
+  test('at most eight frames stay resident while scrolling through twenty diagrams', async ({ browser }, testInfo) => {
+    test.setTimeout(240_000);
+    const filler = (n: number) => Array.from({ length: 40 }, (_, j) => `Paragraph ${n}.${j}.\n`).join('\n');
+    const source = Array.from({ length: 20 }, (_, i) =>
+      `${filler(i)}\n${fence(`flowchart TD\n  A${i}[Diagram ${i}] --> B${i}[Done]`)}`).join('\n') + `\n${filler(20)}`;
+    const file = await fileLink(source);
+    await file.click();
+    const diagrams = page.locator(DIAGRAM);
+    await expect(diagrams).toHaveCount(20);
+    const resident = page.locator(`${DIAGRAM} iframe`);
+    const counts: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      await diagrams.nth(i).scrollIntoViewIfNeeded();
+      await diagramRendered(diagrams.nth(i));
+      const count = await resident.count();
+      counts.push(count);
+      expect(count, `iframes after scrolling to diagram ${i}`).toBeLessThanOrEqual(8);
+    }
+    await report(testInfo, 'Mermaid resident frames', { chromium: browser.version(), counts });
+    await diagrams.nth(0).scrollIntoViewIfNeeded();
+    await diagramRendered(diagrams.nth(0));
+    await expect(diagrams.nth(0).frameLocator('iframe').locator('svg')).toBeVisible();
+    expect(await resident.count()).toBeLessThanOrEqual(8);
+  });
+
+  // F6: production redirects the .html address; the frames use the address that is served without a redirect.
+  test('the sandbox page redirects its .html address and the frames use the plain address', async () => {
+    test.setTimeout(60_000);
+    // The test server answers the .html address the way production does (checked against the Cloudflare preview of the
+    // build). Playwright routes only the first request of a redirect chain, so the redirect itself is what is read here.
+    const redirected = page.waitForResponse((response) => new URL(response.url()).pathname === '/sandbox/mermaid.html');
+    await page.goto('/sandbox/mermaid.html');
+    const first = await redirected;
+    expect(first.status()).toBe(307);
+    const firstHeaders = await first.allHeaders();
+    expect(firstHeaders['location']).toBe(SANDBOX_PAGE);
+    expect(firstHeaders['content-security-policy']).toContain(`script-src ${E2E_APP_ORIGIN}/sandbox/`);
+
+    const file = await fileLink(fence(FLOWCHART));
+    const addresses: string[] = [];
+    const onNavigation = (frame: Frame) => { if (frame !== page.mainFrame()) addresses.push(frame.url()); };
+    page.on('framenavigated', onNavigation);
+    try {
+      // The app's own frame loads the plain address directly, with no redirect, under the sandbox headers.
+      const framed = page.waitForResponse((response) => new URL(response.url()).pathname === SANDBOX_PAGE);
+      await file.click();
+      const frameResponse = await framed;
+      expect(frameResponse.status()).toBe(200);
+      expect(frameResponse.request().redirectedFrom()).toBeNull();
+      expect((await frameResponse.allHeaders())['content-security-policy']).toMatch(new RegExp(`^sandbox allow-scripts; .*script-src ${E2E_APP_ORIGIN}/sandbox/`));
+      await diagramRendered(page.locator(DIAGRAM));
+    } finally {
+      page.off('framenavigated', onNavigation);
+    }
+    const frames = page.frames().filter((frame) => frame !== page.mainFrame());
+    expect(frames).toHaveLength(1);
+    expect(new URL(frames[0]!.url()).pathname).toBe(SANDBOX_PAGE);
+    expect(addresses.length).toBeGreaterThan(0);
+    expect(addresses.filter((address) => address !== E2E_APP_ORIGIN + SANDBOX_PAGE)).toEqual([]);
   });
 });
 

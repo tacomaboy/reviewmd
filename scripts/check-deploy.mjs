@@ -23,7 +23,7 @@ function sameSite(a, b) {
 export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.fetch }) {
   const failures = [];
   const appPaths = ['/#/x', '/some/deep/path'];
-  const vaultPaths = ['/', '/index.html', '/sandbox/mermaid.html', '/assets/x.js'];
+  const vaultPaths = ['/', '/index.html', '/sandbox/mermaid', '/sandbox/mermaid.html', '/assets/x.js'];
 
   // Normalize origins (strip trailing slash)
   appOrigin = appOrigin.replace(/\/$/, '');
