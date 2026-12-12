@@ -87,4 +87,18 @@ describe('R110: clearing raw HTML in the Worker', () => {
     expect(await cleared('<p align="center">\n  <img src="docs/logo.png" alt="Logo" width="120">\n</p>')).toEqual([true]);
     expect(await cleared('<details>\n<summary>More</summary>\n\nBody.\n\n</details>'.split('\n\n')[0]!)).toEqual([true]);
   });
+
+  test('image and picture wrappers fit only with their weight and depth reserved', async () => {
+    const block = '<div><img src="logo.png"><picture><source srcset="dark.png"><img src="light.png"></picture></div>';
+    const parse = await createDocParser();
+    // Five preview elements, three parse5 document elements, and two image wrappers.
+    const extra = PREVIEW_EXTRA + 5 + 3 + 2;
+    const doc = parse(block);
+    expect(htmlClearance(doc, { budget: extra })).toEqual({ cleared: [true], weight: extra });
+    expect(htmlClearance(doc, { budget: extra - 1 })).toEqual({ cleared: [false], weight: 0 });
+    // Below the preview box: div, wrapper, picture, img. The chip itself takes one more level.
+    const at = MAX_DOC_DEPTH - PREVIEW_LEVELS - 4 - 1;
+    expect(htmlClearance(parse('> '.repeat(at) + block)).cleared).toEqual([true]);
+    expect(htmlClearance(parse('> '.repeat(at + 1) + block)).cleared).toEqual([false]);
+  });
 });

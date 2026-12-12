@@ -1,6 +1,8 @@
 import type { OpName, OpRequest, PrRef } from './types';
 
 export const MAX_BODY_CHARS = 65_536;
+/** Maximum rendered HTML length scanned for Camo image URLs, in UTF-16 code units. */
+export const CAMO_HTML_CHARS = 2 * 1024 * 1024;
 
 type Field =
   | { k: 'str'; min: number; max: number; re?: RegExp }

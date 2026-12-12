@@ -23,6 +23,10 @@ const SOFT_BREAK_WEIGHT = 2;
  * text); counted as 2 more, which also covers part of what an opened disclosure draws.
  */
 export const PREVIEW_EXTRA = 2;
+/** One level and one node for a preview image or picture's placeholder link, reserved before any result arrives. */
+export function hasPreviewImageWrapper(tag: string, parentTag: string): boolean {
+  return tag === 'picture' || (tag === 'img' && parentTag !== 'picture');
+}
 /** What each column of a table adds to the weight, beyond its cells (see drawnWeight). */
 export const TABLE_COLUMN_WEIGHT = 3;
 

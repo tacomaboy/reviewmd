@@ -14,6 +14,8 @@ import { Node as PmNode } from '@milkdown/kit/prose/model';
 import { Plugin, PluginKey } from '@milkdown/kit/prose/state';
 import { type DecorationSet, DecorationSet as Decorations, type EditorView } from '@milkdown/kit/prose/view';
 import { $prose, $view } from '@milkdown/kit/utils';
+import type { Gateway, PrRef } from '../../../shared/gateway/types';
+import { ImageLoader } from '../images';
 import type { LinkContext } from '../links';
 import type { GuardedText } from '../parse-guard';
 import { analyzeSource } from '../source';
@@ -60,6 +62,11 @@ export type ReviewEditorOptions = {
   mermaid: MermaidRenderer;
   /** Where relative links go: the file on GitHub at the PR's head commit. Without it, relative links are plain text. */
   links?: LinkContext;
+  /**
+   * Task 17: where images come from (with `links`, which names the commit and the file). The editor owns one image loader
+   * and destroys it with itself. Without it, nothing is fetched and each image shows its description.
+   */
+  images?: { gateway: Gateway; pr: PrRef };
 };
 
 const decorationsKey = new PluginKey<DecorationSet>('rmd-decorations');
@@ -136,14 +143,15 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
     },
   }));
 
+  const loader = o.images !== undefined && o.links !== undefined ? new ImageLoader(o.images.gateway, o.images.pr, o.links.headOid, o.links.path) : undefined;
   const views = [
     $view(frontMatterSchema.node, () => frontMatterView),
-    $view(htmlBlockSchema.node, () => htmlBlockView(o.links, (node) => previewable.has(node))),
+    $view(htmlBlockSchema.node, () => htmlBlockView(o.links, (node) => previewable.has(node), undefined, loader)),
     $view(mathBlockSchema.node, () => mathBlockView),
     $view(alertSchema.node, () => alertView),
     $view(mermaidSchema.node, () => mermaidView({ mermaid: o.mermaid, theme: o.theme, attached })),
     $view(codeBlockSchema.node, () => codeBlockView),
-    $view(safeImageSchema.node, () => imageView),
+    $view(safeImageSchema.node, () => imageView(loader)),
     $view(safeLinkSchema.mark, () => linkView(o.links)),
   ];
 
@@ -188,6 +196,7 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
   }
   if (failed !== null || refused !== null || built === null) {
     // Fail closed: a document the schema refuses is not shown (DocumentView offers the source instead).
+    loader?.destroy();
     await editor.destroy(true).catch(() => {});
     el.replaceChildren();
     throw failed ?? refused ?? new Error(DOCUMENT_REFUSED);
@@ -206,6 +215,6 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
     doc,
     sourceMap,
     setDecorations: (d) => { view.dispatch(view.state.tr.setMeta(decorationsKey, d)); },
-    destroy: () => { void editor.destroy(); },
+    destroy: () => { loader?.destroy(); void editor.destroy(); },
   };
 }

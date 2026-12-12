@@ -149,14 +149,205 @@ ${deep}
     expect(scroll).toHaveBeenCalledOnce();
   });
 
-  test('images keep a validated address but load nothing yet', async () => {
-    const { el } = await open('![alt text](img/a.png "t") ![bad](javascript:alert(1))\n');
-    expect(el.querySelectorAll('img:not(.ProseMirror-separator)')).toHaveLength(0);
+  test('without an image source, images load nothing and the document never carries their address', async () => {
+    const { el } = await open('![alt text](img/a.png "t") ![bad](javascript:alert(1))\n\n<p align="center"><img src="logo.png" alt="Logo"></p>\n');
+    expect(el.querySelectorAll('img:not(.ProseMirror-separator)[src]')).toHaveLength(0);
     const ph = el.querySelectorAll('[data-node="image"]');
     expect(ph).toHaveLength(1);
-    expect(ph[0]!.getAttribute('data-src')).toBe('img/a.png');
-    expect(ph[0]!.textContent).toContain('alt text');
+    expect(ph[0]!.textContent).toBe('Image: alt text');
+    expect(el.innerHTML).not.toContain('img/a.png');
+    expect(el.innerHTML).not.toContain('logo.png');
     expect(el.textContent).toContain('bad');
+  });
+
+  describe('Task 17: images load through the editor\'s own loader, lazily', () => {
+    const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    const links = { owner: 'acme', repo: 'docs', headOid: 'b'.repeat(40), path: 'docs/guide.md' };
+    const pr = { owner: 'acme', repo: 'docs', number: 1 };
+    let visible: ((target?: Element) => void) | null = null;
+    let disconnected = 0;
+    function fakeIO() {
+      const watched = new Set<Element>();
+      class IO {
+        private readonly cb: IntersectionObserverCallback;
+        constructor(cb: IntersectionObserverCallback) {
+          this.cb = cb;
+          visible = (only) => this.cb(Array.from(watched).filter((target) => only === undefined || target === only)
+            .map((target) => ({ target, isIntersecting: true }) as IntersectionObserverEntry), this as never);
+        }
+        observe(el: Element) { watched.add(el); }
+        unobserve(el: Element) { watched.delete(el); }
+        disconnect() { watched.clear(); disconnected++; }
+      }
+      vi.stubGlobal('IntersectionObserver', IO);
+    }
+    function gateway() {
+      const ops: string[] = [];
+      const gw = {
+        call: vi.fn(async (req: { op: string; vars: Record<string, string> }) => {
+          ops.push(`${req.op}:${req.vars.path ?? req.vars.sha ?? ''}`);
+          if (req.op === 'resolvePath') return { ok: true, data: { kind: 'file', blobSha: '1'.repeat(40), size: 70 } };
+          if (req.op === 'getImageBlob') return { ok: true, data: { base64: PNG, size: 70 } };
+          return { ok: false, error: { code: 'invalid', message: 'x' } };
+        }),
+      };
+      return { gw, ops };
+    }
+    afterEach(() => { vi.unstubAllGlobals(); visible = null; });
+
+    test('nothing is fetched until the image nears the viewport; then a blob: address, and the preview logo too', async () => {
+      fakeIO();
+      const made: string[] = [];
+      const revoked: string[] = [];
+      vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => { const u = `blob:${location.origin}/${made.length + 1}`; made.push(u); return u; }, revokeObjectURL: (u: string) => revoked.push(u) }));
+      const { gw, ops } = gateway();
+      const el = document.createElement('div');
+      document.body.append(el);
+      const g = await guarded('![A chart](img/a.png)\n\n<p align="center"><img src="../logo.png" alt="Logo" width="80"></p>\n');
+      const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub, links, images: { gateway: gw as never, pr } });
+      opened.push(ed);
+      expect(ops).toEqual([]);
+      visible!();
+      await vi.waitFor(() => expect(el.querySelectorAll('img[src^="blob:"]')).toHaveLength(2));
+      expect(ops).toEqual(['resolvePath:docs/img/a.png', 'resolvePath:logo.png', 'getImageBlob:' + '1'.repeat(40)]); // one blob SHA, fetched once
+      expect(el.querySelector('[data-node="image"] img')?.getAttribute('alt')).toBe('A chart');
+      expect(el.querySelector('[data-role="html-preview"] img')?.getAttribute('width')).toBe('80');
+      ed.destroy();
+      opened.splice(opened.indexOf(ed), 1);
+      expect(revoked).toEqual(made);
+      expect(disconnected).toBeGreaterThan(0);
+    });
+
+    test('the drawn weight is what the Worker counted, before and after images load', async () => {
+      fakeIO();
+      vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => `blob:${location.origin}/x`, revokeObjectURL: () => {} }));
+      const { gw, ops } = gateway();
+      const el = document.createElement('div');
+      document.body.append(el);
+      const g = await guarded('Text ![a](a.png) and ![b](https://example.com/b.png)\n\n![c](c.png)\n\n<div align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="d.png 1x, d2.png 2x"><img src="fallback.png" srcset="l.png 1x, l2.png 2x" alt="L"></picture></div>\n');
+      const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub, links, images: { gateway: gw as never, pr } });
+      opened.push(ed);
+      const count = () => { let n = 1; const walk = (x: Node) => { for (const c of Array.from(x.childNodes)) { n++; walk(c); } }; walk(el.querySelector('.ProseMirror')!); return n; };
+      const before = count();
+      visible!();
+      await vi.waitFor(() => expect(el.querySelectorAll('[data-node="image"] img')).toHaveLength(2));
+      await vi.waitFor(() => expect(el.querySelector('[data-node="image"][href="https://example.com/b.png"]')).not.toBeNull());
+      await vi.waitFor(() => expect(el.querySelector('[data-role="html-preview"] img')?.getAttribute('src')).toMatch(/^blob:/));
+      expect(ops.filter((op) => op.startsWith('resolvePath:')).sort()).toEqual([
+        'resolvePath:docs/a.png', 'resolvePath:docs/c.png', 'resolvePath:docs/d.png', 'resolvePath:docs/l.png',
+      ]);
+      expect(count()).toBe(before);
+      expect(el.querySelector('source')?.getAttribute('srcset')).toMatch(/^blob:/);
+    });
+
+    test('the first visible external image batches the offscreen Markdown and preview images', async () => {
+      fakeIO();
+      const { gw } = gateway();
+      const urls = ['first', 'source', 'fallback', 'later'].map((name) => `https://example.com/${name}.png`);
+      const camo = 'https://camo.githubusercontent.com/digest';
+      const html = urls.map((url, i) => `<p><img src="${camo}/${i}" data-canonical-src="${url}"></p>`).join('');
+      gw.call.mockResolvedValue({ ok: true, data: { html } } as never);
+      const el = document.createElement('div');
+      document.body.append(el);
+      const g = await guarded(`![First](${urls[0]})\n\n`
+        + `<div><picture><source srcset="${urls[1]} 1x, https://example.com/ignored.png 2x"><img src="${urls[2]}" alt="Picture"></picture></div>\n\n`
+        + `![Later](${urls[3]})\n`);
+      const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub, links, images: { gateway: gw as never, pr } });
+      opened.push(ed);
+      expect(gw.call).not.toHaveBeenCalled();
+      const first = el.querySelector('[data-node="image"]')!;
+      visible!(first);
+      await vi.waitFor(() => expect(el.querySelector('img[alt="First"]')?.getAttribute('src')).toBe(`${camo}/0`));
+      expect(el.querySelector('img[alt="Picture"]')?.hasAttribute('src')).toBe(false);
+      expect(el.querySelector('img[alt="Later"]')).toBeNull();
+      visible!();
+      await vi.waitFor(() => {
+        expect(el.querySelector('source')?.getAttribute('srcset')).toBe(`${camo}/1`);
+        expect(el.querySelector('img[alt="Picture"]')?.getAttribute('src')).toBe(`${camo}/2`);
+        expect(el.querySelector('img[alt="Later"]')?.getAttribute('src')).toBe(`${camo}/3`);
+      });
+      expect(gw.call.mock.calls).toEqual([[{ op: 'renderMarkdown', pr, vars: { text: urls.map((url) => `![](<${url}>)\n`).join('\n') } }]]);
+    });
+
+    test('Markdown, preview images and picture sources share the same 200 slots in document order', async () => {
+      fakeIO();
+      vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => `blob:${location.origin}/x`, revokeObjectURL: () => {} }));
+      const { gw, ops } = gateway();
+      const el = document.createElement('div');
+      document.body.append(el);
+      const g = await guarded('![a](a.png)\n\n'.repeat(198)
+        + '<div><img src="logo.png"><picture><source srcset="dark.png"><img src="fallback.png" alt="Logo"></picture>'
+        + '<img src="over-preview.png" alt="Over cap"></div>\n\n'
+        + '![over](over.png)\n');
+      const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub, links, images: { gateway: gw as never, pr } });
+      opened.push(ed);
+      expect(ops).toEqual([]);
+      visible!();
+      const preview = el.querySelector('[data-role="html-preview"]')!;
+      await vi.waitFor(() => {
+        expect(el.querySelectorAll('[data-node="image"] img[src^="blob:"]')).toHaveLength(198);
+        expect(preview.querySelector('img[src^="blob:"]')).not.toBeNull();
+        expect(preview.querySelector('picture source')?.getAttribute('srcset')).toMatch(/^blob:/);
+      });
+      expect(preview.querySelector('picture img')?.hasAttribute('src')).toBe(false);
+      expect(preview.querySelector('picture')?.closest('a')).toBeNull();
+      expect(preview.querySelector('img[alt="Over cap"]')?.closest('a')?.getAttribute('href')).toBe(
+        `https://github.com/acme/docs/blob/${links.headOid}/docs/over-preview.png`,
+      );
+      expect(el.querySelector('[data-node="image"][href$="/over.png"]')).not.toBeNull();
+      expect(ops.filter((op) => op.startsWith('resolvePath:'))).toEqual([
+        'resolvePath:docs/a.png', 'resolvePath:docs/logo.png', 'resolvePath:docs/dark.png',
+      ]);
+    });
+
+    test('preview placeholders link to their originals while preserving existing links and the drawn shape', async () => {
+      fakeIO();
+      const { gw } = gateway();
+      gw.call.mockResolvedValue({ ok: false, error: { code: 'invalid', message: 'x' } });
+      const el = document.createElement('div');
+      document.body.append(el);
+      const g = await guarded(
+        '<div><img src="missing%20image.png" alt="Relative">'
+        + '<img src="https://example.com/unmapped.png" alt="External">'
+        + '<a href="destination.md"><b><img src="other.png" alt="Linked"></b></a>'
+        + '<img src="../../escape.png" alt="Escape"><img src="#section" alt="Fragment">'
+        + '<picture><source srcset="variant.png"><img src="fallback.png" alt="Picture"></picture>'
+        + '<picture><source srcset="linkable.png"><img src="' + '图'.repeat(920) + '.png" alt="Linkable source"></picture></div>\n',
+      );
+      const ed = await createReviewEditor(el, { doc: g.doc, theme: 'light', mermaid: stub, links, images: { gateway: gw as never, pr } });
+      opened.push(ed);
+      const preview = el.querySelector('[data-role="html-preview"]')!;
+      const shape = () => {
+        const nodes = Array.from(preview.querySelectorAll('*'));
+        let depth = 0;
+        for (const node of nodes) {
+          let level = 1;
+          for (let parent = node.parentElement; parent !== preview; parent = parent!.parentElement) level++;
+          depth = Math.max(depth, level);
+        }
+        return { nodes: nodes.length, depth };
+      };
+      const before = shape();
+      expect(preview.querySelectorAll('span > img, span > picture')).toHaveLength(7);
+      expect(preview.querySelectorAll('a[href]')).toHaveLength(1);
+      visible!();
+      await vi.waitFor(() => expect(preview.querySelectorAll('a[href]')).toHaveLength(5));
+      const href = (alt: string) => preview.querySelector(`img[alt="${alt}"]`)?.closest('a')?.getAttribute('href');
+      const base = `https://github.com/acme/docs/blob/${links.headOid}/docs/`;
+      expect(href('Relative')).toBe(base + 'missing%20image.png');
+      expect(href('External')).toBe('https://example.com/unmapped.png');
+      expect(href('Linked')).toBe(base + 'destination.md');
+      expect(href('Picture')).toBe(base + 'fallback.png');
+      expect(href('Linkable source')).toBe(base + 'linkable.png');
+      expect(href('Escape')).toBeUndefined();
+      expect(href('Fragment')).toBeUndefined();
+      expect(preview.querySelector('a a, [src], [srcset]')).toBeNull();
+      for (const link of preview.querySelectorAll('a[href]')) {
+        expect(link.getAttribute('target')).toBe('_blank');
+        expect(link.getAttribute('rel')).toBe('noopener noreferrer nofollow');
+      }
+      expect(shape()).toEqual(before);
+    });
   });
 
   test('inline raw HTML is shown as text', async () => {

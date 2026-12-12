@@ -2,7 +2,7 @@
 // operation name AND the exact stored query text. Anything else is a 404, so a request outside the catalog fails loudly.
 // Never imported by src/, worker/, vault/ or shared/, and never part of a build.
 import * as Q from '../../shared/gateway/queries.ts';
-import { BASE_OID, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_SHA, INSTALLED_OWNERS, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
+import { BASE_OID, CAMO_IMAGE, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_PR, IMAGE_SHA, INSTALLED_OWNERS, MAPPED_IMAGE, fixtureImageBlobs, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
 import { MOCK_APP, MOCK_VIEWER } from './app.ts';
 
 export type RecordedRequest = { method: string; path: string; op: string | null; status: number };
@@ -78,7 +78,7 @@ export function createMockGitHub(): MockGitHub {
   const allThreads = () => prs.flatMap((p) => p.threads.map((t) => ({ p, t })));
   const allComments = () => allThreads().flatMap(({ p, t }) => t.comments.map((c) => ({ p, t, c })));
 
-  function handleGql(op: string, v: Rec, token: string): GqlResult {
+  async function handleGql(op: string, v: Rec, token: string): Promise<GqlResult> {
     switch (op) {
       case 'RmdGetViewer': return { data: { viewer: { login: MOCK_VIEWER.login, databaseId: MOCK_VIEWER.id, avatarUrl: MOCK_VIEWER.avatarUrl } } };
       case 'RmdSearchMentionable': {
@@ -94,12 +94,18 @@ export function createMockGitHub(): MockGitHub {
         const parent = String(v['expression']).split(':').slice(1).join(':');
         const prefix = parent === '' ? '' : `${parent}/`;
         const entries = new Map<string, Rec>();
-        for (const f of p.files) {
-          if (!f.filename.startsWith(prefix) || f.status === 'removed') continue;
-          const rest = f.filename.slice(prefix.length);
+        const addEntry = (path: string, sha: string, size: number) => {
+          if (!path.startsWith(prefix)) return;
+          const rest = path.slice(prefix.length);
           const slash = rest.indexOf('/');
-          if (slash === -1) entries.set(rest, { name: rest, mode: 0o100644, type: 'blob', oid: f.sha, object: { byteSize: (f.content ?? '').length } });
+          if (slash === -1) entries.set(rest, { name: rest, mode: 0o100644, type: 'blob', oid: sha, object: { byteSize: size } });
           else entries.set(rest.slice(0, slash), { name: rest.slice(0, slash), mode: 0o040000, type: 'tree', oid: '0'.repeat(40), object: null });
+        };
+        for (const f of p.files) {
+          if (f.status !== 'removed') addEntry(f.filename, f.sha, (f.content ?? '').length);
+        }
+        if (p.owner === IMAGE_PR.owner && p.repo === IMAGE_PR.repo) {
+          for (const blob of await fixtureImageBlobs()) addEntry(blob.path, blob.sha, blob.size);
         }
         return { data: { repository: { object: entries.size ? { __typename: 'Tree', entries: [...entries.values()] } : null } } };
       }
@@ -275,7 +281,7 @@ export function createMockGitHub(): MockGitHub {
 
   const link = (url: URL, page: number) => { const u = new URL(url); u.searchParams.set('page', String(page)); return `<${u.toString()}>; rel="next"`; };
 
-  function handleRest(req: Request, url: URL, token: string): Response | null {
+  async function handleRest(req: Request, url: URL, token: string): Promise<Response | null> {
     const path = url.pathname;
     const method = req.method;
     if (method === 'GET' && path === '/user') return json(200, { id: MOCK_VIEWER.id, login: MOCK_VIEWER.login, avatar_url: MOCK_VIEWER.avatarUrl });
@@ -312,7 +318,13 @@ export function createMockGitHub(): MockGitHub {
     m = /^\/repos\/([^/]+)\/([^/]+)\/git\/blobs\/([0-9a-f]{40})$/i.exec(path);
     if (method === 'GET' && m) {
       const p = findPr(m[1], m[2]);
-      if (!p || !visible(p, token) || m[3]!.toLowerCase() !== IMAGE_SHA) return notFound();
+      if (!p || !visible(p, token)) return notFound();
+      const sha = m[3]!.toLowerCase();
+      if (p.owner === IMAGE_PR.owner && p.repo === IMAGE_PR.repo) {
+        const blob = (await fixtureImageBlobs()).find((b) => b.sha === sha);
+        return blob ? json(200, { sha, encoding: 'base64', content: blob.base64, size: blob.size }) : notFound();
+      }
+      if (sha !== IMAGE_SHA) return notFound();
       return json(200, { sha: IMAGE_SHA, encoding: 'base64', content: IMAGE_BASE64, size: atob(IMAGE_BASE64).length });
     }
     if (method === 'POST' && path === '/markdown') return null; // handled where the body is read
@@ -399,7 +411,7 @@ export function createMockGitHub(): MockGitHub {
       const name = /^(?:query|mutation)\s+(Rmd\w+)/.exec(body['query'])?.[1];
       if (!name || QUERIES.get(name) !== body['query']) return notFound();
       note.op = opNameOf(name);
-      const result = handleGql(name, body['variables'], token);
+      const result = await handleGql(name, body['variables'], token);
       return json(200, result);
     }
     if (req.method === 'POST' && url.pathname === '/markdown') {
@@ -407,10 +419,12 @@ export function createMockGitHub(): MockGitHub {
       try { body = JSON.parse(await req.text()); } catch { return notFound(); }
       if (!isRec(body) || typeof body['text'] !== 'string' || body['mode'] !== 'gfm') return notFound();
       note.op = 'renderMarkdown';
-      const html = `<p>${body['text'].replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+      const html = body['text'].split('\n').includes(`![](<${MAPPED_IMAGE}>)`)
+        ? `<p><img src="${CAMO_IMAGE}" data-canonical-src="${MAPPED_IMAGE}" alt=""></p>`
+        : `<p>${body['text'].replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
       return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
     }
-    return handleRest(req, url, token) ?? notFound();
+    return (await handleRest(req, url, token)) ?? notFound();
   }
 
   const REST_OPS: Array<[RegExp, string]> = [

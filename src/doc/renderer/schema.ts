@@ -209,7 +209,8 @@ export const safeImageSchema = imageSchema.extendSchema((prev) => (ctx) => {
   return {
     ...base,
     attrs: { src: { default: '', validate: urlValidator('image') }, alt: { default: '', validate: 'string' }, title: { default: '', validate: 'string' } },
-    toDOM: (node) => ['img', { src: String(node.attrs.src), alt: String(node.attrs.alt), title: String(node.attrs.title) }],
+    // Task 17: the document's own address is never put on an img, on any path (copying uses toDOM): only the image loader's are.
+    toDOM: (node) => ['img', { alt: String(node.attrs.alt), title: String(node.attrs.title) }],
     parseMarkdown: {
       ...base.parseMarkdown,
       runner: (state, node, type) => {

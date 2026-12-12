@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { CAMO_HTML_CHARS } from '../../shared/gateway/catalog';
 import { createMemoryLocks, createWorkerGateway, TAKEN_OVER_MESSAGE } from './worker-gateway';
 
 const REQ = { op: 'getViewer' as const, pr: { owner: 'a', repo: 'b', number: 1 }, vars: {} };
@@ -201,7 +202,64 @@ describe('worker gateway', () => {
     expect(r).toMatchObject({ ok: true, data: { files: [{ path: 'a.md', blobSha: 's1' }], nextPage: 2 } });
   });
 
-  test('a raw stream answer that is not JSON is an upstream error', async () => {
+  test('a raw renderMarkdown answer decodes GitHub HTML as text', async () => {
+    const html = '<p><img src="https://camo.githubusercontent.com/e2e-image" data-canonical-src="https://example.com/image.png" alt=""></p>';
+    const f = fakeWorker({ opBody: () => new Response(html, { headers: { 'X-RMD-Raw': '1' } }) });
+    expect(await start(f).call({ op: 'renderMarkdown', pr: REQ.pr, vars: { text: '![](https://example.com/image.png)' } }))
+      .toEqual({ ok: true, data: { html } });
+  });
+
+  test('raw renderMarkdown accepts UTF-8 split across chunks at the character cap', async () => {
+    const bytes = new TextEncoder().encode('\ufeff' + '€'.repeat(CAMO_HTML_CHARS));
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, bytes.length - 1));
+        controller.enqueue(bytes.subarray(bytes.length - 1));
+        controller.close();
+      },
+    });
+    const f = fakeWorker({ opBody: () => new Response(body, { headers: { 'X-RMD-Raw': '1' } }) });
+    const r = await start(f).call({ op: 'renderMarkdown', pr: REQ.pr, vars: { text: 'x' } });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.data.html).toHaveLength(CAMO_HTML_CHARS);
+      expect(r.data.html.at(-1)).toBe('€');
+    }
+  });
+
+  test('raw renderMarkdown cancels the stream as soon as it exceeds the character cap', async () => {
+    const chunks = [new Uint8Array(CAMO_HTML_CHARS).fill(65), Uint8Array.of(65), Uint8Array.of(66)];
+    let pulled = 0;
+    let canceled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks[pulled++];
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() { canceled = true; },
+    }, { highWaterMark: 0 });
+    const f = fakeWorker({ opBody: () => new Response(body, { headers: { 'X-RMD-Raw': '1' } }) });
+    expect(await start(f).call({ op: 'renderMarkdown', pr: REQ.pr, vars: { text: 'x' } }))
+      .toMatchObject({ ok: false, error: { code: 'upstream' } });
+    expect(pulled).toBe(2);
+    expect(canceled).toBe(true);
+  });
+
+  test('raw listThreads and pollPr still decode GitHub JSON', async () => {
+    const pullRequest = {
+      headRefOid: 'head', updatedAt: '2026-12-12',
+      reviewThreads: { nodes: [], pageInfo: { endCursor: 'next', hasNextPage: true } },
+    };
+    const f = fakeWorker({ opBody: () => new Response(JSON.stringify({ data: { repository: { pullRequest } } }), { headers: { 'X-RMD-Raw': '1' } }) });
+    const gw = start(f);
+    expect(await gw.call({ op: 'listThreads', pr: REQ.pr, vars: { after: null } }))
+      .toEqual({ ok: true, data: { threads: [], endCursor: 'next', hasNextPage: true } });
+    expect(await gw.call({ op: 'pollPr', pr: REQ.pr, vars: {} }))
+      .toEqual({ ok: true, data: { headOid: 'head', updatedAt: '2026-12-12', threads: [] } });
+  });
+
+  test('an invalid JSON answer from a raw listPrFiles call is an upstream error', async () => {
     const f = fakeWorker({ opBody: () => new Response('not json{', { status: 200, headers: { 'X-RMD-Raw': '1' } }) });
     expect(await start(f).call({ op: 'listPrFiles', pr: REQ.pr, vars: { page: 1 } })).toMatchObject({ ok: false, error: { code: 'upstream' } });
   });

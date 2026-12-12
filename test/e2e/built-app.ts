@@ -42,9 +42,14 @@ export function reportingHeaders(): Record<string, string> {
  * anywhere the policy applies (the page, and the parse Worker, whose script is served with the same headers) are
  * collected in `reports` (sweep S17b: the page's securitypolicyviolation listener never sees the Worker's).
  */
-export async function serveBuilt(context: BrowserContext): Promise<Served> {
+export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes = false } = {}): Promise<Served> {
   const served: Served = { reports: [], requests: [] };
   const headers = reportingHeaders();
+  if (enforceTrustedTypes) {
+    // Preserve both generated policies and also enforce the Trusted Types directives in this test context.
+    expect(headers['content-security-policy-report-only']).toContain("require-trusted-types-for 'script'");
+    headers['content-security-policy'] += `, ${headers['content-security-policy-report-only']}`;
+  }
   await context.route((u) => u.origin === E2E_APP_ORIGIN && !u.pathname.startsWith('/api/'), async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === REPORT_PATH) {
@@ -70,6 +75,25 @@ export async function serveBuilt(context: BrowserContext): Promise<Served> {
 export async function expectNoReports(page: Page, served: Served): Promise<void> {
   await page.waitForTimeout(750);
   expect(served.reports).toEqual([]);
+}
+
+/** Read the built parse Worker's weight without replacing its URL or message handler. */
+export async function watchWorkerWeight(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __workerWeight: number | null };
+    w.__workerWeight = null;
+    window.Worker = new Proxy(window.Worker, {
+      construct(Target, args: ConstructorParameters<typeof Worker>) {
+        const worker = new Target(...args);
+        if (/\/parse-worker[^/]*\.js$/.test(String(args[0]))) {
+          worker.addEventListener('message', ({ data }) => {
+            if (data.type === 'parsed' && data.ok) w.__workerWeight = data.weight as number;
+          });
+        }
+        return worker;
+      },
+    });
+  });
 }
 
 export type Seen = { enforced: string[]; reportOnly: string[]; console: string[] };

@@ -224,7 +224,7 @@ describe('sanitizeHtml', () => {
 
     test('the module exposes no way to reach its DOMPurify instance', async () => {
       const mod = await import('./sanitize');
-      expect(Object.keys(mod).sort()).toEqual(['SANITIZE_CONFIG', 'isAllowedUrl', 'sanitizeHtml']);
+      expect(Object.keys(mod).sort()).toEqual(['SANITIZE_CONFIG', 'isAllowedUrl', 'previewImages', 'sanitizeHtml']);
     });
   });
 });

@@ -16,7 +16,7 @@ import type { DocParser } from './renderer/schema';
 import { parseMdast, type MdastRoot, type SourceInfo } from './source';
 import { sourceInput, sourceState } from './source-state';
 import { buildSourceMap, type SourceMap } from './sourcemap';
-import { drawnWeight, htmlBlockLevels, PREVIEW_EXTRA, PREVIEW_LEVELS } from './weights';
+import { drawnWeight, hasPreviewImageWrapper, htmlBlockLevels, PREVIEW_EXTRA, PREVIEW_LEVELS } from './weights';
 
 const lowlight = createLowlight(common);
 const SLOW_GRAMMARS = new Set(HIGHLIGHT_SLOW_GRAMMARS);
@@ -285,12 +285,12 @@ const LAYOUT_LEVELS: Readonly<Record<string, number>> = { ruby: 5, details: 2 };
 const oneLevel = () => 1;
 const layoutLevels = (name: string) => LAYOUT_LEVELS[name] ?? 1;
 
-/** The deepest element below `node`, each element counting `levels(its name)`; `skip` (and what it holds) is left out. */
-function deepestElement(node: P5['parentNode'], depth: number, levels: (name: string) => number, skip: P5['node'] | null): number {
+/** The deepest element below `node`, with levels based on each element and its parent. Omit `skip` and what it holds. */
+function deepestElement(node: P5['parentNode'], depth: number, levels: (name: string, parent: string) => number, skip: P5['node'] | null): number {
   let max = depth;
   for (const child of node.childNodes) {
     if (child === skip || !defaultTreeAdapter.isElementNode(child)) continue;
-    const at = depth + levels(child.nodeName);
+    const at = depth + levels(child.nodeName, node.nodeName);
     max = Math.max(max, deepestElement(child, at, levels, skip));
     if (child.nodeName === 'template') max = Math.max(max, deepestElement((child as P5['template']).content, at, levels, skip));
   }
@@ -313,8 +313,8 @@ const SELECT_FAMILY = /<\/?(?:select|option|optgroup|datalist)/i;
  * parsed at all. R117: a block whose tree holds a `template` is never cleared (its content is outside the page's
  * text check). R128: the page's string starts with DOMPurify's FORCE_BODY marker, so this one does too: the block is
  * built in the body, as on the page, and the caps describe that tree. The marker itself is not counted. `nodes` is
- * what the block built, `depth` its deepest element (html is 1, body 2), and `layout` the same counted in layout
- * levels (LAYOUT_LEVELS).
+ * what the block built, with the image wrappers we reserve for rendering. `depth` is its deepest original element
+ * (html is 1, body 2), and `layout` counts layout levels (LAYOUT_LEVELS) and those wrappers.
  */
 function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number; depth: number; layout: number } {
   if (html.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(html)) return { ok: false, spent: 0, nodes: 0, depth: 0, layout: 0 };
@@ -359,6 +359,7 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
   let ok = false;
   let depth = 0;
   let layout = 0;
+  let wrappers = 0;
   try {
     const parser = new Parser<P5>({ treeAdapter, scriptingEnabled: false });
     writingMarker = true;
@@ -376,14 +377,19 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
       // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
       parser.tokenizer.write('', true);
       depth = deepestElement(parser.document, 0, oneLevel, marker);
-      layout = deepestElement(parser.document, 0, layoutLevels, marker);
+      layout = deepestElement(parser.document, 0, (name, parent) => {
+        const levels = layoutLevels(name);
+        if (!hasPreviewImageWrapper(name, parent)) return levels;
+        wrappers++;
+        return levels + 1;
+      }, marker);
       ok = depth <= HTML_MAX_DEPTH;
     }
   } catch {
     ok = false; // over a limit, or anything parse5 could not do: not previewed
   }
   const spent = now() - start;
-  return { ok: ok && spent <= timeLeft, spent, nodes, depth, layout };
+  return { ok: ok && spent <= timeLeft, spent, nodes: nodes + wrappers, depth, layout };
 }
 
 export type HtmlOptions = { budget?: number; now?: () => number };

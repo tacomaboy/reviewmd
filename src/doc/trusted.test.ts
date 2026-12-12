@@ -86,10 +86,10 @@ describe('workerScriptUrl', () => {
     expect(parsed.at(-1)).toEqual(['<i>z</i>', 'text/html']);
   });
 
-  test('R128: the module hands out no way to turn a string into TrustedHTML: its exports are the Worker address check and the inert parse', async () => {
+  test('R128: the module hands out no way to turn a string into TrustedHTML: its exports are the Worker address check, the inert parse and the SVG sanitizer (Task 17: XML text out, never TrustedHTML)', async () => {
     vi.resetModules();
     const fresh = await import('./trusted');
-    expect(Object.keys(fresh).sort()).toEqual(['INERT_POLICY', 'WORKER_POLICY', 'inertDocument', 'isAllowedWorkerUrl', 'workerScriptUrl']);
+    expect(Object.keys(fresh).sort()).toEqual(['INERT_POLICY', 'WORKER_POLICY', 'inertDocument', 'isAllowedWorkerUrl', 'sanitizeSvgMarkup', 'workerScriptUrl']);
   });
 
   test('without Trusted Types the same check still applies', () => {

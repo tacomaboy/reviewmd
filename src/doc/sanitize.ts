@@ -54,7 +54,8 @@ export const SANITIZE_CONFIG = deepFreeze({
 // A private instance: the shared `DOMPurify` that other code could configure or hook is never used here.
 const purify = createDOMPurify(window);
 
-// Attributes that make the browser fetch something. A preview loads nothing (images are Task 17's, and go through their own path).
+// Attributes that make the browser fetch something. A preview loads nothing by itself: an image's address is kept aside
+// (previewImages) and the page sets src/srcset only to what the image loader made (Task 17).
 const LOADING_ATTRS = ['src', 'srcset', 'poster', 'background', 'data', 'ping', 'longdesc'];
 // Attributes that navigate when followed (R97). `ping` is in LOADING_ATTRS, so it is always removed.
 const NAV_ATTRS = ['href', 'xlink:href', 'action', 'formaction'];
@@ -71,6 +72,35 @@ function navTarget(value: string, links: LinkContext | undefined): string | null
   if (kind === 'external') return value;
   if (kind === 'relative') return links ? githubBlobUrl(links, value) : null;
   return null; // refused, or a fragment
+}
+
+/**
+ * Task 17: each sanitized fragment's image addresses, outside the DOM, in the order of its `img, source` elements (a
+ * copy of the fragment lines up the same way). Each element uses its first `srcset` candidate with descriptors dropped.
+ * An img with no candidate uses its `src`. Null where there is no address or the image allow-list refuses it
+ * (only http(s) and relative paths: never `data:` or `blob:`). The preview itself never carries the address: the page
+ * sets src/srcset only to what the image loader made.
+ */
+const IMAGES = new WeakMap<DocumentFragment, ReadonlyArray<string | null>>();
+export function previewImages(fragment: DocumentFragment): ReadonlyArray<string | null> {
+  return IMAGES.get(fragment) ?? [];
+}
+const SRCSET_SPACE = /[ \t\n\f\r]/;
+
+/** The first image candidate's address in a srcset, up to ASCII whitespace, with trailing commas dropped. */
+function firstCandidate(srcset: string): string {
+  let i = 0;
+  while (i < srcset.length && (srcset[i] === ',' || SRCSET_SPACE.test(srcset[i]!))) i++;
+  let j = i;
+  while (j < srcset.length && !SRCSET_SPACE.test(srcset[j]!)) j++;
+  while (j > i && srcset[j - 1] === ',') j--;
+  return srcset.slice(i, j);
+}
+function imageAddress(el: Element): string | null {
+  const set = attributeOf(el, 'srcset');
+  const candidate = set === null ? '' : firstCandidate(set);
+  const src = candidate || (localNameOf(el) === 'img' ? attributeOf(el, 'src') : null);
+  return src !== null && isAllowedUrl(src, 'image') && !/^blob:/i.test(src) ? src : null;
 }
 
 const isLinkContext = (x: unknown): x is LinkContext => {
@@ -178,7 +208,10 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
   if (kept.length !== expected.attrs.length) return null;
   for (let i = 0; i < kept.length; i++) if (kept[i] !== expected.attrs[i]) return null;
   // Second pass with DOM calls only (no hooks into DOMPurify): addresses are re-checked against our own allow-list.
+  const images: Array<string | null> = [];
   for (const el of all) {
+    const name = localNameOf(el);
+    if (name === 'img' || name === 'source') images.push(imageAddress(el));
     for (const name of LOADING_ATTRS) el.removeAttribute(name);
     // N3: the page reads data-* attributes (data-fragment, data-role, data-node); a preview keeps none.
     for (const a of Array.from(el.attributes)) if (a.name.startsWith('data-')) el.removeAttribute(a.name);
@@ -206,5 +239,6 @@ export function sanitizeHtml(html: string, links?: LinkContext): DocumentFragmen
       el.removeAttribute('target');
     }
   }
+  IMAGES.set(clean, images);
   return clean;
 }

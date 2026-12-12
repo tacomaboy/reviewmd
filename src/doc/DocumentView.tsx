@@ -104,7 +104,9 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     let live = true;
     let editor: ReviewEditor | null = null;
     setDrawFailed(false);
-    createEditor(el, { doc, theme: themeNow.current, mermaid: renderer, links: { owner: pr.owner, repo: pr.repo, headOid, path } }).then(
+    // Task 17: the editor's image loader fetches through the same gateway (by content hash, or through GitHub's image proxy).
+    const images = { gateway, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } };
+    createEditor(el, { doc, theme: themeNow.current, mermaid: renderer, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
       (e) => { if (live) editor = e; else e.destroy(); },
       (e: unknown) => {
         if (!live) return;
@@ -115,7 +117,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     );
     return () => { live = false; editor?.destroy(); el.replaceChildren(); };
     // `source` belongs to the same guard answer as `doc`
-  }, [doc, renderer, createEditor, pr.owner, pr.repo, headOid, path]);
+  }, [doc, renderer, createEditor, gateway, pr.owner, pr.repo, pr.number, headOid, path]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 

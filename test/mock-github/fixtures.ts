@@ -2,12 +2,57 @@
 // Never imported by src/, worker/, vault/ or shared/.
 import { encodeAnchorComment, encodeProposalComment, type AnchorMeta, type ProposalMeta } from '../../shared/metadata.ts';
 import { MOCK_VIEWER } from './app.ts';
+import { solidPng } from './image-fixtures.ts';
 
 export const HEAD_OID = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 export const BASE_OID = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890';
 export const IMAGE_SHA = '9'.repeat(40);
 /** A 1x1 transparent PNG. */
 export const IMAGE_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+export const IMAGE_PR = { owner: 'acme', repo: 'image-docs', number: 1 };
+export const IMAGE_DOCS = { formats: 'docs/images.md', cap: 'docs/image-cap.md', bomb: 'docs/image-bomb.md' };
+export const MAPPED_IMAGE = 'https://images.example.invalid/mapped.png';
+export const UNMAPPED_IMAGE = 'https://images.example.invalid/unmapped.png';
+export const CAMO_IMAGE = 'https://camo.githubusercontent.com/e2e-image';
+export const BOMB_SHA = '8'.repeat(40);
+
+const IMAGE_MD = [
+  '![Relative PNG](assets/pixel.png)',
+  '![Relative SVG](assets/diagram.svg)',
+  `![Mapped external](${MAPPED_IMAGE})`,
+  `![Unmapped external](${UNMAPPED_IMAGE})`,
+  '![Escaping path](../../outside.png)',
+  '<p align="center"><img alt="Centered logo" src="assets/pixel.png" width="48" height="48"></p>',
+  '<div><picture><source media="(prefers-color-scheme: dark)" srcset="assets/dark.png 1x, assets/ignored.png 2x"><source media="(prefers-color-scheme: light)" srcset="assets/light.png 1x, assets/ignored.png 2x"><img alt="Responsive logo" src="assets/pixel.png" width="48" height="48"></picture></div>',
+  '<p><img alt="Missing preview image" src="assets/missing.png" width="48" height="48"></p>',
+].join('\n\n') + '\n';
+
+const IMAGE_CAP_MD = Array.from({ length: 201 }, (_, i) => {
+  const name = i === 199 ? 'last-allowed.png' : i === 200 ? 'over-cap.png' : 'pixel.png';
+  return `Before ![Slot ${i + 1}](assets/${name}) after.\n\n`;
+}).join('');
+
+type ImageBlob = { path: string; sha: string; size: number; base64: string };
+let imageBlobs: Promise<ImageBlob[]> | undefined;
+
+/** The image PR's tree and git blobs share these bytes and sizes. Generate the compressed PNGs once on demand. */
+export function fixtureImageBlobs(): Promise<ImageBlob[]> {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="5" height="7" onload="void(0)"><script>void(0)</script><rect width="5" height="7"/></svg>';
+  const assets = [
+    { name: 'pixel.png', sha: '1'.repeat(40), bytes: () => solidPng(2, 3) },
+    { name: 'diagram.svg', sha: '2'.repeat(40), bytes: () => new TextEncoder().encode(svg) },
+    { name: 'light.png', sha: '3'.repeat(40), bytes: () => solidPng(3, 2) },
+    { name: 'dark.png', sha: '4'.repeat(40), bytes: () => solidPng(4, 2) },
+    { name: 'last-allowed.png', sha: '5'.repeat(40), bytes: () => solidPng(5, 2) },
+    { name: 'over-cap.png', sha: '6'.repeat(40), bytes: () => solidPng(6, 2) },
+    { name: 'large.png', sha: BOMB_SHA, bytes: () => solidPng(8192, 4097) },
+  ];
+  return imageBlobs ??= Promise.all(assets.map(async ({ name, sha, bytes }) => {
+    const data = Buffer.from(await bytes());
+    return { path: `docs/assets/${name}`, sha, size: data.length, base64: data.toString('base64') };
+  }));
+}
 
 export type FixtureComment = {
   id: string; author: { login: string; avatarUrl: string } | null; authorAssociation: string; body: string; bodyHTML: string;
@@ -114,6 +159,9 @@ const guideFile = (): FixtureFile => ({ filename: 'docs/guide.md', status: 'modi
 const specFile = (): FixtureFile => ({ filename: 'docs/spec.md', status: 'added', sha: SPEC_SHA, additions: lines(SPEC_MD), deletions: 0, patch: '@@ -0,0 +1,3 @@\n+---\n+title: Review spec\n+status: draft', content: SPEC_MD });
 const oldFile = (): FixtureFile => ({ filename: 'docs/old.md', status: 'removed', sha: OLD_SHA, additions: 0, deletions: 2, patch: OLD_PATCH });
 const appFile = (): FixtureFile => ({ filename: 'src/app.ts', status: 'modified', sha: APP_SHA, additions: 1, deletions: 0, patch: APP_PATCH, content: 'export const a = 1;\nexport const b = 2;\n' });
+const imageDoc = (filename: string, content: string, sha: string): FixtureFile => ({
+  filename, content, sha: sha.repeat(40), status: 'added', additions: lines(content), deletions: 0,
+});
 
 // ---------- threads ----------
 
@@ -195,6 +243,10 @@ const base = (o: Partial<FixturePr> & Pick<FixturePr, 'owner' | 'repo' | 'number
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
     MAIN,
+    base({ ...IMAGE_PR, title: 'Review image loading', files: [
+      imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
+      imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),
+    ] }),
     // Nothing to open: a source file and a removed Markdown file.
     base({ owner: 'acme', repo: 'docs', number: 2, title: 'Remove the old doc', files: [appFile(), oldFile()] }),
     base({ owner: 'acme', repo: 'docs', number: 3, title: 'Merged guide', state: 'MERGED', files: [guideFile()] }),

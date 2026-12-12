@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { expectNoReports, serveBuilt, serveFileText, signIn, watch, type Seen, type Served } from './built-app';
+import { expectNoReports, serveBuilt, serveFileText, signIn, watch, watchWorkerWeight, type Seen, type Served } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
 // R96/R101–R123 regression proof: hostile documents from the security sweeps, opened through the real built app under its
@@ -135,6 +135,8 @@ const INPUTS = {
   'at budget: 2,700 previewed raw HTML blocks': () => times('<div><b>x</b> y</div>\n\n', 2_700),
   'at budget: 12,499 highlighted js fences': () => times(fence('js', '1'), 12_499),
   'at budget: 24,999 "#" headings': () => times('#\n', 24_999),
+  'at budget: an image and 24,997 empty headings': () => 'Before ![Image](../../outside.png) after.\n\n' + times('#\n', 24_997),
+  'over budget: an image and 24,998 empty headings': () => 'Before ![Image](../../outside.png) after.\n\n' + times('#\n', 24_998),
   'at budget: a table of 7,140 rows': () => '| a | b |\n| - | - |\n' + times('| c | d |\n', 7_140),
   'at budget: a one-row table of 8,332 columns': () => '| ' + times('a | ', 8_332) + '\n|' + times(' - |', 8_332) + '\n',
   'over budget: 7,143 math chips': () => times('$$\na\n$$\n\n', 7_143),
@@ -296,6 +298,7 @@ test.beforeAll(async ({ browser }) => {
   served = await serveBuilt(context);
   await serveFileText(context, () => current);
   seen = await watch(page);
+  await watchWorkerWeight(page);
   // Records every long task and every long animation frame (R108d: style, layout and paint included) from the very start
   // (buffered), and the gaps in a 4 ms heartbeat on the main thread (R123: a timer cannot fire while the thread is busy,
   // whatever it is busy with); each phase resets the high-water marks. Chromium delivers a long animation frame's entry
@@ -1201,6 +1204,17 @@ for (const [name, weight, over] of [
     await nothingBlocked();
   });
 }
+
+test('R120: an image document draws exactly the 50,000 nodes the Worker counted', async () => {
+  expect(await open('at budget: an image and 24,997 empty headings', AT_BUDGET_LIMIT_MS)).toBe('document');
+  await expect(page.locator('[data-role="doc-body"] [data-node="image"]')).toHaveText('Image not shown: Image');
+  expect(await drawnNodes()).toBe(50_000);
+  const workerWeight = () => page.evaluate(() => (window as unknown as { __workerWeight: number | null }).__workerWeight);
+  expect(await workerWeight()).toBe(50_000);
+  expect(await open('over budget: an image and 24,998 empty headings')).toBe('notice');
+  expect(await workerWeight()).toBe(50_002);
+  await nothingBlocked();
+});
 
 // R120: depth is counted in drawn DOM levels, capped at 80 (the e2e browser crashes near 190). At the cap it draws; past it, the notice.
 for (const [at, over] of [

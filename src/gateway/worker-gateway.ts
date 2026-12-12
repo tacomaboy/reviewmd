@@ -1,5 +1,6 @@
 // Mode 1 (GitHub sign-in): the page sends { op, pr, vars } to the Worker, which holds the token in a cookie the
 // page can never read. The Worker answers 401 when the access token has run out; this gateway then refreshes it.
+import { CAMO_HTML_CHARS } from '../../shared/gateway/catalog';
 import { decodeResponse } from '../../shared/gateway/decode';
 import { gwError } from '../../shared/gateway/errors';
 import type { Gateway, GatewayError, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
@@ -75,6 +76,34 @@ type Posted = { kind: 'result'; result: OpResult } | { kind: 'auth' };
 const upstream = (): OpResult => ({ ok: false, error: gwError('upstream') });
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 
+/** Cancel over-cap HTML before reading the rest of the response. */
+async function readCamoHtml(res: Response): Promise<string | null> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  // A UTF-16 code unit takes at most three UTF-8 bytes, plus three bytes for an optional initial BOM.
+  const maxBytes = CAMO_HTML_CHARS * 3 + 3;
+  let bytes = 0;
+  let html = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        html += decoder.decode();
+        return html.length <= CAMO_HTML_CHARS ? html : null;
+      }
+      bytes += value.byteLength;
+      if (bytes > maxBytes) break;
+      html += decoder.decode(value, { stream: true });
+      if (html.length > CAMO_HTML_CHARS) break;
+    }
+    void reader.cancel().catch(() => {});
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway {
   const f: typeof fetch = o.fetch ?? ((u, i) => globalThis.fetch(u, i));
   const now = o.now ?? (() => Date.now());
@@ -140,11 +169,11 @@ export function createWorkerGateway(o: WorkerGatewayOptions = {}): WorkerGateway
     const raw = res.headers.get('X-RMD-Raw') === '1';
     let body: unknown;
     try {
-      body = await res.json();
+      body = raw && req.op === 'renderMarkdown' ? await readCamoHtml(res) : await res.json();
     } catch {
       return { kind: 'result', result: upstream() };
     }
-    // A stream op's answer is GitHub's own JSON, passed through unread by the Worker: decode it here.
+    // A stream op's answer is GitHub's own HTML or JSON, passed through unread by the Worker: decode it here.
     if (raw) return { kind: 'result', result: decodeResponse(req.op, { status: 200, headers: res.headers, body }, { pr: req.pr, vars: req.vars, now: Date.now() }) };
     if (res.status === 401 && isRecord(body) && isRecord(body['error']) && (body['error']['code'] === 'token_expired' || body['error']['code'] === 'signed_out')) {
       return { kind: 'auth' };

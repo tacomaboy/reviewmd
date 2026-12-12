@@ -22,5 +22,6 @@ export const parentOf = getterOf<Node | null>(() => Node.prototype, 'parentNode'
 export const nodeValueOf = getterOf<string | null>(() => CharacterData.prototype, 'data');
 export const localNameOf = getterOf<string>(() => Element.prototype, 'localName');
 export const namespaceOf = getterOf<string | null>(() => Element.prototype, 'namespaceURI');
+export const attributesOf = getterOf<NamedNodeMap>(() => Element.prototype, 'attributes');
 let getAttributeFn: ((this: Element, name: string) => string | null) | undefined;
 export const attributeOf = (el: Element, name: string): string | null => (getAttributeFn ??= Element.prototype.getAttribute).call(el, name);
