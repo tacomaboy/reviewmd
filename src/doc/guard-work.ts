@@ -28,7 +28,15 @@ type MdText = { type: string; value?: unknown; meta?: unknown; children?: MdText
 const TEXT_BEARING = new Set(['text', 'inlineCode', 'code', 'html', 'math', 'inlineMath', 'yaml']);
 // Document nodes that show their original Markdown (the chips), and what other leaves stand for in the text.
 const SOURCE_LEAVES = new Set(['front_matter', 'html_block', 'mermaid', 'math_block']);
-
+/**
+ * F-22: Milkdown's remarkLineBreak turns every line ending in a text node, with the spaces and tabs just before it, into
+ * one line break (its pattern is `(?<![\t ])[\t ]*(?:\r?\n|\r)`), so those spaces never reach the document. A character
+ * reference (`&#10;`, `&#32;`) puts such a line ending, or such a space, inside a text node. The lookbehind starts a
+ * match only at the first space of a run, so this is linear.
+ */
+const LINE_END_SPACE = /(?<![\t ])[\t ]+(?=[\r\n])/g;
+/** The mdast nodes that reach remarkLineBreak as text: text, and inline math (remarkReviewMd draws it as its source). */
+const LINE_BROKEN = new Set(['text', 'inlineMath']);
 
 /**
  * R106, no silent drops: true when every character of the Markdown's text-bearing values (text, inline code, code,
@@ -36,9 +44,10 @@ const SOURCE_LEAVES = new Set(['front_matter', 'html_block', 'mermaid', 'math_bl
  * matched by its own `value` (from the same mdast node, so with the same tab expansion and U+FFFD; a Mermaid fence's info
  * string, which the reader never sees, is not part of it), and a math chip also by the text on its opening line (its
  * `meta`, as the same mdast node has it: character references decoded). An alert stands for its marker line as the
- * mdast text had it (`marker`), a line break for its line ending (Milkdown drops the \r of a CRLF soft break). R119: the
- * tree is the one githubShape has shaped, so table cells and footnote definitions GitHub hides are not looked for.
- * Greedy subsequence matching: linear in the two texts.
+ * mdast text had it (`marker`), a line break for its line ending (Milkdown drops the \r of a CRLF soft break). F-22: in
+ * text and inline math (drawn as text), the spaces and tabs just before a line ending are not looked for, as Milkdown
+ * drops them with the line ending (LINE_END_SPACE). R119: the tree is the one githubShape has shaped, so table cells
+ * and footnote definitions GitHub hides are not looked for. Greedy subsequence matching: linear in the two texts.
  */
 export function coversText(root: unknown, doc: PmNode): boolean {
   const hay: string[] = [];
@@ -68,7 +77,7 @@ export function coversText(root: unknown, doc: PmNode): boolean {
     const n = stack.pop()!;
     if (TEXT_BEARING.has(n.type)) {
       if (n.type === 'math' && typeof n.meta === 'string' && !consume(n.meta)) return false;
-      if (typeof n.value === 'string' && !consume(n.value)) return false;
+      if (typeof n.value === 'string' && !consume(LINE_BROKEN.has(n.type) ? n.value.replace(LINE_END_SPACE, '') : n.value)) return false;
     }
     const kids = n.children ?? [];
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]!);

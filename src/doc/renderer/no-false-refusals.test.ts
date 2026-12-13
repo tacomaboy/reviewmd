@@ -129,3 +129,45 @@ describe('fix 4: character references and NUL in math and alert markers are not 
     expect(await ok(md)).toBe(true);
   });
 });
+
+/**
+ * F-22: Milkdown turns a line ending, and the spaces and tabs just before it, into one line break (remarkLineBreak), so
+ * those spaces never reach the document. A character reference makes such a line ending (or such a space) inside a text
+ * node, so the coverage check must drop them the same way before it compares.
+ */
+const LINE_END_SPACE_CASES: Array<[string, string]> = [
+  ['a space before &#10;', 'a &#10;b\n'],
+  ['a tab before &#10;', 'a\t&#10;b\n'],
+  ['spaces around &#13;', 'a &#13; b\n'],
+  ['&#32; before a line ending', 'a&#32;\nb\n'],
+  ['&#9; before a line ending', 'a&#9;\nb\n'],
+  ['inside emphasis', '*a &#10; b*\n'],
+  ['in a table cell', '| h |\n| - |\n| x &#10; y |\n'],
+  ['in a table header cell', '| x &#10; y |\n| - |\n| z |\n'],
+  ['between words', 'Line one &#10; line two\n'],
+  ['at the end of a paragraph', 'use &#10;\n'],
+  ['in a heading', '# Head &#10; x\n'],
+  ['in a block quote', '> quote &#10; x\n'],
+  ['&#32; at the end of a wrapped line', 'text&#32;\nmore\n'],
+  ['several spaces and tabs before &#10;', 'a \t \t&#10;b\n'],
+  ['&#32;&#32; before a line ending', 'a&#32;&#32;\nb\n'],
+  ['in a link', '[a &#10; b](https://example.com)\n'],
+  ['in a list item', '- a &#10; b\n'],
+  ['inline math over two lines', 'Text $$a \nb$$ text\n'],
+  ['inline math with a tab before its line ending', 'Text $$a\t\nb$$ text\n'],
+  ['inline math in a block quote', '> Text $$a \n> b$$ text\n'],
+];
+
+describe('F-22: a space or tab before a line ending is never refused', () => {
+  test.each(LINE_END_SPACE_CASES)('no false refusal: %s', async (_n, md) => {
+    expect(await ok(md)).toBe(true);
+  });
+
+  test.each([
+    ['a&#10;b', 'a&#10;b\n'], ['a&#13;b', 'a&#13;b\n'], ['a&#xA;b', 'a&#xA;b\n'], ['a&NewLine;b', 'a&NewLine;b\n'], ['a&#10; b', 'a&#10; b\n'],
+    ['&#10;b', '&#10;b\n'], ['a&#10;&#10;b', 'a&#10;&#10;b\n'], ['a&nbsp; before a line ending', 'a&nbsp;\nb\n'], ['a code span', '`a &#10;b`\n'],
+    ['a link title', '[a](https://example.com "t &#10;u")\n'], ['an image description', '![a &#10;b](https://example.com/i.png)\n'],
+  ])('still fine: %s', async (_n, md) => {
+    expect(await ok(md)).toBe(true);
+  });
+});

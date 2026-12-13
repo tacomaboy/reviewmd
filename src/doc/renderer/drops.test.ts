@@ -77,6 +77,55 @@ describe('the Worker refuses a document that lost any of its text (R106)', () =>
     expect(coversText(parseMdast(math), valueOnly)).toBe(false);
   });
 
+  // F-22: Milkdown turns a line ending and the spaces and tabs before it into one line break, so the check drops those
+  // spaces too. Every refused string the review measured is drawn, with its words.
+  test.each([
+    ['a &#10;b\n', ['a', 'b']], ['a\t&#10;b\n', ['a', 'b']], ['a &#13; b\n', ['a', ' b']], ['a&#32;\nb\n', ['a', 'b']], ['a&#9;\nb\n', ['a', 'b']],
+    ['*a &#10; b*\n', ['a', ' b']], ['| h |\n| - |\n| x &#10; y |\n', ['x', ' y']], ['Line one &#10; line two\n', ['Line one', ' line two']],
+    ['use &#10;\n', ['use']], ['# Head &#10; x\n', ['Head', ' x']], ['> quote &#10; x\n', ['quote', ' x']], ['text&#32;\nmore\n', ['text', 'more']],
+    ['Text $$a \nb$$ text\n', ['$$a', 'b$$ text']],
+  ] as Array<[string, string[]]>)('F-22: %j is drawn, not refused', async (md, words) => {
+    const parse = await createDocParser();
+    expect(parseChecked(parse, md).ok).toBe(true);
+    const { el } = await open(md);
+    for (const w of words) expect(el.textContent).toContain(w);
+  });
+
+  test('F-22: only spaces and tabs before a line ending are let go; a lost word beside them is still a drop', async () => {
+    const parse = await createDocParser();
+    const doc = parse('a &#10;b\n');
+    const schema = doc.type.schema;
+    // The same paragraph with the "b" lost after the break
+    const lost = schema.node('doc', null, [schema.node('paragraph', null, [schema.text('a'), schema.nodes.hardbreak!.create({ isInline: true })])]);
+    expect(coversText(parseMdast('a &#10;b\n'), doc)).toBe(true);
+    expect(coversText(parseMdast('a &#10;b\n'), lost)).toBe(false);
+    // A space that is not before a line ending is still looked for
+    const noSpace = schema.node('doc', null, [schema.node('paragraph', null, [schema.text('ab')])]);
+    expect(coversText(parseMdast('a b\n'), noSpace)).toBe(false);
+  });
+
+  test('F-22: letting those spaces go is linear: 400,000 spaces with no line ending after them, and 10,000 short lines', async () => {
+    const parse = await createDocParser();
+    for (const md of ['a' + ' '.repeat(400_000) + 'b&#10;c\n', 'a &#10;'.repeat(10_000) + 'b\n']) {
+      const t0 = performance.now();
+      expect(coversText(parseMdast(md), parse(md))).toBe(true);
+      expect(performance.now() - t0).toBeLessThan(5_000);
+    }
+  });
+
+  // F-2, F-3: a footnote GitHub draws is drawn: a call whose label GitHub trims, and a second label that differs from
+  // the first only by a dotless ı. The coverage check reads the shaped tree, so dropping the definition would be silent.
+  test.each([
+    ['Note a[^ x].\n\n[^x]: ZQ-DEF hidden text\n'],
+    ['Note a[^x ].\n\n[^x]: ZQ-DEF hidden text\n'],
+    ['See[^i] and[^ı].\n\n[^i]: benign\n\n[^ı]: ZQ-DEF hidden text\n'],
+  ])('F-2, F-3: the definition in %j is drawn', async (md) => {
+    const parse = await createDocParser();
+    expect(parseChecked(parse, md).ok).toBe(true);
+    const { el } = await open(md);
+    expect(el.textContent).toContain('ZQ-DEF hidden text');
+  });
+
   test('a node whose creation throws (Milkdown catches it and drops the node) makes parsed.ok false', async () => {
     const parser = await createDocParser();
     const real = NodeType.prototype.createAndFill;

@@ -9,7 +9,9 @@ import type { GuardedText } from '../parse-guard';
 import { guarded, guardInProcess } from '../test-support/inprocess-worker';
 import { parseChecked } from '../guard-work';
 import { drawnWeight } from '../weights';
+import { parseMdast } from '../source';
 import { createReviewEditor, type ReviewEditor } from './editor';
+import { footnoteKey, githubShape } from './github-shape';
 import { createDocParser } from './schema';
 
 const opened: ReviewEditor[] = [];
@@ -195,6 +197,79 @@ describe('R125: footnotes as cmark-gfm keeps them', () => {
     const t0 = performance.now();
     expect((await guardInProcess(md)).status).toBeDefined();
     expect(performance.now() - t0).toBeLessThan(5000);
+  });
+});
+
+describe('F-2: a call GitHub trims still keeps its definition', () => {
+  // micromark does not take a label with white space at either end as a call, so the tree has only text; cmark-gfm
+  // trims it (and matches the definition), so GitHub draws the footnote.
+  const TRIMMED: Array<[string, string]> = [
+    ['a space before the label', 'Note a[^ x].\n\n[^x]: ZQ-TRIM\n'],
+    ['a space after the label', 'Note a[^x ].\n\n[^x]: ZQ-TRIM\n'],
+    ['a tab before the label', 'Note a[^\tx].\n\n[^x]: ZQ-TRIM\n'],
+    ['spaces both sides, another case', 'Note a[^  X  ].\n\n[^x]: ZQ-TRIM\n'],
+    ['a heading', '# Title[^ x]\n\n[^x]: ZQ-TRIM\n'],
+    ['a table cell', '| a |\n| - |\n| b[^ x] |\n\n[^x]: ZQ-TRIM\n'],
+    ['a list item', '- item[^x ]\n\n[^x]: ZQ-TRIM\n'],
+    ['a label broken over two lines of a block quote', '> See[^\n> x]\n\n[^x]: ZQ-TRIM\n'],
+    ['a label holding emphasis', 'Note a[^ *x*].\n\n[^*x*]: ZQ-TRIM\n'],
+    ['inside another definition', 'a[^1]\n\n[^1]: see[^ x]\n\n[^x]: ZQ-TRIM\n'],
+  ];
+  test.each(TRIMMED)('%s: the definition is drawn, and the file is not refused', async (_n, md) => {
+    const { el } = await open(md);
+    expect(el.textContent).toContain('ZQ-TRIM');
+  });
+
+  test('a label that is only white space, or a call GitHub does not make, still keeps nothing', async () => {
+    for (const md of ['Note a[^ ].\n\n[^x]: ZQ-HIDDEN\n', 'Note a[^ y].\n\n[^x]: ZQ-HIDDEN\n', 'Note a[ ^x].\n\n[^x]: ZQ-HIDDEN\n', '```\n[^x]\n```\n\n[^x]: ZQ-HIDDEN\n']) {
+      const { el } = await open(md);
+      expect(el.textContent, md).not.toContain('ZQ-HIDDEN');
+    }
+  });
+
+  test('scanning for calls is linear: 40,000 paragraphs and a single call at the very end', async () => {
+    const md = 'para\n\n'.repeat(40_000) + 'end [^ x]\n\n[^x]: kept\n';
+    const root = parseMdast(md);
+    const t0 = performance.now();
+    githubShape(root, md);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(JSON.stringify(root)).toContain('"footnoteDefinition"');
+  });
+});
+
+describe('F-3: labels are folded as cmark-gfm folds them', () => {
+  test('dotless ı and i are two labels: both definitions are drawn', async () => {
+    const { el } = await open('See[^i] and[^ı].\n\n[^i]: ZQ-BENIGN\n\n[^ı]: ZQ-HIDDEN\n');
+    expect(el.textContent).toContain('ZQ-BENIGN');
+    expect(el.textContent).toContain('ZQ-HIDDEN');
+    expect(el.querySelectorAll('dl')).toHaveLength(2);
+  });
+
+  test.each([
+    ['I and i', 'a[^I]\n\n[^I]: ZQ-FIRST\n\n[^i]: ZQ-SECOND\n'],
+    ['ı twice', 'a[^ı]\n\n[^ı]: ZQ-FIRST\n\n[^ı]: ZQ-SECOND\n'],
+    ['K and the Kelvin sign', 'a[^k]\n\n[^k]: ZQ-FIRST\n\n[^K]: ZQ-SECOND\n'],
+    ['σ and final ς', 'a[^aσ]\n\n[^aσ]: ZQ-FIRST\n\n[^aς]: ZQ-SECOND\n'],
+  ])('%s are one label: only the first definition is drawn', async (_n, md) => {
+    const { el } = await open(md);
+    expect(el.textContent).toContain('ZQ-FIRST');
+    expect(el.textContent).not.toContain('ZQ-SECOND');
+  });
+
+  test('the fold merges two characters only when Unicode case folding does (checked over every code point)', () => {
+    const esc = (s: string) => s.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&');
+    const apart: string[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const c = String.fromCodePoint(cp);
+      const k = footnoteKey(c);
+      // The `iu` flags compare by Unicode simple case folding.
+      if (k !== c && [...k].length === 1 && !new RegExp(`^${esc(k)}$`, 'iu').test(c)) apart.push(cp.toString(16));
+    }
+    expect(apart).toEqual([]);
+    expect(footnoteKey('ß')).toBe(footnoteKey('ss'));
+    expect(footnoteKey('ı')).not.toBe(footnoteKey('i'));
+    expect(footnoteKey('İ')).not.toBe(footnoteKey('i'));
   });
 });
 
