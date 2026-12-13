@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isWebKitBrowser, OWN_KEY_WEBKIT_NOTE } from '../../shared/webkit';
 import { readConfig } from './session';
 
 export type SignInProps = {
@@ -24,6 +25,8 @@ export function SignIn({ vaultHost, returnTo, onOwnKey, notice, fetch: f }: Sign
     return () => { live = false; };
   }, [f]);
 
+  // "Your own key" does not work in Safari or on iPhone and iPad yet (R252): say so here, before anyone saves a key.
+  const webkit = isWebKitBrowser(navigator.userAgent);
   const loginHref = `/api/auth/login?${new URLSearchParams({ returnTo: safeReturnTo(returnTo) }).toString()}`;
 
   return (
@@ -37,6 +40,11 @@ export function SignIn({ vaultHost, returnTo, onOwnKey, notice, fetch: f }: Sign
           <p>
             Your key stays in this browser, and Review-MD only ever asks for it at <strong className="host">{vaultHost}</strong>.
           </p>
+          {webkit ? (
+            <p className="notice" data-role="webkit-note">
+              {OWN_KEY_WEBKIT_NOTE}{githubApp === true ? ', or choose "Sign in with GitHub".' : '.'}
+            </p>
+          ) : null}
         </div>
         {githubApp === true ? (
           <div className="choice">

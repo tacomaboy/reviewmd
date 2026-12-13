@@ -4,6 +4,7 @@ import { SignIn } from './auth/SignIn';
 import { readConfig, signinNotice, stripSigninParam } from './auth/session';
 import { VAULT_ORIGIN } from './config';
 import { AUTHORIZATIONS_URL, RENEW_INTERRUPTED_MESSAGE, TAKEN_OVER_MESSAGE } from './gateway/worker-gateway';
+import { isWebKitBrowser, OWN_KEY_WEBKIT_NOTE } from '../shared/webkit';
 import { openKeysWindow } from './gateway/vault-client';
 import { useGateway, type Notice } from './gateway/use-gateway';
 import { PrPage } from './pr/PrPage';
@@ -37,7 +38,8 @@ function NoticeText({ notice }: { notice: Notice }) {
     case 'expired': return <>Your GitHub sign-in ended. Please sign in again.</>;
     case 'account-changed': return <>Another Review-MD tab signed in with a different GitHub account, so this tab stopped before doing anything under the wrong name. Reload this page to continue as that account.</>;
     case 'signed-out-elsewhere': return <>You signed out of Review-MD in another tab.</>;
-    case 'vault-keys-remain': return <>To erase the keys saved on this device, confirm Sign out in the Keys window.</>;
+    case 'vault-keys-remain': return <>You're signed out and your keys are locked. To also erase the keys saved on this device, answer Yes in the Keys window.</>;
+    case 'vault-erased': return <>Your keys were erased from this device, so you're signed out.</>;
     case 'server-unreachable': return <>You're signed out here, but Review-MD couldn't reach the server to end the sign-in. Try signing out again later.</>;
   }
 }
@@ -121,6 +123,7 @@ export function App() {
         {gw.mode === 'vault' && !vaultSignedIn ? (
           <div className="panel">
             <p>{gw.vault?.locked ? 'Your keys are locked.' : 'Add a key to start reviewing.'}</p>
+            {isWebKitBrowser(navigator.userAgent) ? <p className="notice" data-role="webkit-note">{OWN_KEY_WEBKIT_NOTE}.</p> : null}
             <button type="button" className="primary" onClick={() => openKeysWindow(VAULT_ORIGIN, keysFor())}>
               {gw.vault?.locked ? 'Unlock your keys' : 'Add a key'}
             </button>
@@ -177,8 +180,9 @@ export function App() {
           <button
             type="button"
             onClick={() => {
-              // Opened here, in the click, so the Keys window is a popup from a user action. The app cannot erase vault keys itself.
-              if (gw.mode === 'vault') openKeysWindow(VAULT_ORIGIN);
+              // Opened here, in the click, so the Keys window is a popup from a user action. Signing out locks the keys;
+              // the app cannot erase them, so the Keys window asks about that, and erases nothing without a yes.
+              if (gw.mode === 'vault') openKeysWindow(VAULT_ORIGIN, { signOut: true });
               void gw.signOut();
             }}
           >Sign out</button>

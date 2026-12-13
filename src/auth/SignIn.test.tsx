@@ -60,6 +60,33 @@ describe('SignIn', () => {
     expect(props.onOwnKey).toHaveBeenCalledTimes(1);
   });
 
+  describe('F-23: Safari, iPhone and iPad', () => {
+    const SAFARI = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+    const CHROME = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+    const note = () => host.querySelector('[data-role="webkit-note"]');
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    test('says at the "Your own key" choice that it does not work there yet, and points to GitHub sign-in when it is offered', async () => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(SAFARI);
+      await render((async () => json(200, { githubApp: true })) as typeof fetch);
+      expect(note()!.textContent).toBe('"Your own key" does not work in Safari, or in any browser on iPhone and iPad, yet. Use Chrome, Edge or Firefox on a computer instead, or choose "Sign in with GitHub".');
+      // it belongs to the own-key choice, not the GitHub one
+      expect(note()!.closest('.choice')!.querySelector('button')!.textContent).toBe('Your own key');
+    });
+
+    test('without GitHub sign-in the note only names the browsers to use', async () => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(SAFARI);
+      await render((async () => json(200, { githubApp: false })) as typeof fetch);
+      expect(note()!.textContent).toBe('"Your own key" does not work in Safari, or in any browser on iPhone and iPad, yet. Use Chrome, Edge or Firefox on a computer instead.');
+    });
+
+    test('no note in other browsers', async () => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(CHROME);
+      await render((async () => json(200, { githubApp: true })) as typeof fetch);
+      expect(note()).toBeNull();
+    });
+  });
+
   test('a notice is shown as text, not markup', async () => {
     await render((async () => json(200, { githubApp: false })) as typeof fetch, { notice: '<img src=x onerror=alert(1)>' });
     expect(host.querySelector('img')).toBeNull();

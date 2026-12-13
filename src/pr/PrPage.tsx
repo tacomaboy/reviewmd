@@ -193,10 +193,13 @@ export function PrPage(p: PrPageProps) {
   const { pr, gateway, onLoaded } = p;
   // Only what changes who can read the PR reloads it: the keys locking or unlocking, or a key for this owner coming or going.
   const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
-  const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}`;
+  // Who the key for this owner signs in as is part of it (F-6): a key from another account sees another pull request
+  // (other pending comments, other rights), so the page is read again rather than left showing the last account's.
+  const keyLogin = p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.login.toLowerCase() ?? '';
+  const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}:${keyLogin}`;
   const { load, reload, refreshThreads, newHead } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker', p.userKey ?? null);
   const headOid = load.status === 'ready' ? load.data.info.headOid : undefined;
-  const { reviewId, hasPending, forceFile, add, forget } = usePendingReview(gateway, pr, headOid, p.userKey);
+  const { reviewId, hasPending, forceFile, add, forget } = usePendingReview(gateway, pr, headOid, keyLogin ? `${p.userKey ?? ''}:${keyLogin}` : p.userKey);
   // R188: what each opened file turned out to be, for this PR at this head, in memory only.
   const prKey = `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
   const [outcomes, setOutcomes] = useState<{ key: string; map: ReadonlyMap<string, FileOutcome> }>(() => ({ key: '', map: NO_OUTCOMES }));
@@ -229,7 +232,7 @@ export function PrPage(p: PrPageProps) {
     }
   }, [prKey, gateway, load.status]);
   // While the load is in error, ANY vault event may be the fix (a replaced key for the same owner), so it reloads once per event.
-  // While loaded, ordinary events do not reload: only the quiet key above (locking, or a key for this owner coming or going) does, and the hook handles that itself.
+  // While loaded, ordinary events do not reload: only the quiet key above (locking, a key for this owner coming or going, or signing in as someone else) does, and the hook handles that itself.
   const seenVault = useRef(p.vault);
   const seenQuiet = useRef(quietKey);
   const failed = load.status === 'error';

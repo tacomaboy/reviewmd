@@ -60,7 +60,7 @@ describe('wallet', () => {
     await setUpPassphrase('pw pw pw', store);
     const w = createWallet(store);
     await w.put('acme', fg('t'));
-    await lock(store, createWallet(store));
+    lock(store);
     expect(await w.tokenFor('acme')).toBeNull();
     expect((await w.listOwners())).toHaveLength(1);
     await unlockWithPassphrase('pw pw pw', store);
@@ -69,7 +69,7 @@ describe('wallet', () => {
 
   test('put of a persisted token while locked throws a generic error without the token', async () => {
     await setUpPassphrase('pw pw pw', store);
-    await lock(store, createWallet(store));
+    lock(store);
     const w = createWallet(store);
     const err = await w.put('acme', fg('SECRET-TOKEN')).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
@@ -136,7 +136,7 @@ describe('wallet', () => {
     await setUpSession(store);
     const w = createWallet(store);
     await w.put('acme', fg('a'));
-    await lock(store, w);
+    lock(store);
     expect(await w.tokenFor('acme')).toBeNull();
     expect(await w.listOwners()).toEqual([]);
   });
@@ -146,7 +146,7 @@ describe('wallet', () => {
     const w = createWallet(store);
     await w.put('other', classic('c'));
     expect(await w.tokenFor('other')).toBe('c');
-    await lock(store, w);
+    lock(store);
     expect(await w.tokenFor('other')).toBeNull();
     await unlockWithPassphrase('pw pw pw', store);
     expect(await w.tokenFor('other')).toBeNull();

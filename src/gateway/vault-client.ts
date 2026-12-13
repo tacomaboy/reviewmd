@@ -8,7 +8,10 @@ import {
 } from '../../shared/vault-protocol';
 
 export const REQUEST_TIMEOUT_MS = 60_000;
+/** From mounting the frame to its first answer on the port. */
 const LOAD_TIMEOUT_MS = 15_000;
+/** Sign out waits this long for the vault to say it locked, then goes on regardless. */
+const LOCK_TIMEOUT_MS = 5000;
 
 /** What the app hears from the gateway: the frame's events, plus `unavailable` raised by this client when the frame or port is gone. */
 export type VaultClientEvent = VaultEventName | 'unavailable';
@@ -24,6 +27,11 @@ export class VaultUnavailableError extends Error {
 export interface VaultGateway extends Gateway {
   /** Rejects with `VaultUnavailableError` when the vault does not answer. */
   status(): Promise<VaultStatus>;
+  /**
+   * Asks the vault to forget the working key and every memory-only key, in every vault page (own-key Sign out, F-5).
+   * Never rejects: it resolves when the vault has answered, or after 5 s, or at once if the vault is gone.
+   */
+  lock(): Promise<void>;
   /** Opens the vault's key page in a popup. Call it from a click. Returns nothing: the popup holds no link back to the app. */
   openKeys(o?: KeysWindowOptions): void;
   onEvent(cb: (e: VaultClientEvent) => void): () => void;
@@ -31,8 +39,11 @@ export interface VaultGateway extends Gateway {
   dispose(): void;
 }
 
-/** Which owner's key is wanted and which PR is open. Invalid parts are left out. */
-export type KeysWindowOptions = { owner?: string; pr?: PrRef };
+/**
+ * Which owner's key is wanted and which PR is open. Invalid parts are left out. `signOut`: the app's Sign out opened
+ * the window, so it asks at once whether to erase the saved keys too (it never erases without a yes).
+ */
+export type KeysWindowOptions = { owner?: string; pr?: PrRef; signOut?: boolean };
 
 /**
  * Opens the vault's key page in a popup. It needs no gateway, so a click can open it before the vault frame has loaded.
@@ -40,6 +51,7 @@ export type KeysWindowOptions = { owner?: string; pr?: PrRef };
  */
 export function openKeysWindow(vaultOrigin: string, o: KeysWindowOptions = {}): void {
   let hash = 'from=app';
+  if (o.signOut === true) hash += '&signout=1';
   if (isValidOwner(o.owner)) hash += `&owner=${encodeURIComponent(o.owner)}`;
   const pr = o.pr === undefined ? null : validatePr(o.pr);
   if (pr && isValidOwner(pr.owner)) hash += `&pr=${pr.owner}/${pr.repo}/${pr.number}`;
@@ -60,7 +72,8 @@ const upstream = (message: string): OpResult => ({ ok: false, error: { code: 'up
 const GONE = 'The key vault is not available. Reload the page and try again.';
 const SLOW = 'The key vault did not answer in time. Try again.';
 
-type Pending = { kind: 'op' | 'status'; settle: (r: unknown) => void; timer: ReturnType<typeof setTimeout> };
+type Kind = 'op' | 'status' | 'lock';
+type Pending = { kind: Kind; settle: (r: unknown) => void; timer: ReturnType<typeof setTimeout> };
 
 /**
  * Mounts the vault frame and completes the handshake. A gateway does not recover on its own: when the frame reloads
@@ -106,14 +119,14 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
     for (const cb of [...listeners]) cb('unavailable');
   }
 
-  function send<T>(kind: 'op' | 'status', body: Record<string, unknown>, fallback: (msg: string) => T): Promise<T> {
+  function send<T>(kind: Kind, body: Record<string, unknown>, fallback: (msg: string) => T, waitMs = timeoutMs): Promise<T> {
     if (dead || !port) return Promise.resolve(fallback(GONE));
     const id = ++nextId;
     return new Promise<T>((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         resolve(fallback(SLOW));
-      }, timeoutMs);
+      }, waitMs);
       pending.set(id, { kind, timer, settle: (r) => resolve(r === null ? fallback(GONE) : (r as T)) });
       try {
         port!.postMessage({ id, kind, ...body });
@@ -137,7 +150,7 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
     clearTimeout(p.timer);
     pending.delete(d.id);
     if (p.kind === 'op') p.settle(isOpResult(d.result) ? d.result : upstream(GONE));
-    else p.settle(isVaultStatus(d.result) ? d.result : null);
+    else p.settle(isVaultStatus(d.result) ? d.result : null); // status and lock are both answered with a status
   }
 
   const gateway: VaultGateway = {
@@ -148,6 +161,9 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
       const s = await send<VaultStatus | null>('status', {}, () => null);
       if (!s) throw new VaultUnavailableError();
       return s;
+    },
+    async lock() {
+      await send<VaultStatus | null>('lock', {}, () => null, LOCK_TIMEOUT_MS);
     },
     openKeys(o) {
       openKeysWindow(vaultOrigin, o);
@@ -165,11 +181,15 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
 
   return new Promise<VaultGateway>((resolve, reject) => {
     let handshaken = false;
-    const loadTimer = setTimeout(() => {
-      if (handshaken) return;
+    let answered = false;
+    const giveUp = () => {
+      kill();
       iframe.remove();
       reject(new Error('vault_unavailable'));
-    }, LOAD_TIMEOUT_MS);
+    };
+    // One timer from mounting the frame to its first answer. A `load` event alone proves nothing: browsers also fire
+    // it for an error page, a 404 and a frame the vault's own headers refused (F-37).
+    const loadTimer = setTimeout(() => { if (!answered) giveUp(); }, LOAD_TIMEOUT_MS);
 
     iframe.addEventListener('load', () => {
       if (handshaken) {
@@ -185,14 +205,20 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
         return;
       }
       handshaken = true;
-      clearTimeout(loadTimer);
       const ch = new MessageChannel();
       port = ch.port1;
       port.onmessage = onPortMessage;
       port.onmessageerror = () => lost();
       // Private port: only the frame at the vault origin receives port2.
       target.postMessage({ type: 'rmd-port', v: PORT_MESSAGE_VERSION }, vaultOrigin, [ch.port2]);
-      resolve(gateway);
+      // The gateway is handed out only once the real vault frame has answered on the port.
+      void send<VaultStatus | null>('status', {}, () => null, LOAD_TIMEOUT_MS).then((first) => {
+        if (answered) return;
+        clearTimeout(loadTimer);
+        if (!first || dead) { giveUp(); return; } // no answer, not a status, or the frame reloaded meanwhile
+        answered = true;
+        resolve(gateway);
+      });
     });
     o.mount.append(iframe);
   });

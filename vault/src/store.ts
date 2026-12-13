@@ -1,3 +1,7 @@
+import { createVaultSession, type Unlocked, type VaultSession } from './session';
+
+export type { Unlocked };
+
 export type VaultMode = 'passkey' | 'passphrase' | 'session';
 
 export type VaultConfig = {
@@ -22,25 +26,32 @@ export type TokenRecord = {
   ct: ArrayBuffer;
 };
 
-export type Unlocked = { key: CryptoKey; until: number };
-
+/**
+ * The vault's state as one page sees it. Config and encrypted tokens are in IndexedDB. The working key is not: it is
+ * held by `session`, in this page's memory only (R261), and the three `...Unlocked` methods only pass through to it.
+ */
 export type VaultStore = {
+  /** This page's memory: the working key and the keys that are never saved. Nothing in it is written to any storage. */
+  readonly session: VaultSession;
   getConfig(): Promise<VaultConfig | null>;
   setConfig(c: VaultConfig): Promise<void>;
+  /** Memory only. Null when locked, when the window ran out, or when no open vault page had the key to share. */
   getUnlocked(): Promise<Unlocked | null>;
+  /** Memory only: kept by this page and given to the other open vault pages. */
   setUnlocked(key: CryptoKey, until: number): Promise<void>;
+  /** Lock: drops the working key and every memory-only key, here and in every other open vault page. */
   clearUnlocked(): Promise<void>;
   putToken(t: TokenRecord): Promise<void>;
   listTokens(): Promise<TokenRecord[]>;
   deleteToken(owner: string): Promise<void>;
   clearTokens(): Promise<void>;
   /**
-   * Setup and mode switches: config, unlocked key and (when asked) the token clear in ONE
-   * transaction. Refuses with Error('tokens_present') when tokens exist and wipeTokens is false.
-   * `unlocked: null` clears the unlocked record (session mode).
+   * Setup and mode switches: config and (when asked) the token clear in ONE transaction. Refuses with
+   * Error('tokens_present') when tokens exist and wipeTokens is false. Only once that is written does memory follow:
+   * every vault page is locked (the old working key opens nothing any more), then `unlocked`, if given, is shared.
    */
   commitSetup(s: { config: VaultConfig; unlocked: { key: CryptoKey; until: number } | null; wipeTokens: boolean }): Promise<void>;
-  /** Deletes the whole database. Rejects with WipeBlockedError if another tab keeps it open. */
+  /** Locks every vault page, then deletes the whole database. Rejects with WipeBlockedError if another tab keeps it open. */
   wipe(): Promise<void>;
 };
 
@@ -55,7 +66,8 @@ export class WipeBlockedError extends Error {
 const WIPE_BLOCKED_MS = 10_000;
 
 const DB_NAME = 'reviewmd-vault';
-const DB_VERSION = 1;
+// Version 1 had a third store, `unlocked`, holding the working key on disk (F-4). Version 2 deletes it.
+const DB_VERSION = 2;
 const SINGLE = 'current';
 
 function done<T>(req: IDBRequest<T>): Promise<T> {
@@ -73,8 +85,9 @@ function txDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore {
+export function createVaultStore(opts?: { wipeTimeoutMs?: number; session?: VaultSession }): VaultStore {
   const wipeTimeoutMs = opts?.wipeTimeoutMs ?? WIPE_BLOCKED_MS;
+  const session = opts?.session ?? createVaultSession();
   let dbPromise: Promise<IDBDatabase> | null = null;
 
   const open = (): Promise<IDBDatabase> => {
@@ -82,9 +95,10 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        db.createObjectStore('config');
-        db.createObjectStore('unlocked');
-        db.createObjectStore('tokens', { keyPath: 'owner' });
+        if (!db.objectStoreNames.contains('config')) db.createObjectStore('config');
+        if (!db.objectStoreNames.contains('tokens')) db.createObjectStore('tokens', { keyPath: 'owner' });
+        // First run after F-4: a working key saved by the old version is deleted, along with the place it was kept.
+        if (db.objectStoreNames.contains('unlocked')) db.deleteObjectStore('unlocked');
       };
       req.onsuccess = () => {
         // another tab or wipe() asked us to let go
@@ -103,7 +117,7 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
   };
 
   const run = async <T>(
-    storeName: 'config' | 'unlocked' | 'tokens',
+    storeName: 'config' | 'tokens',
     mode: IDBTransactionMode,
     fn: (s: IDBObjectStore) => IDBRequest<T>,
   ): Promise<T> => {
@@ -114,6 +128,7 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
   };
 
   return {
+    session,
     async getConfig() {
       return ((await run('config', 'readonly', (s) => s.get(SINGLE))) as VaultConfig | undefined) ?? null;
     },
@@ -121,20 +136,14 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
       await run('config', 'readwrite', (s) => s.put(c, SINGLE));
     },
     async getUnlocked() {
-      const rec = (await run('unlocked', 'readonly', (s) => s.get(SINGLE))) as Unlocked | undefined;
-      if (!rec) return null;
-      if (Date.now() >= rec.until) {
-        await run('unlocked', 'readwrite', (s) => s.delete(SINGLE));
-        return null;
-      }
-      return rec;
+      await session.whenReady();
+      return session.getUnlocked();
     },
     async setUnlocked(key, until) {
-      if (key.extractable) throw new Error('bad_key');
-      await run('unlocked', 'readwrite', (s) => s.put({ key, until }, SINGLE));
+      session.setUnlocked(key, until);
     },
     async clearUnlocked() {
-      await run('unlocked', 'readwrite', (s) => s.delete(SINGLE));
+      session.lock();
     },
     async putToken(t) {
       await run('tokens', 'readwrite', (s) => s.put(t));
@@ -151,7 +160,7 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
     async commitSetup({ config, unlocked, wipeTokens }) {
       if (unlocked?.key.extractable) throw new Error('bad_key');
       const db = await open();
-      const tx = db.transaction(['config', 'unlocked', 'tokens'], 'readwrite');
+      const tx = db.transaction(['config', 'tokens'], 'readwrite');
       const finished = txDone(tx);
       let refused = false;
       try {
@@ -165,8 +174,6 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
             }
             if (wipeTokens) tx.objectStore('tokens').clear();
             tx.objectStore('config').put(config, SINGLE);
-            if (unlocked) tx.objectStore('unlocked').put({ key: unlocked.key, until: unlocked.until }, SINGLE);
-            else tx.objectStore('unlocked').delete(SINGLE);
           } catch {
             tx.abort();
           }
@@ -180,8 +187,11 @@ export function createVaultStore(opts?: { wipeTimeoutMs?: number }): VaultStore 
         if (refused) throw new Error('tokens_present');
         throw new Error('storage_failed');
       }
+      session.lock();
+      if (unlocked) session.setUnlocked(unlocked.key, unlocked.until);
     },
     async wipe() {
+      session.lock(); // first, so every page lets go even when the deletion is blocked
       if (dbPromise) {
         const db = await dbPromise.catch(() => null);
         db?.close();

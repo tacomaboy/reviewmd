@@ -122,7 +122,7 @@ test('a device without PRF falls back to passphrase setup with a plain explanati
   await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
 });
 
-test('a passphrase unlock survives a reload in a real browser, and the saved key still works', async ({ context, browserName }) => {
+test('R261: the unlock is shared in memory between vault pages, survives a reload while another is open, is never stored, and ends when the last one closes', async ({ context, browserName }) => {
   test.fixme(browserName === 'webkit', "\"Your own key\" in WebKit: the vault frame's IndexedDB and BroadcastChannel are partitioned by the top-level origin, so it never sees the saved key (Task 25 R252)");
   await stubGitHub(context);
   const app = await appWithGateway(context);
@@ -136,12 +136,70 @@ test('a passphrase unlock survives a reload in a real browser, and the saved key
   await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await addKey(keys, 'acme');
 
-  // The working key is a non-extractable CryptoKey in IndexedDB. A reload has to read it back from the real browser store.
+  // The working key is a non-extractable CryptoKey held only in memory (F-4). The reloaded Keys page starts with
+  // nothing and gets it from the app tab's vault frame, over the vault's own channel.
   await keys.reload();
   await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
   await expect(keys.locator('form[data-form="unlock"]')).toHaveCount(0);
   await expect(keys.locator('[data-role="owners"]')).toContainText('acme');
   expect(await viewerFor(app, 'acme')).toMatchObject({ ok: true, data: { login: 'octo-e2e' } });
+
+  // Nothing derived from the key is in any storage of the vault origin: no "unlocked" record, and only the times of
+  // recent changes in localStorage.
+  const stored = await keys.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = indexedDB.open('reviewmd-vault');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(new Error('open failed'));
+    });
+    const stores = [...db.objectStoreNames].sort();
+    db.close();
+    return { stores, local: Object.keys(localStorage).filter((k) => k !== 'rmd-vault-writes'), session: Object.keys(sessionStorage) };
+  });
+  expect(stored).toEqual({ stores: ['config', 'tokens'], local: [], session: [] });
+
+  // The other way round: the app tab reloads while the Keys window is open, and its new frame gets the key from it.
+  await app.close();
+  const app2 = await appWithGateway(context);
+  expect(await viewerFor(app2, 'acme')).toMatchObject({ ok: true, data: { login: 'octo-e2e' } });
+
+  // Every vault page closed: the key is gone, and the next page asks to unlock. The saved key is still there.
+  await app2.close();
+  await keys.close();
+  const later = await context.newPage();
+  await later.goto(KEYS_URL);
+  await expect(later.locator('form[data-form="unlock"]')).toBeVisible();
+  const app3 = await appWithGateway(context);
+  expect((await viewerFor(app3, 'acme')).error?.code).toBe('locked');
+  await later.locator('form[data-form="unlock"] input[name="passphrase"]').fill(PASS);
+  await later.locator('form[data-form="unlock"] button[type="submit"]').click();
+  await expect(later.locator('[data-role="owners"]')).toContainText('acme');
+  await expect.poll(async () => (await viewerFor(app3, 'acme')).ok).toBe(true);
+});
+
+test('F-26: the Keys page refuses to work inside a frame, even one on the app', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate((url) => {
+    const frame = document.createElement('iframe');
+    frame.src = url;
+    frame.title = 'framed keys page';
+    document.body.append(frame);
+  }, KEYS_URL);
+  const framed = page.frameLocator('iframe[title="framed keys page"]');
+  await expect(framed.locator('#app')).toHaveText('This page only works in its own window.');
+  await expect(framed.locator('form, button, input')).toHaveCount(0);
+});
+
+test('F-23: opened from the app in Safari the Keys page says saved keys do not reach Review-MD; other browsers show no note', async ({ context, browserName }) => {
+  const keys = await context.newPage();
+  await keys.goto(`${KEYS_URL}#from=app`);
+  await expect(keys.locator('form[data-form="setup"]')).toBeVisible();
+  const note = keys.locator('[data-role="webkit-note"]');
+  if (browserName === 'webkit') {
+    await expect(note).toHaveText('Keys saved here do not reach Review-MD in Safari, or in any browser on iPhone and iPad, yet. Use Chrome, Edge or Firefox on a computer instead.');
+  } else {
+    await expect(note).toHaveCount(0);
+  }
 });
 
 test('the page the app opens closes itself after a successful unlock', async ({ context, browserName }) => {

@@ -48,3 +48,20 @@ export async function signInWithOwnKey(context: BrowserContext, options: OwnKeyO
   await expect(app.locator('[data-role="who"]')).toContainText('Signed in with your own key');
   return { app, mock, response };
 }
+
+/**
+ * R261: the working key lives only in the memory of open vault pages, so reloading the only Review-MD tab (with no Keys
+ * window open) locks. This unlocks again the way a person does: "Unlock your keys", the passphrase, and the Keys window
+ * closes itself.
+ */
+export async function unlockOwnKeys(context: BrowserContext, app: Page): Promise<void> {
+  await expect(app.getByText('Your keys are locked.', { exact: true })).toBeVisible();
+  const popupPromise = context.waitForEvent('page');
+  await app.getByRole('button', { name: 'Unlock your keys' }).click();
+  const keys = await popupPromise;
+  const closed = keys.waitForEvent('close');
+  await keys.locator('form[data-form="unlock"] input[name="passphrase"]').fill(OWN_KEY_PASSPHRASE);
+  await keys.locator('form[data-form="unlock"] button[type="submit"]').click();
+  await closed;
+  await expect(app.getByText('Your keys are locked.', { exact: true })).toHaveCount(0);
+}

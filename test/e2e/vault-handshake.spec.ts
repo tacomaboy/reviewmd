@@ -82,24 +82,25 @@ test('a page on another origin that frames gateway.html gets nothing back', asyn
   expect(heard).toEqual([]);
 
   // Positive control: the framed gateway really is running, so the silence above means something. A same-origin
-  // channel inside the frame (Playwright can run code there) gets its own memory-token broadcast echoed back by a
-  // running gateway on memSync, and nothing else would answer.
+  // channel inside the frame (Playwright can run code there) asks what the vault pages hold in memory (memSync); a
+  // running gateway answers with memState (here: locked, no keys), and nothing else would answer.
   const vaultFrame = page.frames().find((f) => f.url().startsWith(`${E2E_VAULT_ORIGIN}/gateway`));
   expect(vaultFrame).toBeDefined();
-  const echoed = await vaultFrame!.evaluate(async () => {
+  const answered = await vaultFrame!.evaluate(async () => {
     const ch = new BroadcastChannel('rmd-vault');
-    const msg = { type: 'memToken', owner: 'control', login: 'ctl', kind: 'classic', token: 'ghp_CONTROL' };
-    const got = new Promise<boolean>((resolve) => {
-      ch.onmessage = (e) => { if (JSON.stringify(e.data) === JSON.stringify(msg)) resolve(true); };
-      setTimeout(() => resolve(false), 3000);
+    const got = new Promise<unknown>((resolve) => {
+      // Asked again until answered: a gateway that is still starting does not answer yet.
+      const asking = setInterval(() => ch.postMessage({ type: 'memSync' }), 100);
+      const stop = (v: unknown) => { clearInterval(asking); resolve(v); };
+      ch.onmessage = (e) => { if ((e.data as { type?: string } | null)?.type === 'memState') stop(e.data); };
+      setTimeout(() => stop(null), 5000);
+      ch.postMessage({ type: 'memSync' });
     });
-    ch.postMessage(msg);
-    ch.postMessage({ type: 'memSync' });
-    const ok = await got;
+    const state = await got;
     ch.close();
-    return ok;
+    return state;
   });
-  expect(echoed).toBe(true);
+  expect(answered).toEqual({ type: 'memState', key: null, until: null, tokens: [] });
   } finally {
     await browser.close();
   }

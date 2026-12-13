@@ -8,7 +8,12 @@ export type VaultOwner = { owner: string; login: string; kind: 'fine-grained' | 
 export type VaultStatus = { locked: boolean; configured: boolean; owners: VaultOwner[] };
 export type VaultEventName = 'locked' | 'unlocked' | 'keysChanged';
 
-export type VaultRequest = { id: number; kind: 'op'; req: OpRequest } | { id: number; kind: 'status' };
+/**
+ * `lock`: forget the working key and every memory-only key in every vault page (own-key Sign out, F-5). It takes
+ * nothing and is answered with the status afterwards. A page that should not have the port gains nothing from it but
+ * making the person unlock again.
+ */
+export type VaultRequest = { id: number; kind: 'op'; req: OpRequest } | { id: number; kind: 'status' } | { id: number; kind: 'lock' };
 export type VaultResponse = { id: number; result: OpResult | VaultStatus };
 export type VaultEvent = { kind: 'event'; event: VaultEventName };
 
@@ -40,7 +45,7 @@ export function isVaultEvent(x: unknown): x is VaultEvent {
 export function isVaultRequest(x: unknown): x is VaultRequest {
   if (!isRecord(x) || !isId(x['id'])) return false;
   const keys = Object.keys(x);
-  if (x['kind'] === 'status') return keys.length === 2 && withinSize(x);
+  if (x['kind'] === 'status' || x['kind'] === 'lock') return keys.length === 2 && withinSize(x);
   if (x['kind'] === 'op') return keys.length === 3 && keys.includes('req') && isRecord(x['req']) && withinSize(x);
   return false;
 }

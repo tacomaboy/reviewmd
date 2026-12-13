@@ -2,6 +2,7 @@
 // Every string that came from outside (owner, login) goes in through textContent. Nothing here logs, alerts or
 // renders a key or passphrase, and the inputs are emptied the moment a form is submitted.
 import { isValidOwner } from '../../shared/vault-protocol';
+import { KEYS_PAGE_WEBKIT_NOTE } from '../../shared/webkit';
 import type { PrRef } from '../../shared/gateway/types';
 import type { PrfProvider } from './prf';
 import { PrfUnsupportedError } from './prf';
@@ -12,35 +13,29 @@ import { tokenTemplateUrl, validateToken, type ValidateResult } from './validate
 import type { OwnerKey, Wallet } from './wallet';
 import { WalletError } from './wallet';
 
-/** Everything this page ever puts on the channel. A token only ever travels inside `memToken`. */
-export type ChannelMessage =
-  | { type: 'locked' }
-  | { type: 'unlocked' }
-  | { type: 'keysChanged' }
-  | { type: 'memSync' }
-  | { type: 'memRemove'; owner: string }
-  | { type: 'memToken'; owner: string; login: string; kind: 'fine-grained' | 'classic'; token: string };
-
 export type KeysUiDeps = {
+  /** Its `session` is this page's memory and its link to the other vault pages (the gateway frames). */
   store: VaultStore;
   wallet: Wallet;
   prf: PrfProvider;
   fetch: typeof fetch;
-  post(msg: ChannelMessage): void;
-  /** Every message other vault pages put on the channel, as received (`event.data`). */
-  listen(cb: (data: unknown) => void): void;
-  /** `location.hash`. Only `from=app`, a well-formed `owner` and a well-formed `pr` are read from it. */
+  /** `location.hash`. Only `from=app`, `signout=1`, a well-formed `owner` and a well-formed `pr` are read from it. */
   hash: string;
   close(): void;
+  /** Safari, or any browser on iPhone and iPad: keys saved here do not reach the app there yet (F-23). */
+  webkit?: boolean;
 };
 
 export const MIN_PASSPHRASE_CHARS = 12;
 
-/** The hash only pre-fills and says who opened the page. It is never trusted for anything else. */
-export function parseHash(hash: string): { fromApp: boolean; owner: string | null; pr: PrRef | null } {
+/**
+ * The hash only pre-fills and says who opened the page. It is never trusted for anything else. `signout=1` (the app's
+ * Sign out) only puts the "erase my keys?" question on screen: nothing is erased until the person says yes (R71).
+ */
+export function parseHash(hash: string): { fromApp: boolean; signOut: boolean; owner: string | null; pr: PrRef | null } {
   const p = new URLSearchParams(hash.replace(/^#/, ''));
   const owner = p.get('owner');
-  return { fromApp: p.get('from') === 'app', owner: isValidOwner(owner) ? owner : null, pr: parsePrParam(p.get('pr')) };
+  return { fromApp: p.get('from') === 'app', signOut: p.get('signout') === '1', owner: isValidOwner(owner) ? owner : null, pr: parsePrParam(p.get('pr')) };
 }
 
 const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
@@ -61,19 +56,14 @@ export function showStartFailure(root: HTMLElement): void {
   root.textContent = 'The key vault could not start. Reload the page to try again.';
 }
 
-const MEM_KINDS = ['fine-grained', 'classic'];
-type MemKey = { owner: string; login: string; kind: 'fine-grained' | 'classic' };
-
-/** A `memToken` reply, reduced to what the list needs. The token is checked for shape and never bound to anything. */
-function memKeyOf(d: unknown): MemKey | null {
-  if (typeof d !== 'object' || d === null || Array.isArray(d)) return null;
-  const keys = Object.keys(d);
-  if (keys.length !== 5 || !['type', 'owner', 'login', 'kind', 'token'].every((k) => keys.includes(k))) return null;
-  const { type, owner, login, kind } = d as Record<string, unknown>;
-  const tokenOk = typeof (d as Record<string, unknown>)['token'] === 'string' && ((d as Record<string, string>)['token'] as string).length >= 1 && ((d as Record<string, string>)['token'] as string).length <= 1024;
-  if (type !== 'memToken' || !tokenOk || !isValidOwner(owner) || typeof login !== 'string' || login.length > 100 || typeof kind !== 'string' || !MEM_KINDS.includes(kind)) return null;
-  return { owner, login, kind: kind as MemKey['kind'] };
+/** Shown when keys.html is inside a frame (F-26): it never asks for a key or a passphrase there. Plain text only. */
+export function showFramedRefusal(root: HTMLElement): void {
+  root.textContent = 'This page only works in its own window.';
 }
+
+/** R261: said wherever a way of remembering keys is chosen or shown. */
+const UNLOCK_WINDOW_COPY = 'Your keys stay unlocked for up to 8 hours while Review-MD is open. Closing or reloading your last Review-MD tab locks them, and you unlock again.';
+const SESSION_ONLY_COPY = 'Keys are forgotten when you lock, or when you close or reload your last Review-MD tab.';
 
 const UNLOCK_COPY: Record<string, string> = {
   wrong_secret: "That didn't work. Check what you typed and try again.",
@@ -118,44 +108,50 @@ const button = (text: string, act: string, extra: Record<string, string> = {}) =
 const submitButton = (text: string) => h('button', { type: 'submit' }, text);
 
 export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<void> {
-  const { store, wallet, prf, post } = deps;
+  const { store, wallet, prf } = deps;
+  const session = store.session;
   const opened = parseHash(deps.hash);
   let busy = false;
   let closeDialog: (() => void) | null = null;
-  const memKeys = new Map<string, MemKey>(); // keys other pages hold in memory only; never the token
   let refreshOwners: (() => Promise<void>) | null = null;
+  let current: 'setup' | 'unlock' | 'main' | null = null;
+  /** The app's Sign out opened this page: the erase question is owed until the person answers it. */
+  let eraseAsked = opened.signOut;
 
-  const screen = (...kids: Child[]) => {
-    closeDialog?.(); // a screen change drops an open dialog, so settle it as "no"
+  const screen = (name: 'setup' | 'unlock' | 'main' | null, ...kids: Child[]) => {
+    closeDialog?.(); // a screen change drops an open dialog, so settle it as unanswered
     refreshOwners = null;
-    root.replaceChildren(h('main', {}, h('h1', {}, 'Review-MD keys'), ...kids));
+    current = name;
+    const webkitNote = deps.webkit && opened.fromApp ? h('p', { 'data-role': 'webkit-note', class: 'error' }, KEYS_PAGE_WEBKIT_NOTE) : false;
+    root.replaceChildren(h('main', {}, h('h1', {}, 'Review-MD keys'), webkitNote, ...kids));
   };
   const note = (kind: 'error' | 'info', msg: string) => h('p', { role: kind === 'error' ? 'alert' : 'status', 'data-role': 'message', class: kind }, msg);
   const setNote = (kind: 'error' | 'info', msg: string) => {
     root.querySelector('[data-role="message"]')?.remove();
     const where = root.querySelector('main');
-    where?.insertBefore(note(kind, msg), where.children[1] ?? null);
+    where?.insertBefore(note(kind, msg), where.querySelector('h1')?.nextSibling ?? null);
   };
 
   /** In-page dialog. `window.confirm` is not used: it can be blocked and cannot be styled or tested. Only one at a time, and modal. */
-  function askConfirm(message: string, yes: string): Promise<boolean> {
-    if (closeDialog) return Promise.resolve(false);
+  function ask(message: string, yes: string): Promise<'yes' | 'no' | 'dropped'> {
+    if (closeDialog) return Promise.resolve('dropped');
     return new Promise((resolve) => {
       const dialog = h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Please confirm' }, h('p', {}, message), button(yes, 'confirm-yes'), button('No, keep things as they are', 'confirm-no'));
       const disabledHere = [...root.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input')].filter((el) => !el.disabled);
       for (const el of disabledHere) el.disabled = true;
-      const finish = (v: boolean) => {
+      const finish = (v: 'yes' | 'no' | 'dropped') => {
         closeDialog = null;
         for (const el of disabledHere) el.disabled = false;
         dialog.remove();
         resolve(v);
       };
-      closeDialog = () => finish(false);
-      dialog.querySelector('[data-act="confirm-yes"]')!.addEventListener('click', () => finish(true));
-      dialog.querySelector('[data-act="confirm-no"]')!.addEventListener('click', () => finish(false));
+      closeDialog = () => finish('dropped');
+      dialog.querySelector('[data-act="confirm-yes"]')!.addEventListener('click', () => finish('yes'));
+      dialog.querySelector('[data-act="confirm-no"]')!.addEventListener('click', () => finish('no'));
       root.append(dialog);
     });
   }
+  const askConfirm = async (message: string, yes: string): Promise<boolean> => (await ask(message, yes)) === 'yes';
 
   /** Runs one action at a time. Whatever goes wrong is shown in plain words; nothing becomes an unhandled rejection. */
   const guard = async (fn: () => Promise<void>) => {
@@ -176,26 +172,40 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
   // ---- sign out -------------------------------------------------------------------------------------------------
 
   async function signOut(): Promise<void> {
-    const ok = await askConfirm('This erases every key saved in Review-MD on this device and locks everything. You would have to add your keys again.', 'Yes, erase my keys');
-    if (!ok) return;
+    // After the app's Sign out the keys are already locked; this asks about the one thing only this page can do.
+    const fromAppSignOut = eraseAsked;
+    const answer = await ask(
+      fromAppSignOut
+        ? 'You signed out of Review-MD, and your keys are locked. Do you also want to erase every key saved in Review-MD on this device? You would have to add your keys again.'
+        : 'This erases every key saved in Review-MD on this device and locks everything. You would have to add your keys again.',
+      'Yes, erase my keys',
+    );
+    if (answer === 'dropped') return; // the screen changed under the question: it is asked again if it is still owed
+    eraseAsked = false;
+    if (answer === 'no') {
+      if (fromAppSignOut && opened.fromApp) deps.close();
+      return;
+    }
     await guard(async () => {
       let blocked = false;
       try {
-        await wallet.wipe();
+        await wallet.wipe(); // locks every vault page first, even when the deletion is blocked
       } catch (e) {
         if (!(e instanceof WipeBlockedError)) { setNote('error', errorCopy(e)); return; }
         blocked = true;
       }
-      memKeys.clear();
-      post({ type: 'locked' }); // the frames drop their memory copies either way
-      post({ type: 'keysChanged' });
+      session.announceKeysChanged();
       if (blocked) {
-        screen(note('info', errorCopy(new WipeBlockedError())));
+        screen(null, note('info', errorCopy(new WipeBlockedError())));
         return;
       }
       await showSetup();
+      if (fromAppSignOut && opened.fromApp) deps.close();
     });
   }
+
+  /** Puts the erase question up when the app's Sign out opened this page and it has not been answered yet. */
+  const askEraseIfOwed = () => { if (eraseAsked && !closeDialog) void signOut(); };
 
   const signOutButton = () => button('Sign out and erase my keys', 'sign-out');
   const wireSignOut = () => root.querySelector('[data-act="sign-out"]')?.addEventListener('click', () => { void signOut(); });
@@ -215,14 +225,15 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     const passBox = h('div', { 'data-role': 'passphrase-fields' }, label(`Passphrase (at least ${MIN_PASSPHRASE_CHARS} characters)`, pass1), label('Type it again', pass2));
     const form = h('form', { 'data-form': 'setup' },
       h('p', {}, 'Choose how Review-MD should remember your keys on this device.'),
+      h('p', { 'data-role': 'window-note' }, `With a passkey or a passphrase: ${UNLOCK_WINDOW_COPY}`),
       radio('passkey', 'Remember with a passkey', passkeyOk ? 'Unlock with your fingerprint, face, PIN or security key. Recommended.' : 'Not available on this device or browser.', !passkeyOk),
       radio('passphrase', 'Remember with a passphrase', 'Type a passphrase to unlock. If you forget it, your saved keys cannot be recovered.'),
-      radio('session', 'This session only', 'Nothing is saved. Keys are forgotten when you lock or close Review-MD.'),
+      radio('session', 'This session only', `Nothing is saved. ${SESSION_ONLY_COPY}`),
       passBox,
       submitButton('Continue'),
       opts.switching ? button('Cancel', 'cancel') : false,
     );
-    screen(opts.notice ? note('info', opts.notice) : false, form);
+    screen('setup', opts.notice ? note('info', opts.notice) : false, form);
 
     const chosen = () => [...form.querySelectorAll<HTMLInputElement>('input[name="storage"]')].find((r) => r.checked)?.value ?? choice;
     const syncPassBox = () => { if (chosen() === 'passphrase') passBox.removeAttribute('hidden'); else passBox.setAttribute('hidden', ''); };
@@ -258,13 +269,8 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
           if (mode === 'passkey' && e instanceof Error && ['NotAllowedError', 'AbortError'].includes(e.name)) return setNote('error', errorCopy(new UnlockError('cancelled')));
           return setNote('error', errorCopy(e));
         }
-        if (hasKeys) {
-          wallet.forgetMemoryTokens();
-          memKeys.clear();
-          post({ type: 'locked' });
-        }
-        if (mode !== 'session') post({ type: 'unlocked' });
-        if (mode === 'session' || hasKeys) post({ type: 'keysChanged' });
+        // Setup itself locked every vault page and then shared the new working key; the saved keys may have gone too.
+        session.announceKeysChanged();
         await route();
       });
     });
@@ -273,14 +279,14 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
   // ---- unlock ---------------------------------------------------------------------------------------------------
 
   async function afterUnlock(): Promise<void> {
-    post({ type: 'unlocked' });
-    await route();
+    await route(); // unlocking already gave the working key to the other vault pages
+
     if (opened.fromApp) deps.close();
   }
 
   function showUnlock(cfg: VaultConfig): void {
     if (cfg.mode === 'passkey') {
-      screen(h('p', {}, 'Your keys are locked.'), button('Unlock with passkey', 'unlock-passkey'), signOutButton());
+      screen('unlock', h('p', {}, 'Your keys are locked.'), button('Unlock with passkey', 'unlock-passkey'), signOutButton());
       root.querySelector('[data-act="unlock-passkey"]')!.addEventListener('click', () => {
         void guard(async () => {
           try { await unlockWithPasskey(prf, store); } catch (e) { return setNote('error', errorCopy(e)); }
@@ -290,7 +296,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     } else {
       const pass = h('input', { type: 'password', name: 'passphrase', autocomplete: 'current-password', spellcheck: 'false' });
       const form = h('form', { 'data-form': 'unlock' }, h('p', {}, 'Your keys are locked.'), label('Passphrase', pass), submitButton('Unlock'));
-      screen(form, signOutButton());
+      screen('unlock', form, signOutButton());
       form.addEventListener('submit', (ev) => {
         ev.preventDefault();
         const secret = pass.value;
@@ -334,6 +340,8 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
       label('Your key', keyInput),
       h('label', { class: 'check' }, commentOnly, h('span', {}, 'I only want to leave comments, not change files')),
       h('label', { class: 'check' }, classic, h('span', {}, 'Allow an older-style key (wider access, less safe)')),
+      // R268: nothing offers to save an older-style key yet, so say before it is added that it will not be kept.
+      cfg.persistClassic === true ? false : h('p', { 'data-role': 'classic-note', class: 'hint' }, 'An older-style key is never saved. Review-MD keeps it only until you lock, or until you close or reload your last Review-MD tab.'),
       button('Check and save key', 'add-key'),
     );
 
@@ -349,7 +357,8 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
 
     const ownerList = h('div', { 'data-role': 'owner-list' });
     screen(
-      h('p', { 'data-role': 'mode' }, cfg.mode === 'passkey' ? 'Keys are remembered with a passkey.' : cfg.mode === 'passphrase' ? 'Keys are remembered with a passphrase.' : 'Keys are kept for this session only.'),
+      'main',
+      h('p', { 'data-role': 'mode' }, cfg.mode === 'passkey' ? `Keys are remembered with a passkey. ${UNLOCK_WINDOW_COPY}` : cfg.mode === 'passphrase' ? `Keys are remembered with a passphrase. ${UNLOCK_WINDOW_COPY}` : `Keys are kept for this session only. ${SESSION_ONLY_COPY}`),
       h('h2', {}, 'Your keys'),
       ownerList,
       form,
@@ -357,20 +366,20 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     );
     wireSignOut();
 
-    /** Saved keys plus the memory-only keys the frames hold, one row per owner (saved wins). */
+    /** Saved keys plus the memory-only keys every vault page shares, one row per owner (saved wins). */
     const renderOwners = async () => {
-      const stored = await wallet.listOwners();
-      const seen = new Set(stored.map((k) => k.owner.toLowerCase()));
-      const rows: Row[] = [...stored, ...[...memKeys.values()].filter((m) => !seen.has(m.owner.toLowerCase())).map((m) => ({ ...m, persisted: false }))];
+      const rows: Row[] = await wallet.listOwners();
       ownerList.replaceChildren(rows.length === 0 ? h('p', {}, 'No keys yet.') : h('ul', { 'data-role': 'owners' }, ...rows.map(ownerRow)));
       ownerList.querySelectorAll<HTMLButtonElement>('[data-act="remove"]').forEach((b) => {
         b.addEventListener('click', () => {
           const owner = b.getAttribute('data-owner')!;
+          const row = rows.find((k) => k.owner === owner);
           void guard(async () => {
-            await wallet.remove(owner);
-            memKeys.delete(owner.toLowerCase());
-            post({ type: 'memRemove', owner });
-            post({ type: 'keysChanged' });
+            // F-35: GitHub never shows a key again, so a mis-click must not be able to delete one.
+            const ok = await askConfirm(`Remove the key for ${owner}${row ? ` (signed in as ${row.login})` : ''}? GitHub cannot show a key again, so to use ${owner} here later you would have to create a new key.`, 'Yes, remove this key');
+            if (!ok) return;
+            await wallet.remove(owner); // also drops any memory copy in the other vault pages
+            session.announceKeysChanged();
             await renderOwners();
           });
         });
@@ -381,12 +390,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
 
     root.querySelector('[data-act="lock"]')!.addEventListener('click', () => {
       void guard(async () => {
-        try {
-          await lock(store, wallet);
-        } finally {
-          memKeys.clear();
-          post({ type: 'locked' }); // the frames drop their memory copies even when IndexedDB failed
-        }
+        lock(store); // memory only: nothing here can fail, and every other vault page drops its copies too
         await route();
       });
     });
@@ -399,22 +403,31 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
       keyInput.value = '';
       void guard(async () => {
         if (!isValidOwner(owner)) return setNote('error', 'Enter the GitHub user or organization name this key is for.');
-        const res = await validateToken(token, opened.pr, deps.fetch, { allowClassic });
+        // F-24: the open pull request can only vouch for a key of its own owner. A key for another owner is checked
+        // on its own (it is a working key, and whose), and the person is told that was all.
+        const sameOwner = (a: string | null | undefined) => typeof a === 'string' && a.toLowerCase() === owner.toLowerCase();
+        const prToCheck = opened.pr && sameOwner(opened.pr.owner) ? opened.pr : null;
+        const res = await validateToken(token, prToCheck, deps.fetch, { allowClassic });
         if (!res.ok) return setNote('error', REASON_COPY[res.reason]);
+        // F-35: a key that is replaced is gone for good, so say whose key goes and whose comes in, and ask.
+        const existing = (await wallet.listOwners()).find((k) => sameOwner(k.owner));
+        if (existing) {
+          const ok = await askConfirm(`${existing.owner} already has a key here (signed in as ${existing.login}). Replace it with this one (signed in as ${res.login})? The key it replaces cannot be brought back.`, 'Yes, replace the key');
+          if (!ok) return setNote('info', `Kept the key you already had for ${existing.owner}.`);
+        }
         try {
           await wallet.put(owner, { token: token.trim(), kind: res.kind, login: res.login });
         } catch (e) {
           if (e instanceof WalletError) { await route(); return setNote('error', errorCopy(e)); }
           return setNote('error', errorCopy(e));
         }
-        const stored = (await wallet.listOwners()).find((k) => k.owner.toLowerCase() === owner.toLowerCase());
-        if (stored && !stored.persisted) post({ type: 'memToken', owner, login: res.login, kind: res.kind, token: token.trim() });
-        else post({ type: 'memRemove', owner }); // a saved key replaces any memory copy the frames still hold
-        memKeys.delete(owner.toLowerCase());
-        post({ type: 'keysChanged' });
+        session.announceKeysChanged(); // the wallet already gave a memory-only key to the other vault pages
         await showMain(cfg);
-        setNote('info', `Saved your key for ${owner} (signed in as ${res.login}).`);
-        if (opened.fromApp && opened.owner && opened.owner.toLowerCase() === owner.toLowerCase()) deps.close();
+        setNote('info', prToCheck
+          ? `Saved your key for ${owner} (signed in as ${res.login}).`
+          : `Saved your key for ${owner} (signed in as ${res.login}). GitHub accepted the key, but Review-MD could not check it against a pull request for ${owner}. Open one to make sure this key can read it.`);
+        // Close only when this is the key the app asked for; a key for some other owner leaves the window open.
+        if (opened.fromApp && sameOwner(opened.owner) && (!opened.pr || prToCheck)) deps.close();
       });
     };
     root.querySelector('[data-act="add-key"]')!.addEventListener('click', submitKey);
@@ -427,20 +440,19 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     }
   }
 
-  // What the frames hold in memory only: ask once, keep owner/login/kind from each reply, drop the token at once.
-  deps.listen((data) => {
-    const m = memKeyOf(data);
-    if (m) {
-      memKeys.set(m.owner.toLowerCase(), m);
+  // Another vault page changed something, or the unlock window ran out: show what is true now. The setup screen is
+  // left alone (it does not depend on being unlocked, and a half-typed passphrase should not vanish).
+  session.subscribe((change) => {
+    if (change === 'keysChanged') {
       void refreshOwners?.().catch(() => {});
       return;
     }
-    if (typeof data === 'object' && data !== null && (data as { type?: unknown }).type === 'locked') {
-      memKeys.clear();
-      void refreshOwners?.().catch(() => {});
-    }
+    if (current === 'setup' || current === null) return;
+    void route().then(askEraseIfOwed).catch(() => {});
   });
-  post({ type: 'memSync' });
 
+  // The working key and the memory-only keys come from the other open vault pages, if there are any.
+  await session.whenReady();
   await route();
+  askEraseIfOwed();
 }

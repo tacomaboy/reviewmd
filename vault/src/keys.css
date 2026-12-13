@@ -20,3 +20,4 @@ li { margin: 0.4rem 0; }
 .info { color: #1b5e20; }
 @media (prefers-color-scheme: dark) { .error { color: #ff8a80; } .info { color: #a5d6a7; } }
 [role="dialog"] { position: fixed; inset: 20% 1rem auto; max-width: 30rem; margin: 0 auto; padding: 1.25rem; border: 2px solid currentColor; background: Canvas; color: CanvasText; }
+.hint { opacity: 0.75; font-size: 0.9em; margin: 0 0 0.5rem 1.6rem; }

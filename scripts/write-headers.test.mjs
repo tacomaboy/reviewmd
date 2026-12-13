@@ -69,6 +69,24 @@ describe('renderHeaders', () => {
     expect(out).toContain('connect-src https://api.github.com');
   });
 
+  test('F-26: the Keys page may not be framed by anyone, and the gateway frame page still only by the app', () => {
+    const rules = renderHeaders(template('../vault/public/_headers.template'), vars).split(/\r?\n\r?\n/)
+      .map((rule) => rule.trimEnd().split(/\r?\n/).map((line) => line.trim()));
+    const all = rules.find((r) => r[0] === '/*');
+    const keys = rules.find((r) => r[0] === '/keys.html');
+    const csp = (r) => r.filter((line) => line.startsWith('Content-Security-Policy: '));
+    // Everything else on the vault (gateway.html and its script) keeps the app as its only allowed parent.
+    expect(csp(all)).toHaveLength(1);
+    expect(csp(all)[0]).toMatch(/; frame-ancestors https:\/\/app\.example$/);
+    // The Keys page: the inherited policy is detached first, so one policy applies, not two.
+    expect(keys.slice(1)).toEqual([
+      '! Content-Security-Policy',
+      csp(all)[0].replace('frame-ancestors https://app.example', "frame-ancestors 'none'"),
+      'X-Frame-Options: DENY',
+    ]);
+    expect(keys.join('\n')).not.toContain('app.example');
+  });
+
   test('throws when a rendered line exceeds 2000 characters', () => {
     const long = `/*\n  Content-Security-Policy: ${'a'.repeat(2000)}{{APP_ORIGIN}}\n`;
     expect(() => renderHeaders(long, vars)).toThrow(/2000/);

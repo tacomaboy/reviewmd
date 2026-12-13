@@ -75,9 +75,9 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
     }
   }
 
-  // 3. The vault's two framed/popup pages: keys.html (the app opens it) and gateway.html (the app frames it).
-  // Each must be served and may be framed only by the app.
-  for (const page of ['/keys.html', '/gateway.html']) {
+  // 3. The vault's two pages: keys.html (the app opens it in its own window; nobody may frame it) and gateway.html
+  // (the app frames it; nobody else may). Each must be served.
+  for (const [page, parent, parentName] of [['/keys.html', "'none'", "'none'"], ['/gateway.html', appOrigin, 'the app origin']]) {
     const pageUrl = new URL(page, vaultOrigin).href;
     try {
       const response = await fetch(pageUrl, { redirect: 'manual' });
@@ -91,10 +91,10 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
         const directive = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('frame-ancestors'));
         if (directive) {
           const tokens = directive.slice('frame-ancestors'.length).trim().split(/\s+/).filter((t) => t);
-          frameAncestorsOk = tokens.length === 1 && tokens[0] === appOrigin;
+          frameAncestorsOk = tokens.length === 1 && tokens[0] === parent;
         }
       }
-      if (!frameAncestorsOk) failures.push(`vault ${page} frame-ancestors is not the app origin`);
+      if (!frameAncestorsOk) failures.push(`vault ${page} frame-ancestors is not ${parentName}`);
     } catch {
       failures.push(`${pageUrl} could not be fetched`);
     }

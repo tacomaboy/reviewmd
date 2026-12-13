@@ -179,7 +179,13 @@ describe('PrPage', () => {
     await act(async () => { root.render(<PrPage {...props} />); });
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
     expect(opens).toBe(1);
-    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ ...v1.owners[0]!, login: 'renamed' }, { owner: 'acme', login: 'x', kind: 'classic' }] }} />); });
+    // another owner's key coming, or changing hands, says nothing about this pull request
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ ...v1.owners[0]! }, { owner: 'acme', login: 'x', kind: 'classic' }] }} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ ...v1.owners[0]! }, { owner: 'acme', login: 'y', kind: 'classic' }] }} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    // nor does the same sign-in spelled in another letter case
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ ...v1.owners[0]!, login: 'OCTO' }] }} />); });
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
     expect(opens).toBe(1);
     expect(host.querySelector('h1')!.textContent).toContain('Rewrite');
@@ -187,6 +193,21 @@ describe('PrPage', () => {
     await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, locked: true }} />); });
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
     expect(opens).toBe(2);
+  });
+
+  test('F-6: when the key for this owner now signs in as someone else, the pull request is loaded again, once', async () => {
+    let opens = 0;
+    const counting: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> { if (req.op === 'getPullRequest') opens++; return gw().call(req); } };
+    const v1: VaultStatus = { locked: false, configured: true, owners: [{ owner: 'outsider', login: 'alice', kind: 'fine-grained' }] };
+    const props: PrPageProps = { gateway: counting, mode: 'vault', pr: PR, vault: v1, appSlug: null, onOpenKeys: vi.fn() };
+    await act(async () => { root.render(<PrPage {...props} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(1);
+    // the key for outsider was replaced with one from another account
+    await act(async () => { root.render(<PrPage {...props} vault={{ ...v1, owners: [{ owner: 'outsider', login: 'bob', kind: 'fine-grained' }] }} />); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(opens).toBe(2);
+    expect(host.querySelector('h1')!.textContent).toContain('Rewrite');
   });
 
   test('worker mode, not found on an owner the app is installed on: "check the link", not the install message', async () => {

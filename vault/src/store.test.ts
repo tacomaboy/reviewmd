@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, test, vi } from 'vitest';
-import { createVaultStore, WipeBlockedError, type TokenRecord, type VaultStore } from './store';
+import { createVaultStore, WipeBlockedError, type TokenRecord, type VaultConfig, type VaultStore } from './store';
 import { UNLOCK_WINDOW_MS } from './unlock';
 import { createDataKey } from './crypto';
 
@@ -47,7 +47,7 @@ describe('store', () => {
     expect(await store.getUnlocked()).not.toBeNull();
     vi.setSystemTime(1_000_000 + UNLOCK_WINDOW_MS);
     expect(await store.getUnlocked()).toBeNull();
-    // the expired record is deleted, not just hidden
+    // the expired key is dropped, not just hidden
     vi.setSystemTime(1_000_000);
     expect(await store.getUnlocked()).toBeNull();
   });
@@ -113,7 +113,7 @@ describe('wipe', () => {
     const quick = createVaultStore({ wipeTimeoutMs: 40 });
     await quick.getConfig();
     const stubborn = await new Promise<IDBDatabase>((resolve, reject) => {
-      const r = indexedDB.open('reviewmd-vault', 1);
+      const r = indexedDB.open('reviewmd-vault');
       r.onsuccess = () => resolve(r.result); // no onversionchange handler: never lets go
       r.onerror = () => reject(new Error('open failed'));
     });
@@ -126,8 +126,8 @@ describe('wipe', () => {
   });
 });
 
-describe('commitSetup (one transaction over config, unlocked, tokens)', () => {
-  test('writes config and unlocked, and clears tokens only when asked', async () => {
+describe('commitSetup (one transaction over config and tokens, then memory)', () => {
+  test('writes config, keeps the working key in memory, and clears tokens only when asked', async () => {
     await store.putToken(tokenRec());
     const key = await workingKey();
     await store.commitSetup({ config: { mode: 'passphrase', passSalt: 's' }, unlocked: { key, until: Date.now() + 1000 }, wipeTokens: true });
@@ -148,18 +148,71 @@ describe('commitSetup (one transaction over config, unlocked, tokens)', () => {
     expect(await store.listTokens()).toHaveLength(1);
   });
 
-  test('a failure inside the transaction leaves all three stores unchanged', async () => {
+  test('a failure inside the transaction leaves config, tokens and the working key unchanged', async () => {
     await store.setConfig({ mode: 'session', persistClassic: true });
     const oldKey = await workingKey();
     await store.setUnlocked(oldKey, Date.now() + 5000);
     await store.putToken(tokenRec());
-    // a function cannot be structured-cloned, so writing this "key" fails after the config write and token clear were queued
-    const bad = { extractable: false, boom() {} } as unknown as CryptoKey;
+    // a function cannot be structured-cloned, so writing this config fails after the token clear was queued
+    const bad = { mode: 'passphrase', boom() {} } as unknown as VaultConfig;
     await expect(
-      store.commitSetup({ config: { mode: 'passphrase' }, unlocked: { key: bad, until: Date.now() + 1000 }, wipeTokens: true }),
+      store.commitSetup({ config: bad, unlocked: { key: await workingKey(), until: Date.now() + 1000 }, wipeTokens: true }),
     ).rejects.toThrow('storage_failed');
     expect(await store.getConfig()).toEqual({ mode: 'session', persistClassic: true });
-    expect((await store.getUnlocked())?.key).toBeDefined();
+    expect((await store.getUnlocked())?.key).toBe(oldKey); // memory follows only a write that worked
     expect(await store.listTokens()).toHaveLength(1);
+  });
+});
+
+describe('F-4: the working key stays in memory', () => {
+  const rawOpen = (version?: number, upgrade?: (db: IDBDatabase) => void) => new Promise<IDBDatabase>((resolve, reject) => {
+    const r = indexedDB.open('reviewmd-vault', version);
+    r.onupgradeneeded = () => upgrade?.(r.result);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(new Error('open failed'));
+  });
+
+  test('unlocking writes nothing to IndexedDB, and another page with no vault page to ask is locked', async () => {
+    await store.setConfig({ mode: 'passphrase', passSalt: 's' });
+    await store.setUnlocked(await workingKey(), Date.now() + 60_000);
+    expect(await store.getUnlocked()).not.toBeNull();
+    await store.getConfig();
+    const db = await rawOpen();
+    try {
+      expect([...db.objectStoreNames].sort()).toEqual(['config', 'tokens']);
+    } finally {
+      db.close();
+    }
+    expect(await createVaultStore().getUnlocked()).toBeNull();
+  });
+
+  test('a database from before this change loses its saved working key on first run', async () => {
+    await store.wipe();
+    const old = await rawOpen(1, (db) => {
+      db.createObjectStore('config');
+      db.createObjectStore('unlocked');
+      db.createObjectStore('tokens', { keyPath: 'owner' });
+    });
+    const key = await workingKey();
+    await new Promise<void>((resolve, reject) => {
+      const tx = old.transaction(['config', 'unlocked', 'tokens'], 'readwrite');
+      tx.objectStore('config').put({ mode: 'passphrase', passSalt: 's' }, 'current');
+      tx.objectStore('unlocked').put({ key, until: Date.now() + 60_000 }, 'current');
+      tx.objectStore('tokens').put(tokenRec());
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(new Error('seed failed'));
+    });
+    old.close();
+
+    const fresh = createVaultStore();
+    expect(await fresh.getUnlocked()).toBeNull();
+    expect((await fresh.getConfig())?.mode).toBe('passphrase'); // what was saved on purpose is kept
+    expect(await fresh.listTokens()).toHaveLength(1);
+    const db = await rawOpen();
+    try {
+      expect([...db.objectStoreNames].sort()).toEqual(['config', 'tokens']);
+    } finally {
+      db.close();
+    }
   });
 });

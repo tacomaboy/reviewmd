@@ -9,6 +9,12 @@ describe('protocol validators', () => {
     expect(isVaultRequest({ id: 2, kind: 'status' })).toBe(true);
   });
 
+  test('F-5: accept a lock request, which carries nothing but its id', () => {
+    expect(isVaultRequest({ id: 3, kind: 'lock' })).toBe(true);
+    expect(isVaultRequest({ id: 3, kind: 'lock', owner: 'acme' })).toBe(false);
+    expect(isVaultRequest({ kind: 'lock' })).toBe(false);
+  });
+
   test('reject unknown kinds (including openKeys), missing or bad ids, extra keys', () => {
     expect(isVaultRequest({ id: 1, kind: 'openKeys' })).toBe(false);
     expect(isVaultRequest({ id: 1, kind: 'openKeys', owner: 'acme' })).toBe(false);

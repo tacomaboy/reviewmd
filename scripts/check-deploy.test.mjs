@@ -38,7 +38,7 @@ function goodRoutes() {
     },
     'https://vault.app.example/keys.html': {
       status: 200,
-      headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors https://app.example" }
+      headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'" }
     },
     'https://vault.app.example/gateway.html': {
       status: 200,
@@ -147,21 +147,28 @@ describe('checkDeploy', () => {
     const routes = goodRoutes();
     routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
       "default-src 'none'; frame-ancestors https://app.example https://evil.example";
-    expect(await run(routes)).toEqual(['vault /keys.html frame-ancestors is not the app origin']);
+    expect(await run(routes)).toEqual(["vault /keys.html frame-ancestors is not 'none'"]);
   });
 
   test('fails when keys.html has no frame-ancestors directive', async () => {
     const routes = goodRoutes();
     routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
       "default-src 'none'";
-    expect(await run(routes)).toEqual(['vault /keys.html frame-ancestors is not the app origin']);
+    expect(await run(routes)).toEqual(["vault /keys.html frame-ancestors is not 'none'"]);
+  });
+
+  test('F-26: fails when keys.html may be framed by the app (it is a window of its own, never a frame)', async () => {
+    const routes = goodRoutes();
+    routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
+      "default-src 'none'; frame-ancestors https://app.example";
+    expect(await run(routes)).toEqual(["vault /keys.html frame-ancestors is not 'none'"]);
   });
 
   test('fails when keys.html frame-ancestors is a different origin', async () => {
     const routes = goodRoutes();
     routes['https://vault.app.example/keys.html'].headers['Content-Security-Policy'] =
       "default-src 'none'; frame-ancestors https://evil.example";
-    expect(await run(routes)).toEqual(['vault /keys.html frame-ancestors is not the app origin']);
+    expect(await run(routes)).toEqual(["vault /keys.html frame-ancestors is not 'none'"]);
   });
 
   test.each([

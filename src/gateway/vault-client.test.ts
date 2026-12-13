@@ -25,14 +25,30 @@ function installFrameStub() {
   return iframe;
 }
 
+const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+const reply = (msg: unknown) => vaultSide!.postMessage(msg);
+const FIRST_STATUS = { locked: false, configured: false, owners: [] };
+
+/** Until something on the port matches. Polls; no fixed wait. */
+async function waitForReceived(n = 1): Promise<void> {
+  await vi.waitFor(() => { if (received.length < n) throw new Error('nothing on the port yet'); }, { timeout: 2000, interval: 2 });
+}
+
+/**
+ * Mount, fire `load`, and answer the frame's first status (F-37: the gateway is only handed out once the frame has
+ * answered). `received` is emptied afterwards, so tests see only what they send.
+ */
 async function start(extra: { timeoutMs?: number } = {}): Promise<{ gw: VaultGateway; iframe: HTMLIFrameElement }> {
   const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount, ...extra });
   const iframe = installFrameStub();
   iframe.dispatchEvent(new Event('load'));
-  return { gw: await p, iframe };
+  await waitForReceived();
+  expect(received[0]!.kind).toBe('status');
+  reply({ id: received[0]!.id, result: FIRST_STATUS });
+  const gw = await p;
+  received.length = 0;
+  return { gw, iframe };
 }
-const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
-const reply = (msg: unknown) => vaultSide!.postMessage(msg);
 
 beforeEach(() => {
   mount = document.createElement('div');
@@ -150,6 +166,91 @@ describe('vault client', () => {
     expect(mount.querySelector('iframe')).toBeNull();
   });
 
+  describe('F-37: a frame that loads but never answers', () => {
+    test('the gateway is not handed out until the frame has answered its first status', async () => {
+      const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount });
+      let handed = false;
+      void p.then(() => { handed = true; }, () => {});
+      const iframe = installFrameStub();
+      iframe.dispatchEvent(new Event('load')); // an error page, a 404 and a refused frame all fire load too
+      await waitForReceived();
+      await tick();
+      expect(handed).toBe(false);
+      reply({ id: received[0]!.id, result: FIRST_STATUS });
+      const gw = await p;
+      expect(handed).toBe(true);
+      gw.dispose();
+    });
+
+    test('with no answer the gateway fails after the 15 s load timeout, not the 60 s request timeout, and the iframe is removed', async () => {
+      vi.useFakeTimers();
+      const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount });
+      const caught = p.catch((e: Error) => e);
+      let settled = false;
+      void caught.then(() => { settled = true; });
+      const iframe = installFrameStub();
+      iframe.dispatchEvent(new Event('load'));
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await caught).toMatchObject({ message: 'vault_unavailable' });
+      expect(mount.querySelector('iframe')).toBeNull();
+    });
+
+    test('an answer that is not a status does not count', async () => {
+      vi.useFakeTimers();
+      const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount });
+      const caught = p.catch((e: Error) => e);
+      const iframe = installFrameStub();
+      iframe.dispatchEvent(new Event('load'));
+      await vi.advanceTimersByTimeAsync(5);
+      reply({ id: received[0]!.id, result: { ok: true, data: 'hello' } });
+      reply('hello');
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await caught).toMatchObject({ message: 'vault_unavailable' });
+      expect(mount.querySelector('iframe')).toBeNull();
+    });
+
+    test('the 15 s runs from when the frame was mounted, not from its load event', async () => {
+      vi.useFakeTimers();
+      const p = createVaultGateway({ vaultOrigin: VAULT, appOrigin: APP, mount });
+      const caught = p.catch((e: Error) => e);
+      const iframe = installFrameStub();
+      await vi.advanceTimersByTimeAsync(10_000);
+      iframe.dispatchEvent(new Event('load'));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await caught).toMatchObject({ message: 'vault_unavailable' });
+    });
+  });
+
+  describe('F-5: lock', () => {
+    test('lock() sends a lock request and resolves when the frame answers', async () => {
+      const { gw } = await start();
+      const p = gw.lock();
+      await waitForReceived();
+      expect(received).toEqual([{ id: expect.any(Number), kind: 'lock' }]);
+      reply({ id: received[0]!.id, result: { locked: true, configured: true, owners: [] } });
+      await expect(p).resolves.toBeUndefined();
+    });
+
+    test('lock() gives up after 5 s without an answer, so Sign out is never stuck on it', async () => {
+      const { gw } = await start();
+      vi.useFakeTimers();
+      let done = false;
+      void gw.lock().then(() => { done = true; });
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+    });
+
+    test('lock() on a gateway that is gone resolves at once', async () => {
+      const { gw } = await start();
+      gw.dispose();
+      await expect(gw.lock()).resolves.toBeUndefined();
+    });
+  });
+
   test('status() and events', async () => {
     const { gw } = await start();
     const events: string[] = [];
@@ -265,6 +366,14 @@ describe('vault client', () => {
         gw.openKeys({ owner: 'acme', pr });
         expect(spy.mock.calls.at(-1)![0]).toBe(`${VAULT}/keys.html#from=app&owner=acme`);
       }
+    });
+
+    test('F-5: signOut adds signout=1, and nothing else about the person', () => {
+      const spy = open();
+      openKeysWindow(VAULT, { signOut: true });
+      expect(spy).toHaveBeenCalledWith(`${VAULT}/keys.html#from=app&signout=1`, 'rmd-keys', FEATURES);
+      openKeysWindow(VAULT, { signOut: false, owner: 'acme' });
+      expect(spy.mock.calls.at(-1)![0]).toBe(`${VAULT}/keys.html#from=app&owner=acme`);
     });
 
     test('openKeysWindow works without a gateway, so a click can open it before the vault has loaded', () => {

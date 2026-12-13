@@ -17,7 +17,7 @@ import {
 import type { MockGitHub, MockSubmittedReview, RecordedRequest } from '../mock-github/handlers.ts';
 import { expectNoReports, serveBuilt, signIn, watch, type Seen, type Served } from './built-app';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
-import { OWN_KEY, signInWithOwnKey } from './own-key';
+import { OWN_KEY, signInWithOwnKey, unlockOwnKeys } from './own-key';
 
 const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
 // The Worker serves an op only for the account the caller names (X-RMD-Uid, F-6): the mock's signed-in user.
@@ -71,6 +71,8 @@ type Mode = {
   /** The reviews the mock recorded as submitted on this run's PR. */
   reviews(page: Page, pr: PrRef): Promise<MockSubmittedReview[]>;
   signOut(context: BrowserContext, page: Page): Promise<void>;
+  /** What a person has to do after reloading the only tab, if anything (R261: "Your own key" locks, so unlock again). */
+  afterReload?(context: BrowserContext, page: Page): Promise<void>;
   /** Why this mode cannot run in WebKit: `fixme` for a product gap, `skip` for a test-harness limit. */
   webkit: { kind: 'fixme' | 'skip'; reason: string };
 };
@@ -129,14 +131,16 @@ function ownKeyMode(): Mode {
         comments: t.comments.nodes.map(({ body, state }) => ({ body, state })),
       }));
     },
+    async afterReload(context, page) { await unlockOwnKeys(context, page); },
     async signOut(context, page) {
       // The app opens the Keys window from the click, since only the Keys window can erase saved keys.
       const popup = context.waitForEvent('page');
       await page.getByRole('button', { name: 'Sign out', exact: true }).click();
       const keys = await popup;
       expect(new URL(keys.url()).origin).toBe(E2E_VAULT_ORIGIN);
-      // R245: the keys are not erased silently; the page says how to erase them.
-      await expect(page.getByRole('alert')).toHaveText('To erase the keys saved on this device, confirm Sign out in the Keys window.');
+      // R245: the keys are not erased silently; the page says how to erase them, and the Keys window asks (F-5).
+      await expect(page.getByRole('alert')).toHaveText("You're signed out and your keys are locked. To also erase the keys saved on this device, answer Yes in the Keys window.");
+      await expect(keys.getByRole('dialog')).toContainText('Do you also want to erase every key saved in Review-MD on this device?');
       await expect(page.getByRole('button', { name: 'Your own key' })).toBeVisible();
       await keys.close();
     },
@@ -653,6 +657,7 @@ function flow(makeMode: () => Mode): void {
       }
       // A fresh load shows them as posted comments, not drafts.
       await page.reload();
+      await mode.afterReload?.(context, page);
       await expect(docBody().getByText('Reviewers sign off at the end.')).toBeVisible({ timeout: 30_000 });
       for (const text of [inside, outside]) {
         const card = page.locator('[data-review-card]', { hasText: text });

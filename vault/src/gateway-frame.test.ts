@@ -1,29 +1,18 @@
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import { startGatewayFrame, type FrameWindow } from './gateway-frame';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { WriteLimiter } from '../../shared/gateway/limiter';
+import * as Q from '../../shared/gateway/queries';
+import type { VaultResponse } from '../../shared/vault-protocol';
+import { Hub, type FakeChannel } from './channel.testing';
+import { startGatewayFrame, VAULT_WRITE_LIMITS, type FrameWindow } from './gateway-frame';
+import { createVaultSession, type VaultSession } from './session';
 import { createVaultStore, type VaultStore } from './store';
 import { createWallet, type Wallet } from './wallet';
-import type { VaultResponse } from '../../shared/vault-protocol';
 
 const APP = 'https://app.example';
 const PR = { owner: 'acme', repo: 'docs', number: 7 };
 const GET_VIEWER = { op: 'getViewer', pr: PR, vars: {} };
-
-/** In-process stand-in for BroadcastChannel: every channel with the same name sees the others' posts. */
-class Hub {
-  private chans = new Set<FakeChannel>();
-  create(name: string): FakeChannel { return new FakeChannel(this, name); }
-  add(c: FakeChannel) { this.chans.add(c); }
-  remove(c: FakeChannel) { this.chans.delete(c); }
-  deliver(from: FakeChannel, data: unknown) {
-    for (const c of this.chans) if (c !== from && c.name === from.name) queueMicrotask(() => c.onmessage?.({ data } as MessageEvent));
-  }
-}
-class FakeChannel {
-  onmessage: ((e: MessageEvent) => void) | null = null;
-  constructor(private hub: Hub, readonly name: string) { hub.add(this); }
-  postMessage(data: unknown) { this.hub.deliver(this, data); }
-  close() { this.hub.remove(this); }
-}
+const RESOLVE = { op: 'resolveThread', pr: PR, vars: { threadId: 'PRRT_1' } };
+const HOUR = 3_600_000;
 
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
@@ -45,27 +34,44 @@ function fakeWindow(opts: { top?: boolean } = {}) {
   return { win, parent, post, listenerCount: () => listeners.length };
 }
 
+// The frame under test is one vault page: `store`, `wallet` and `session` are its own. `other` is a second vault page
+// on the same channel (the Keys window, or another tab's frame), driven as raw messages or through `otherSession`.
+let hub: Hub;
+let channel: FakeChannel;
+let session: VaultSession;
 let store: VaultStore;
 let wallet: Wallet;
-let hub: Hub;
-let fetchCalls: { url: string; headers: Record<string, string> }[];
+let other: FakeChannel;
+let fetchCalls: { url: string; mutation: boolean; headers: Record<string, string> }[];
 let fetchStatus: number;
+let fetchHeaders: Record<string, string>;
+/** When set, what GitHub answers to a mutation (reads still get `fetchStatus`). */
+let mutationStatus: number | null;
 const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-  fetchCalls.push({ url: String(input), headers: Object.fromEntries([...new Headers(init?.headers).entries()].map(([k, v]) => [k.toLowerCase(), v])) });
+  const query = typeof init?.body === 'string' ? (JSON.parse(init.body) as { query?: string }).query : undefined;
+  const mutation = query === Q.RMD_resolveThread;
+  const ok = (data: unknown) => new Response(JSON.stringify({ data }), { status: 200, headers: { 'content-type': 'application/json' } });
+  fetchCalls.push({ url: String(input), mutation, headers: Object.fromEntries([...new Headers(init?.headers).entries()].map(([k, v]) => [k.toLowerCase(), v])) });
+  if (mutation && mutationStatus !== null) return new Response(JSON.stringify({ message: 'slow down' }), { status: mutationStatus, headers: { 'content-type': 'application/json', ...fetchHeaders } });
+  if (mutation) return ok({ resolveReviewThread: { thread: { isResolved: true } } });
+  // the thread belongs to this pull request (the gateway checks before any write)
+  if (query === Q.RMD_node) return ok({ repository: { pullRequest: { id: 'PR_node1' } }, node: { __typename: 'PullRequestReviewThread', pullRequest: { id: 'PR_node1' } } });
   if (fetchStatus === 200) return new Response(JSON.stringify({ data: { viewer: { login: 'amy', databaseId: 1, avatarUrl: 'https://x/y' } } }), { status: 200, headers: { 'content-type': 'application/json' } });
-  return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: fetchStatus, headers: { 'content-type': 'application/json' } });
+  return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: fetchStatus, headers: { 'content-type': 'application/json', ...fetchHeaders } });
 }) as unknown as typeof fetch;
 
-async function unlockVault(): Promise<void> {
+const workingKey = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+
+/** Passphrase mode, unlocked in this page. Returns the window's `until`. */
+async function unlockVault(ms = HOUR): Promise<number> {
   await store.setConfig({ mode: 'passphrase' });
-  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-  await store.setUnlocked(key, Date.now() + 3_600_000);
+  const until = Date.now() + ms;
+  await store.setUnlocked(await workingKey(), until);
+  return until;
 }
 
-function boot(w = fakeWindow(), appOrigin = APP) {
-  const handle = startGatewayFrame({
-    win: w.win, appOrigin, store, wallet, fetch: fakeFetch, createChannel: (n) => hub.create(n) as unknown as BroadcastChannel,
-  });
+function boot(w = fakeWindow(), appOrigin = APP, limiter?: WriteLimiter) {
+  const handle = startGatewayFrame({ win: w.win, appOrigin, store, wallet, fetch: fakeFetch, ...(limiter ? { limiter } : {}) });
   return { ...w, handle };
 }
 
@@ -79,21 +85,31 @@ function connect(f: ReturnType<typeof boot>) {
     const before = inbox.length;
     ch.port2.postMessage(msg);
     await tick();
-    return inbox.length > before ? (inbox[inbox.length - 1] as VaultResponse) : undefined;
+    const answers = inbox.slice(before).filter((m) => typeof m === 'object' && m !== null && 'id' in m);
+    return answers.length > 0 ? (answers[answers.length - 1] as VaultResponse) : undefined;
   };
-  return { ask, inbox, close: () => { ch.port1.close(); ch.port2.close(); } };
+  const events = () => inbox.filter((m) => typeof m === 'object' && m !== null && 'kind' in m);
+  return { ask, inbox, events, close: () => { ch.port1.close(); ch.port2.close(); } };
 }
 
 beforeEach(async () => {
-  store = createVaultStore();
-  await store.wipe();
-  store = createVaultStore();
-  wallet = createWallet(store);
   hub = new Hub();
+  channel = hub.create();
+  other = hub.create();
+  session = createVaultSession({ channel, hasPeers: async () => false });
+  store = createVaultStore({ session });
+  await store.wipe();
+  wallet = createWallet(store);
   fetchCalls = [];
   fetchStatus = 200;
+  fetchHeaders = {};
+  mutationStatus = null;
 });
-afterEach(async () => { await store.wipe(); });
+afterEach(async () => {
+  vi.useRealTimers();
+  await store.wipe();
+  session.stop();
+});
 
 describe('gateway frame', () => {
   test('refuses to run unframed', () => {
@@ -209,10 +225,11 @@ describe('gateway frame', () => {
     expect(((await app.ask({ id: 3, kind: 'status' }))?.result as { locked: boolean }).locked).toBe(true);
   });
 
-  test('forwards unlocked / keysChanged / locked broadcasts as port events', async () => {
+  test('what another vault page does reaches the app as unlocked / keysChanged / locked events', async () => {
     const app = connect(boot());
-    const other = hub.create('rmd-vault');
-    for (const type of ['unlocked', 'keysChanged', 'locked']) other.postMessage({ type });
+    other.postMessage({ type: 'dataKey', key: await workingKey(), until: Date.now() + HOUR });
+    other.postMessage({ type: 'keysChanged' });
+    other.postMessage({ type: 'locked' });
     other.postMessage({ type: 'bogus' });
     other.postMessage('nope');
     await tick();
@@ -221,28 +238,18 @@ describe('gateway frame', () => {
     ]);
   });
 
-  test('emits locked when an unlocked key has expired on use', async () => {
-    await store.setConfig({ mode: 'passphrase' });
-    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-    await store.setUnlocked(key, Date.now() + 3_600_000);
+  test('emits locked, once, when the unlock window runs out, and the saved key stops working', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(2_000_000);
+    await unlockVault(HOUR);
     await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });
     const app = connect(boot());
     expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
-    await store.clearUnlocked(); // what an expiry does on the next read
+    vi.setSystemTime(2_000_000 + HOUR);
     const r = await app.ask({ id: 2, kind: 'op', req: GET_VIEWER });
-    expect(r?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
-    expect(app.inbox).toContainEqual({ kind: 'event', event: 'locked' });
-  });
-
-  test('seeds the unlocked state at start, so a key that expires before the first op still emits locked (M4)', async () => {
-    await unlockVault();
-    await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });
-    const app = connect(boot());
-    await tick();
-    await store.clearUnlocked();
-    const r = await app.ask({ id: 1, kind: 'op', req: GET_VIEWER });
-    expect(r?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
-    expect(app.inbox).toContainEqual({ kind: 'event', event: 'locked' });
+    expect(r?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme', message: 'Your keys are locked. Unlock them to continue.' } });
+    await app.ask({ id: 3, kind: 'status' });
+    expect(app.events()).toEqual([{ kind: 'event', event: 'locked' }]);
   });
 
   test('normalises the configured origin: a trailing slash or path still matches (M7)', async () => {
@@ -253,14 +260,99 @@ describe('gateway frame', () => {
     expect(boot(fakeWindow(), 'not a url').handle.started).toBe(false);
   });
 
-  describe('memory tokens follow the unlock window (R57, I1)', () => {
-    const memMsg = { type: 'memToken', owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET' };
-    const owners = async (app: ReturnType<typeof connect>, id: number) => ((await app.ask({ id, kind: 'status' }))?.result as { owners: unknown[] }).owners;
+  describe('F-4, R261: the working key comes from the other open vault pages, never from disk', () => {
+    /** A second vault page with its own memory, sharing only the channel and IndexedDB. */
+    function secondPage(peers: boolean) {
+      const s = createVaultSession({ channel: hub.create(), hasPeers: async () => peers, peerWaitMs: 150 });
+      const st = createVaultStore({ session: s });
+      return { session: s, store: st, wallet: createWallet(st) };
+    }
 
-    test('passphrase mode: a memory token stops working after clearUnlocked and leaves status', async () => {
+    test('a frame opened while another page is unlocked answers unlocked from its first status, and can use the saved key', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_SAVED', kind: 'fine-grained', login: 'amy' });
+      const page = secondPage(true);
+      const handle = startGatewayFrame({ win: fakeWindow().win, appOrigin: APP, store: page.store, wallet: page.wallet, fetch: fakeFetch });
+      expect(handle.started).toBe(true);
+      await page.session.whenReady();
+      expect(await page.store.getUnlocked()).not.toBeNull();
+      expect(await page.wallet.tokenFor('acme')).toBe('github_pat_SAVED');
+      handle.stop();
+    });
+
+    test('a frame opened with no other vault page is locked, whatever was unlocked before', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_SAVED', kind: 'fine-grained', login: 'amy' });
+      session.stop(); // the last vault page closes (a reload of the only Review-MD tab)
+      const page = secondPage(false);
+      const w = fakeWindow();
+      const handle = startGatewayFrame({ win: w.win, appOrigin: APP, store: page.store, wallet: page.wallet, fetch: fakeFetch });
+      const app = connect({ ...w, handle });
+      expect((await app.ask({ id: 1, kind: 'status' }))?.result).toEqual({ locked: true, configured: true, owners: [{ owner: 'acme', login: 'amy', kind: 'fine-grained' }] });
+      expect((await app.ask({ id: 2, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
+      expect(fetchCalls).toEqual([]);
+      handle.stop();
+    });
+
+    test('the first status waits for the other pages\' answer instead of saying locked too early', async () => {
+      await unlockVault();
+      const s = createVaultSession({ channel: hub.create(), hasPeers: async () => true, peerWaitMs: 2000 });
+      const st = createVaultStore({ session: s });
+      const w = fakeWindow();
+      const handle = startGatewayFrame({ win: w.win, appOrigin: APP, store: st, wallet: createWallet(st), fetch: fakeFetch });
+      const app = connect({ ...w, handle });
+      expect((await app.ask({ id: 1, kind: 'status' }))?.result).toMatchObject({ locked: false, configured: true });
+      handle.stop();
+    });
+  });
+
+  describe('F-5: the lock request', () => {
+    test('lock forgets the working key and the memory-only keys here and in every other page, and answers with the status', async () => {
+      const until = await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_SAVED', kind: 'fine-grained', login: 'amy' });
+      await wallet.put('other', { token: 'ghp_MEMSECRET', kind: 'classic', login: 'amy' });
+      const peer = createVaultSession({ channel: hub.create(), hasPeers: async () => true });
+      await peer.whenReady();
+      expect(peer.getUnlocked()?.until).toBe(until);
+      expect(peer.memTokens()).toHaveLength(1);
+
+      const app = connect(boot());
+      const r = await app.ask({ id: 1, kind: 'lock' });
+      expect(r).toEqual({ id: 1, result: { locked: true, configured: true, owners: [{ owner: 'acme', login: 'amy', kind: 'fine-grained' }] } });
+      expect(await store.getUnlocked()).toBeNull();
+      expect(await wallet.tokenFor('acme')).toBeNull();
+      expect(await wallet.tokenFor('other')).toBeNull();
+      expect(peer.getUnlocked()).toBeNull();
+      expect(peer.memTokens()).toEqual([]);
+      expect(channel.posted).toContainEqual({ type: 'locked' });
+      expect(JSON.stringify(app.inbox)).not.toContain('SECRET');
+      peer.stop();
+    });
+
+    test('session mode: lock forgets the session-only keys', async () => {
+      await store.setConfig({ mode: 'session' });
+      await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });
+      const app = connect(boot());
+      expect((await app.ask({ id: 1, kind: 'lock' }))?.result).toEqual({ locked: false, configured: true, owners: [] });
+      expect((await app.ask({ id: 2, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
+    });
+
+    test('a lock request with anything extra is ignored', async () => {
       await unlockVault();
       const app = connect(boot());
-      hub.create('rmd-vault').postMessage(memMsg);
+      expect(await app.ask({ id: 1, kind: 'lock', owner: 'acme' })).toBeUndefined();
+      expect(await store.getUnlocked()).not.toBeNull();
+    });
+  });
+
+  describe('memory tokens follow the unlock window (R57, I1, F-25)', () => {
+    const memMsg = (until: number | null) => ({ type: 'memToken', owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET', until });
+    const owners = async (app: ReturnType<typeof connect>, id: number) => ((await app.ask({ id, kind: 'status' }))?.result as { owners: unknown[] }).owners;
+
+    test('passphrase mode: a memory token stops working after a lock and leaves status', async () => {
+      const until = await unlockVault();
+      const app = connect(boot());
+      other.postMessage(memMsg(until));
       await tick();
       expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
       expect(await owners(app, 2)).toHaveLength(1);
@@ -269,17 +361,15 @@ describe('gateway frame', () => {
       expect(await owners(app, 3)).toEqual([]);
       expect((await app.ask({ id: 4, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
       expect(fetchCalls).toEqual([]);
-      // the Map was dropped, so a later unlock does not resurrect it
+      // it was dropped, so a later unlock does not resurrect it
       await unlockVault();
       expect(await owners(app, 5)).toEqual([]);
     });
 
     test('passphrase mode: a memory token stops working when the window expires', async () => {
-      await store.setConfig({ mode: 'passphrase' });
-      const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-      await store.setUnlocked(key, Date.now() + 150);
+      const until = await unlockVault(150);
       const app = connect(boot());
-      hub.create('rmd-vault').postMessage(memMsg);
+      other.postMessage(memMsg(until));
       await tick();
       expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
       await tick(250);
@@ -287,11 +377,28 @@ describe('gateway frame', () => {
       expect(await owners(app, 3)).toEqual([]);
     });
 
-    test('session mode: memory tokens ignore the unlock window but a locked broadcast still drops them', async () => {
+    test('F-25: an older-style key from yesterday\'s window is not kept when the vault is unlocked again before the frame is used', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(3_000_000);
+      const until = await unlockVault(8 * HOUR);
+      const app = connect(boot());
+      other.postMessage(memMsg(until));
+      await tick();
+      expect(await owners(app, 1)).toHaveLength(1);
+      // The laptop sleeps past the window; nothing asks the frame anything. Then the Keys window unlocks again.
+      vi.setSystemTime(3_000_000 + 9 * HOUR);
+      other.postMessage({ type: 'dataKey', key: await workingKey(), until: Date.now() + 8 * HOUR });
+      await tick();
+      fetchCalls.length = 0;
+      expect((await app.ask({ id: 2, kind: 'status' }))?.result).toMatchObject({ locked: false, owners: [] });
+      expect((await app.ask({ id: 3, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked', owner: 'acme' } });
+      expect(fetchCalls).toEqual([]);
+    });
+
+    test('session mode: memory tokens have no window, but a locked broadcast still drops them', async () => {
       await store.setConfig({ mode: 'session' });
       const app = connect(boot());
-      const other = hub.create('rmd-vault');
-      other.postMessage(memMsg);
+      other.postMessage(memMsg(null));
       await tick();
       expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
       expect(await owners(app, 2)).toHaveLength(1);
@@ -300,20 +407,19 @@ describe('gateway frame', () => {
       expect((await app.ask({ id: 3, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
     });
 
-    test('passphrase mode: memSync after clearUnlocked does not leak memory tokens (N1)', async () => {
-      await unlockVault();
+    test('passphrase mode: memSync after a lock does not leak memory tokens (N1)', async () => {
+      const until = await unlockVault();
       const app = connect(boot());
-      const spy = hub.create('rmd-vault');
       const seen: unknown[] = [];
-      spy.onmessage = (e) => seen.push(e.data);
-      spy.postMessage(memMsg);
+      other.onmessage = (e) => seen.push(e.data);
+      other.postMessage(memMsg(until));
       await tick();
       expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
       await store.clearUnlocked();
       seen.length = 0;
-      spy.postMessage({ type: 'memSync' });
+      other.postMessage({ type: 'memSync' });
       await tick();
-      expect(seen.filter((m) => (m as { type?: string }).type === 'memToken')).toEqual([]);
+      expect(seen).toEqual([{ type: 'memState', key: null, until: null, tokens: [] }]);
       await unlockVault();
       expect(await owners(app, 2)).toEqual([]);
       fetchCalls.length = 0;
@@ -324,7 +430,7 @@ describe('gateway frame', () => {
     test('passphrase mode while locked: a memToken that arrives while locked is dropped at once (N1)', async () => {
       await store.setConfig({ mode: 'passphrase' });
       const app = connect(boot());
-      hub.create('rmd-vault').postMessage(memMsg);
+      other.postMessage(memMsg(Date.now() + HOUR));
       await tick();
       await unlockVault();
       expect(await owners(app, 1)).toEqual([]);
@@ -335,11 +441,11 @@ describe('gateway frame', () => {
   });
 
   describe('memory-only tokens', () => {
-    const mem = (over: Record<string, unknown> = {}) => ({ type: 'memToken', owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET', ...over });
+    const mem = (over: Record<string, unknown> = {}) => ({ type: 'memToken', owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET', until: null, ...over });
 
     test('a memToken broadcast makes the owner usable and appears in status', async () => {
       const app = connect(boot());
-      hub.create('rmd-vault').postMessage(mem());
+      other.postMessage(mem());
       await tick();
       const r = await app.ask({ id: 1, kind: 'op', req: GET_VIEWER });
       expect(r?.result).toMatchObject({ ok: true });
@@ -350,8 +456,7 @@ describe('gateway frame', () => {
 
     test('malformed memToken broadcasts are ignored', async () => {
       const app = connect(boot());
-      const other = hub.create('rmd-vault');
-      for (const bad of [mem({ owner: '-bad' }), mem({ owner: 'bad-' }), mem({ owner: 'a--b' }), mem({ kind: 'x' }), mem({ token: '' }), mem({ token: 5 }), mem({ login: 5 }), { ...mem(), extra: 1 }]) other.postMessage(bad);
+      for (const bad of [mem({ owner: '-bad' }), mem({ owner: 'bad-' }), mem({ owner: 'a--b' }), mem({ kind: 'x' }), mem({ token: '' }), mem({ token: 5 }), mem({ login: 5 }), mem({ until: 'never' }), { ...mem(), extra: 1 }]) other.postMessage(bad);
       await tick();
       const r = await app.ask({ id: 1, kind: 'op', req: GET_VIEWER });
       expect(r?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
@@ -359,7 +464,6 @@ describe('gateway frame', () => {
 
     test('a locked broadcast drops memory tokens and emits locked', async () => {
       const app = connect(boot());
-      const other = hub.create('rmd-vault');
       other.postMessage(mem());
       await tick();
       other.postMessage({ type: 'locked' });
@@ -371,27 +475,55 @@ describe('gateway frame', () => {
 
     test('memRemove drops one owner', async () => {
       const app = connect(boot());
-      const other = hub.create('rmd-vault');
       other.postMessage(mem());
       other.postMessage({ type: 'memRemove', owner: 'acme' });
       await tick();
       expect((await app.ask({ id: 1, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: false, error: { code: 'locked' } });
     });
 
-    test('posts memSync on load and answers another frame\'s memSync with its memory tokens', async () => {
+    test('F-36: the page asks on load, and answers another page\'s memSync with everything it holds in memory', async () => {
+      expect(channel.posted).toContainEqual({ type: 'memSync' });
       const seen: unknown[] = [];
-      const spy = hub.create('rmd-vault');
-      spy.onmessage = (e) => seen.push(e.data);
-      const f = boot();
-      await tick();
-      expect(seen).toContainEqual({ type: 'memSync' });
-      connect(f);
-      spy.postMessage(mem());
+      other.onmessage = (e) => seen.push(e.data);
+      connect(boot());
+      other.postMessage(mem());
       await tick();
       seen.length = 0;
-      spy.postMessage({ type: 'memSync' });
+      other.postMessage({ type: 'memSync' });
       await tick();
-      expect(seen).toContainEqual({ type: 'memToken', owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET' });
+      expect(seen).toEqual([{ type: 'memState', key: null, until: null, tokens: [{ owner: 'Acme', login: 'amy', kind: 'classic', token: 'ghp_MEMSECRET', until: null }] }]);
+    });
+  });
+
+  describe('F-12, R262: writes are limited in the vault, not only in the app', () => {
+    const fakeClock = () => {
+      let t = 5_000_000;
+      return { now: () => t, sleep: async (ms: number) => { t += ms; } };
+    };
+
+    test('the vault\'s own limits: a second apart, 20 a minute, and a hold while GitHub asks for a pause', () => {
+      expect(VAULT_WRITE_LIMITS).toEqual({ minSpacingMs: 1000, maxPerMinute: 20, holdOnRateLimit: true });
+    });
+
+    test('after GitHub answers a write with a pause, the next write is refused in the vault and never reaches GitHub', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });
+      const c = fakeClock();
+      const app = connect(boot(fakeWindow(), APP, new WriteLimiter({ ...VAULT_WRITE_LIMITS, now: c.now, sleep: c.sleep })));
+      mutationStatus = 429;
+      fetchHeaders = { 'retry-after': '30' };
+      const first = await app.ask({ id: 1, kind: 'op', req: RESOLVE });
+      expect(first?.result).toMatchObject({ ok: false, error: { code: 'rate_limited', retryAfterSec: 30 } });
+      const sent = fetchCalls.filter((x) => x.mutation).length;
+      expect(sent).toBe(1);
+      mutationStatus = null;
+      // A page that ignores the answer and writes again straight away (it posts to the port, past the app's own queue).
+      const second = await app.ask({ id: 2, kind: 'op', req: RESOLVE });
+      expect(second?.result).toMatchObject({ ok: false, error: { code: 'rate_limited' } });
+      expect((second!.result as { error: { retryAfterSec?: number } }).error.retryAfterSec).toBeGreaterThan(0);
+      expect(fetchCalls.filter((x) => x.mutation).length).toBe(sent);
+      // reads are not held
+      expect((await app.ask({ id: 3, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
     });
   });
 });

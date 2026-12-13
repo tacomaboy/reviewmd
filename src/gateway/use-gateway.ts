@@ -18,6 +18,7 @@ export type Notice =
   | 'signed-out-elsewhere'
   | 'not-revoked'
   | 'vault-keys-remain'
+  | 'vault-erased'
   | 'server-unreachable';
 
 export type GatewayState = {
@@ -63,6 +64,8 @@ export function useGateway(): GatewayState {
   const workerRef = useRef<WorkerGateway | null>(null);
   /** GitHub sign-in only: the GitHub user id this page was loaded for. */
   const uidRef = useRef<number | null>(null);
+  /** "Your own key" only: this page's vault gateway, so Sign out can ask it to lock before it goes (F-5). */
+  const vaultRef = useRef<VaultGateway | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -75,16 +78,39 @@ export function useGateway(): GatewayState {
       void createVaultGateway({ vaultOrigin: VAULT_ORIGIN, appOrigin: location.origin, mount: document.body }).then(
         async (vg: VaultGateway) => {
           if (cancelled) { vg.dispose(); return; }
-          cleanups.push(() => vg.dispose());
+          vaultRef.current = vg;
+          cleanups.push(() => {
+            vg.dispose();
+            if (vaultRef.current === vg) vaultRef.current = null;
+          });
           const queued = queue(vg); // once per vault gateway: its write queue (and 1 s spacing) must outlive every vault event
           const unavailable = () => { vg.dispose(); set({ phase: 'vault-unavailable', gateway: null, vault: null }); };
+          // F-8: everything the app stores under "vault" (recent pull requests, settings) belongs to the keys in the
+          // vault. When the vault says nothing is set up, those keys were erased in the Keys window, here or while no tab
+          // was open, so that data goes too. If this page saw the vault set up, it was signed in: it signs out as well.
+          let sawSetUp = false;
           const readStatus = async () => {
+            let vault: VaultStatus;
             try {
-              const vault = await vg.status();
-              set({ phase: 'ready', mode: 'vault', userKey: 'vault', gateway: queued, vault });
+              vault = await vg.status();
             } catch {
               unavailable();
+              return;
             }
+            if (cancelled) return;
+            if (vault.configured) {
+              sawSetUp = true;
+            } else {
+              clearUserData('vault');
+              if (sawSetUp) {
+                setMode(null);
+                setSlowDownUntil(null);
+                setUseVault(false);
+                setCore({ ...START, phase: 'signed-out', notice: 'vault-erased' });
+                return;
+              }
+            }
+            set({ phase: 'ready', mode: 'vault', userKey: 'vault', gateway: queued, vault });
           };
           cleanups.push(vg.onEvent((e) => { if (e === 'unavailable') unavailable(); else void readStatus(); }));
           await readStatus();
@@ -168,9 +194,15 @@ export function useGateway(): GatewayState {
     chooseVault,
     retry,
     async signOut() {
-      // The app cannot erase keys saved in the vault: that happens in the Keys window, after its own confirmation.
-      if (core.mode === 'vault') finishSignOut('vault-keys-remain');
-      else await signOutWorker('logout');
+      if (core.mode === 'vault') {
+        // Lock first, while the frame that does it is still there (F-5): the working key and every key held only in
+        // memory are dropped in every vault page, so the next person at this browser meets the locked screen. Erasing
+        // the saved keys is a separate step in the Keys window, after its own confirmation.
+        await vaultRef.current?.lock();
+        finishSignOut('vault-keys-remain');
+      } else {
+        await signOutWorker('logout');
+      }
     },
     async signOutEverywhere() {
       await signOutWorker('logout-everywhere');

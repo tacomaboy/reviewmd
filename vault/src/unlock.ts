@@ -11,7 +11,6 @@ import {
 } from './crypto';
 import { PrfUnsupportedError, type PrfProvider } from './prf';
 import type { VaultConfig, VaultStore } from './store';
-import type { Wallet } from './wallet';
 
 /** "Stays unlocked" window. Fixed from the moment of unlock, not sliding. */
 export const UNLOCK_WINDOW_MS = 8 * 60 * 60 * 1000;
@@ -43,7 +42,7 @@ async function guardExistingTokens(store: VaultStore, opts?: SetUpOptions): Prom
   if (opts?.wipeTokens !== true) throw new UnlockError('confirm_required');
 }
 
-/** Writes config, unlocked key and the token clear in ONE transaction; re-checks the token guard there. */
+/** Writes config and the token clear in ONE transaction, re-checking the token guard there; then memory follows. */
 async function commit(
   store: VaultStore,
   config: VaultConfig,
@@ -151,10 +150,9 @@ export async function unlockWithPassphrase(passphrase: string, store: VaultStore
 }
 
 /**
- * Lock: forget the working key and every memory-only token. The wallet is required: a lock that leaves memory tokens usable is not a lock.
+ * Lock: forget the working key and every memory-only token, in this page and in every other open vault page.
  * Config and persisted (encrypted) tokens stay.
  */
-export async function lock(store: VaultStore, wallet: Pick<Wallet, 'forgetMemoryTokens'>): Promise<void> {
-  wallet.forgetMemoryTokens();
-  await store.clearUnlocked();
+export function lock(store: Pick<VaultStore, 'session'>): void {
+  store.session.lock();
 }
