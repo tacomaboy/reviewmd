@@ -3,7 +3,7 @@ import { EXTERNAL_REL } from '../doc/links';
 import { getPrefs, setPrefs, type UserKey } from '../storage/prefs';
 import { makeEarmark, threadLines } from './earmarks';
 import { layoutCards, orderByPosition } from './layout';
-import { ThreadCard, type CardBodies, type CommentActions } from './ThreadCard';
+import { ThreadCard, UnsavedEditField, type CardBodies, type CommentActions, type UnsavedEdit } from './ThreadCard';
 import type { Placement } from './threads';
 
 export function useShowResolved(userKey?: UserKey | null) {
@@ -140,21 +140,31 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
   const content = useRef<HTMLDivElement>(null);
   const fileHeading = useRef<HTMLHeadingElement>(null);
   const unplacedHeading = useId();
+  const unsavedHeading = useId();
   const buttons = useRef(new Map<string, HTMLButtonElement>());
-  const deletionFocus = useRef<{ id: string; header: HTMLButtonElement; following: string[] } | null>(null);
+  const orderedCards = useRef<readonly Placement[]>([]);
+  const pendingCardFocus = useRef<{ id: string; header: HTMLButtonElement; following: string[] } | null>(null);
+  const [unsavedEdits, setUnsavedEdits] = useState(() => new Map<string, UnsavedEdit[]>());
+  const nextEdit = useRef(0);
   const ordered = useMemo(() => {
     const file: Placement[] = [];
     const outdated: Placement[] = [];
+    const retained: Placement[] = [];
     const inline: { placement: Placement; pos: number }[] = [];
     const unplaced: { placement: Placement; start: number; end: number }[] = [];
+    const missing = new Map(unsavedEdits);
     for (const p of placements ?? []) {
-      if (!showResolved && p.thread.isResolved) continue;
+      const id = p.thread.id;
+      const hasEdit = missing.delete(id);
+      const hidden = !showResolved && p.thread.isResolved;
+      if (hidden && !hasEdit) continue;
       if (p.kind === 'file') file.push(p);
       else if (p.kind === 'outdated') outdated.push(p);
-      else if (anchors) {
-        const pos = anchors.get(p.thread.id);
+      else {
+        const pos = anchors?.get(id);
         if (pos !== undefined) inline.push({ placement: p, pos });
-        else {
+        else if (hasEdit && (hidden || !anchors)) retained.push(p);
+        else if (anchors) {
           const lines = threadLines(p);
           if (lines) unplaced.push({ placement: p, ...lines });
         }
@@ -162,32 +172,52 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     }
     const lines = orderByPosition(inline, (p) => p.pos);
     const unplacedLines = orderByPosition(unplaced, (p) => p.start);
-    const positioned = file.concat(lines.map((p) => p.placement));
+    const positioned = file.concat(retained, lines.map((p) => p.placement));
     return {
-      file, outdated, unplaced: unplacedLines, positioned,
+      file, outdated, unplaced: unplacedLines, positioned, missing,
       positions: new Set(lines.map((p) => p.pos)),
       cards: outdated.concat(unplacedLines.map((p) => p.placement), positioned),
     };
-  }, [placements, showResolved, anchors]);
-  const rememberDeletion = useCallback((id: string, header: HTMLButtonElement) => {
-    const index = ordered.cards.findIndex((p) => p.thread.id === id);
-    deletionFocus.current = { id, header, following: ordered.cards.slice(index + 1).map((p) => p.thread.id) };
-  }, [ordered.cards]);
+  }, [placements, showResolved, anchors, unsavedEdits]);
+  const rememberCardFocus = useCallback((id: string, header: HTMLButtonElement) => {
+    const cards = orderedCards.current;
+    const index = cards.findIndex((p) => p.thread.id === id);
+    pendingCardFocus.current = { id, header, following: cards.slice(index + 1).map((p) => p.thread.id) };
+  }, []);
+  const keepEdit = useCallback((threadId: string, text: string) => {
+    const edit = { id: nextEdit.current++, text };
+    setUnsavedEdits((previous) => new Map(previous).set(threadId, [...(previous.get(threadId) ?? []), edit]));
+  }, []);
+  const dismissEdit = useCallback((threadId: string, editId: number) => {
+    const header = buttons.current.get(threadId);
+    if (header) {
+      header.focus();
+      rememberCardFocus(threadId, header);
+    } else content.current?.focus();
+    setUnsavedEdits((previous) => {
+      const next = new Map(previous);
+      const edits = next.get(threadId)?.filter((edit) => edit.id !== editId);
+      if (edits?.length) next.set(threadId, edits);
+      else next.delete(threadId);
+      return next;
+    });
+  }, [rememberCardFocus]);
 
   useEffect(bodyQueue.attach, [bodyQueue]);
   useLayoutEffect(() => {
+    orderedCards.current = ordered.cards;
     const cards = margin.current?.querySelectorAll<HTMLElement>('[data-review-card]') ?? [];
     buttons.current = new Map(Array.from(cards).flatMap((el) => {
       const button = el.querySelector<HTMLButtonElement>('.rmd-thread-header');
       return button ? [[el.dataset.reviewCard!, button] as const] : [];
     }));
-    const deleted = deletionFocus.current;
-    deletionFocus.current = null;
-    if (deleted) {
-      const header = buttons.current.get(deleted.id);
+    const previous = pendingCardFocus.current;
+    pendingCardFocus.current = null;
+    if (previous) {
+      const header = buttons.current.get(previous.id);
       const focused = document.activeElement;
-      if ((focused === deleted.header || focused === document.body) && header !== deleted.header) {
-        const next = header ?? buttons.current.get(deleted.following.find((id) => buttons.current.has(id)) ?? '');
+      if ((focused === previous.header || focused === document.body) && header !== previous.header) {
+        const next = header ?? buttons.current.get(previous.following.find((id) => buttons.current.has(id)) ?? '');
         (next ?? content.current)?.focus();
       }
     }
@@ -248,7 +278,9 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     else if (fromCard && ordered.file.some((p) => p.thread.id === id)) fileHeading.current?.scrollIntoView({ block: 'nearest' });
     else if (!fromCard) button.scrollIntoView({ block: 'nearest' });
   }, [anchors, geometry, onActive, ordered]);
-  const selectCard = useCallback((id: string) => select(id, true), [select]);
+  const currentSelect = useRef(select);
+  useLayoutEffect(() => { currentSelect.current = select; }, [select]);
+  const selectCard = useCallback((id: string) => currentSelect.current(id, true), []);
   const current = ordered.cards.findIndex((p) => p.thread.id === active);
   const move = useCallback((step: number) => {
     const next = ordered.cards[current < 0 && step < 0 ? ordered.cards.length - 1 : current + step];
@@ -269,6 +301,10 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
 
   const fileCount = ordered.file.reduce((count, p) => count + p.thread.comments.length, 0);
   const outdatedCount = ordered.outdated.reduce((count, p) => count + p.thread.comments.length, 0);
+  const withMargin = placements === null || placements.length > 0 || ordered.missing.size > 0;
+  const renderCard = (p: Placement, lineLabel?: string) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
+    lineLabel={lineLabel} bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} onDraftDeleted={rememberCardFocus}
+    unsavedEdits={unsavedEdits.get(p.thread.id)} onKeepEdit={keepEdit} onDismissEdit={dismissEdit} />;
   return <>
     <div className="rmd-review-toolbar">
       {toolbar}
@@ -280,7 +316,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
         </>}
       </div>}
     </div>
-    <div className={`rmd-review${placements === null || placements.length > 0 ? ' rmd-with-margin' : ''}`}>
+    <div className={`rmd-review${withMargin ? ' rmd-with-margin' : ''}`}>
       <div className="rmd-review-document" tabIndex={-1} ref={content} onClick={(event) => {
         const hit = event.nativeEvent.composedPath().find((entry) => entry instanceof HTMLElement && (entry.dataset.thread !== undefined || entry.dataset.earmarkThread !== undefined));
         if (hit instanceof HTMLElement) {
@@ -293,24 +329,27 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
         </h3>}
         {children}
       </div>
-      {(placements === null || placements.length > 0) && <aside aria-label="Review margin" className="rmd-margin" ref={margin}>
+      {withMargin && <aside aria-label="Review margin" className="rmd-margin" ref={margin}>
         {placements === null ? <p>Review-MD couldn't read this pull request's comments. <a href={prUrl} target="_blank" rel={EXTERNAL_REL}>Open the pull request on GitHub</a></p> : null}
-        {(ordered.outdated.length > 0 || ordered.unplaced.length > 0) && <div ref={groups}>
+        {(ordered.missing.size > 0 || ordered.outdated.length > 0 || ordered.unplaced.length > 0) && <div ref={groups}>
+          {ordered.missing.size > 0 && <section className="rmd-margin-group" aria-labelledby={unsavedHeading}>
+            <h3 id={unsavedHeading}>Unsaved edits</h3>
+            {Array.from(ordered.missing).flatMap(([threadId, edits]) => edits.map((edit) => (
+              <UnsavedEditField key={edit.id} text={edit.text} onDismiss={() => dismissEdit(threadId, edit.id)} />
+            )))}
+          </section>}
           {ordered.outdated.length > 0 && <div className="rmd-margin-group">
             <h3><GroupEarmark kind="grey" count={outdatedCount} /> Outdated</h3>
-            {ordered.outdated.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
-              bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} onDraftDeleted={rememberDeletion} />)}
+            {ordered.outdated.map((p) => renderCard(p))}
           </div>}
           {ordered.unplaced.length > 0 && <section className="rmd-margin-group" aria-labelledby={unplacedHeading}>
             <h3 id={unplacedHeading}>Comments on lines this view can't show</h3>
             {onShowSource && <button type="button" className="rmd-margin-source" onClick={onShowSource}>Show the source</button>}
-            {ordered.unplaced.map(({ placement: p, start, end }) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
-              lineLabel={start === end ? `Line ${start}` : `Lines ${start}–${end}`} bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} onDraftDeleted={rememberDeletion} />)}
+            {ordered.unplaced.map(({ placement: p, start, end }) => renderCard(p, start === end ? `Line ${start}` : `Lines ${start}–${end}`))}
           </section>}
         </div>}
         {ordered.positioned.length > 0 && <div className="rmd-card-stack" ref={stack}>
-          {ordered.positioned.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
-            bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} onDraftDeleted={rememberDeletion} />)}
+          {ordered.positioned.map((p) => renderCard(p))}
         </div>}
       </aside>}
     </div>

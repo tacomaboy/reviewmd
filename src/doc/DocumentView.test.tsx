@@ -57,7 +57,7 @@ describe('document commenting', () => {
   };
 
   async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean; forceFile?: boolean;
-    forceFileOnAdd?: boolean;
+    forceFileOnAdd?: boolean | (() => boolean);
     createEditor?: typeof createReviewEditor } = {}) {
     const writes: OpRequest<'addDraftThread'>['vars'][] = [];
     const responses = [...(options.responses ?? [])];
@@ -73,7 +73,8 @@ describe('document commenting', () => {
     const commenting: DocumentViewProps['commenting'] = options.canComment === false ? undefined : {
       blobSha, patch: options.patch === undefined ? patch : options.patch, hasPending: false,
       participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false,
-      add: (write) => write('review', options.forceFileOnAdd ?? options.forceFile ?? false),
+      add: (write) => write('review', typeof options.forceFileOnAdd === 'function'
+        ? options.forceFileOnAdd() : options.forceFileOnAdd ?? options.forceFile ?? false),
     };
     const deps = { guard: guarded, createEditor: options.createEditor };
     await show(gateway, deps, { commenting });
@@ -198,6 +199,22 @@ describe('document commenting', () => {
     await click('Add to review');
     expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> wo\n\nA file comment/) }]);
     expect(refreshThreads).toHaveBeenCalledOnce();
+  });
+
+  test('an explicit file comment retry sends when an earlier pending review is discovered', async () => {
+    let forceFile = false;
+    const { writes, refreshThreads } = await open('one', { forceFileOnAdd: () => forceFile, responses: [invalid] });
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    await click('Comment');
+    await post('Keep this');
+    expect(writes.map(({ subjectType }) => subjectType)).toEqual(['LINE']);
+    forceFile = true;
+    await click('Post as a file comment');
+    expect(writes.map(({ subjectType }) => subjectType)).toEqual(['LINE', 'FILE']);
+    expect(writes[1].body).toMatch(/^> one\n\nKeep this\n/);
+    expect(refreshThreads).toHaveBeenCalledOnce();
+    expect(field()).toBeNull();
   });
 
   test('a rendered selection across blocks outside the patch becomes a FILE draft with the visible quote', async () => {

@@ -81,14 +81,15 @@ test.each([
   ['OWNER', 'Owner'], ['MEMBER', 'Member'], ['COLLABORATOR', 'Collaborator'], ['CONTRIBUTOR', 'Contributor'],
   ['FIRST_TIME_CONTRIBUTOR', 'First-time contributor'], ['FIRST_TIMER', 'New to GitHub'], ['NONE', ''], ['OTHER', ''],
 ])('prints the %s association and an edit by someone else in plain words', (association, label) => {
-  const p = placement('first', [comment(0, { association, editor: 'another-user' })]);
-  act(() => root.render(<ThreadCard placement={p} prUrl={prUrl} onSelect={() => {}} />));
+  const render = (p: Placement) => act(() => root.render(<ThreadCard placement={p} prUrl={prUrl}
+    onSelect={() => {}} onKeepEdit={() => {}} onDismissEdit={() => {}} />));
+  render(placement('first', [comment(0, { association, editor: 'another-user' })]));
   expect(host.textContent).toContain('edited by another-user');
   if (label) expect(host.textContent).toContain(label);
   else expect(host.textContent).not.toContain(association);
-  act(() => root.render(<ThreadCard placement={placement('first', [comment(0, { editor: 'reviewer' })])} prUrl={prUrl} onSelect={() => {}} />));
+  render(placement('first', [comment(0, { editor: 'reviewer' })]));
   expect(host.textContent).not.toContain('edited by');
-  act(() => root.render(<ThreadCard placement={placement('first', [comment(0, { author: null })])} prUrl={prUrl} onSelect={() => {}} />));
+  render(placement('first', [comment(0, { author: null })]));
   expect(host.textContent).toContain('Deleted user');
 });
 
@@ -344,6 +345,30 @@ test.each([
   expect(refreshThreads).toHaveBeenCalledOnce();
 });
 
+test.each([false, true])('Reply preserves GitHub’s conflict message without a confirmed timing change (failed read: %s)', async (failedRead) => {
+  const p = placement('first', [comment(0)]);
+  p.thread.viewerCanReply = true;
+  const { actions, calls, refreshThreads } = commentActions(false);
+  const conflict = { ok: false, error: { code: 'conflict', message: 'GitHub could not apply that change.' } } as const;
+  let reads = 0;
+  showActions(p, { ...actions, gateway: { async call<N extends OpName>(request: OpRequest<N>): Promise<OpResult<N>> {
+    if (request.op === 'replyToThread') return conflict;
+    if (request.op === 'getPendingReview' && ++reads === 2 && failedRead) {
+      return { ok: false, error: { code: 'upstream', message: 'GitHub is unavailable.' } };
+    }
+    return actions.gateway.call(request);
+  } } });
+  await clickAction('Reply');
+  enter('Keep this reply');
+  await clickAction('Reply', composer());
+  expect(reads).toBe(2);
+  expect(calls[0].op).toBe('getPendingReview');
+  expect(composer().textContent).toContain('Replies post right away');
+  expect(composer().querySelector('[aria-live="polite"]')?.textContent).toBe(conflict.error.message);
+  expect(field().value).toBe('Keep this reply');
+  expect(refreshThreads).not.toHaveBeenCalled();
+});
+
 test('finishing a cancelled reply still refreshes without closing a newly opened reply', async () => {
   const p = placement('first', [comment(0)]);
   p.thread.viewerCanReply = true;
@@ -487,6 +512,60 @@ test.each(['Edit', 'Delete'])('%s reports a submitted draft and refreshes the ca
   } else {
     expect(unsaved).toBeNull();
   }
+});
+
+test('the margin keeps a resolved card with an unsaved edit visible until dismissal', async () => {
+  const { actions } = commentActions(true);
+  const gateway: Gateway = { async call() { return { ok: false, error: { code: 'conflict', message: 'GitHub could not apply that change.' } }; } };
+  const editActions = { ...actions, gateway };
+  const pending = placement('first', [comment(0, { state: 'PENDING' })]);
+  const other = placement('second', [comment(1)]);
+  const render = (first: Placement, anchors: ReadonlyMap<string, number>) => act(() => root.render(
+    <Review placements={[first, other]} anchors={anchors} actions={editActions}>Document</Review>,
+  ));
+  render(pending, new Map([['first', 1], ['second', 2]]));
+  const card = (id: string) => host.querySelector(`[data-review-card="${id}"]`)!;
+  act(() => { intersect(card('first'), true); intersect(card('second'), true); });
+  flush();
+  const otherRender = vi.spyOn(other.thread.comments, 'slice');
+  await clickAction('Edit');
+  enter('Keep my edit');
+  await clickAction('Save');
+  const unsaved = field();
+  expect(document.activeElement).toBe(unsaved);
+  render(placement('first', [comment(0)], true), new Map([['second', 2]]));
+  expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  expect(card('first').textContent).toContain('Resolved');
+  expect(card('first').querySelector('textarea')).toBe(unsaved);
+  expect(unsaved.value).toBe('Keep my edit');
+  expect(document.activeElement).toBe(unsaved);
+  await clickAction('Dismiss');
+  expect(card('first')).toBeNull();
+  expect(document.activeElement).toBe(card('second').querySelector('.rmd-thread-header'));
+  expect(otherRender).not.toHaveBeenCalled();
+});
+
+test('the margin keeps an unsaved edit at the top when its only thread disappears', async () => {
+  const { actions } = commentActions(true);
+  const gateway: Gateway = { async call() { return { ok: false, error: { code: 'conflict', message: 'GitHub could not apply that change.' } }; } };
+  const editActions = { ...actions, gateway };
+  showActions(placement('first', [comment(0, { state: 'PENDING' })]), editActions);
+  await clickAction('Edit');
+  enter('Keep my edit');
+  await clickAction('Save');
+  act(() => root.render(<Review placements={[]} actions={editActions}>Document</Review>));
+
+  const margin = host.querySelector('.rmd-margin')!;
+  const group = margin.querySelector('section')!;
+  expect(margin.querySelector('[data-review-card]')).toBeNull();
+  expect(margin.querySelector('h3')?.textContent).toBe('Unsaved edits');
+  const unsaved = group.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your unsaved edit"]')!;
+  expect(unsaved.value).toBe('Keep my edit');
+  expect(unsaved.readOnly).toBe(true);
+  expect(document.activeElement).toBe(unsaved);
+  await clickAction('Dismiss', group);
+  expect(host.querySelector('.rmd-margin')).toBeNull();
+  expect(document.activeElement).toBe(host.querySelector('.rmd-review-document'));
 });
 
 test('permissions hide Reply independently from pending Edit and Delete', () => {

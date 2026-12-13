@@ -124,13 +124,13 @@ for (const [name, text, lineOf] of cases) {
       button.click();
       return button.textContent;
     });
-    if (label === 'Comment') {
-      await page.waitForFunction(() => document.querySelector('.rmd-comment-panel textarea') !== null, undefined, { polling: 100, timeout: 120_000 });
-    }
+    // Only the Rendered composer builds the quote index; "Comment in Source view" would measure nothing.
+    expect(label, `${name}: the selection offers a Rendered comment`).toBe('Comment');
+    await page.waitForFunction(() => document.querySelector('.rmd-comment-panel textarea') !== null, undefined, { polling: 100, timeout: 120_000 });
     const press = await readStalls(page);
-    if (label === 'Comment') await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
 
-    for (const [mode, stats] of [['Rendered', rendered], ['Source', source], [`first Comment press ("${label}")`, press]] as const) {
+    for (const [mode, stats] of [['Rendered', rendered], ['Source', source], ["first Comment press", press]] as const) {
       console.log(`R153 ${name}, ${mode} main-thread ms ${JSON.stringify(stats)}`);
       expect(Math.max(stats.task, stats.frame, stats.gap), `${name}, ${mode}`).toBeLessThan(1500);
     }

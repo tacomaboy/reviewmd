@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { Comment, Gateway, PrRef } from '../../shared/gateway/types';
 import { encodeAnchorComment, parseReviewMdMeta } from '../../shared/metadata';
 import { EXTERNAL_REL } from '../doc/links';
@@ -42,6 +42,15 @@ export type CommentActions = {
 
 const COMMENT_LIMIT = 65_536;
 const DRAFT_SENT_MESSAGE = 'This comment was already sent with a review.';
+
+export type UnsavedEdit = { id: number; text: string };
+
+export function UnsavedEditField({ text, onDismiss }: { text: string; onDismiss(): void }) {
+  return <div className="rmd-draft-actions">
+    <textarea aria-label="Your unsaved edit" readOnly value={text} autoFocus />
+    <button type="button" onClick={onDismiss}>Dismiss</button>
+  </div>;
+}
 
 function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusHeader, onDeleted }: {
   comment: ReviewComment; thread: Placement['thread']; actions: CommentActions; setConflict(conflict: boolean): void;
@@ -163,10 +172,11 @@ function ReplyComposer({ actions, threadId, close, focusHeader }: { actions: Com
         return { ok: true };
       }
       if (result.error.code !== 'conflict' || !opened.active) return { ok: false, message: result.error.message };
-      const pending = await gateway.call({ op: 'getPendingReview', pr, vars: {} });
+      const pending = await gateway.call({ op: 'getPendingReview', pr, vars: {} }).catch(() => null);
       if (!opened.active) return { ok: false, message: '' };
-      if (!pending.ok) return { ok: false, message: pending.error.message };
+      if (!pending?.ok) return { ok: false, message: result.error.message };
       const pendingNow = pending.data !== null;
+      if (pendingNow === hasPending) return { ok: false, message: result.error.message };
       setChecked(pendingNow);
       return { ok: false, message: pendingNow
         ? 'This reply would now be sent with your review. Press Reply again to add it.'
@@ -199,7 +209,8 @@ function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prU
   </>;
 }
 
-export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, lineLabel, bodies, onSelect, actions, onDraftDeleted }: {
+export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, lineLabel, bodies, onSelect, actions, onDraftDeleted,
+  unsavedEdits, onKeepEdit, onDismissEdit }: {
   placement: Placement;
   prUrl: string;
   active?: boolean;
@@ -208,6 +219,9 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
   onSelect: (id: string) => void;
   actions?: CommentActions;
   onDraftDeleted?: (id: string, header: HTMLButtonElement) => void;
+  unsavedEdits?: readonly UnsavedEdit[];
+  onKeepEdit: (threadId: string, text: string) => void;
+  onDismissEdit: (threadId: string, editId: number) => void;
 }) {
   const { id, comments, isResolved } = placement.thread;
   const first = comments[0];
@@ -216,9 +230,6 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
   const [expanded, setExpanded] = useState(false);
   const [replying, setReplying] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
-  const [unsavedEdits, setUnsavedEdits] = useState<{ id: number; text: string }[]>([]);
-  const nextEdit = useRef(0);
-  const unsavedEdit = useRef<HTMLTextAreaElement>(null);
   const card = useRef<HTMLElement>(null);
   const header = useRef<HTMLButtonElement>(null);
   const schedule = useCallback((draw: () => void) => {
@@ -229,7 +240,6 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
     const el = card.current;
     if (el) return bodies?.observe(el, () => setReady(true));
   }, [bodies]);
-  useLayoutEffect(() => { unsavedEdit.current?.focus(); }, [unsavedEdits]);
   const focusHeader = () => header.current?.focus();
   const onDeleted = () => {
     if (header.current) {
@@ -238,10 +248,7 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
     }
   };
   const draft = (comment: ReviewComment) => actions && comment.state === 'PENDING' && <DraftControls comment={comment} thread={placement.thread}
-    actions={actions} setConflict={setDraftConflict} keepEdit={(text) => {
-      const edit = { id: nextEdit.current++, text };
-      setUnsavedEdits((edits) => [...edits, edit]);
-    }} focusHeader={focusHeader} onDeleted={onDeleted} />;
+    actions={actions} setConflict={setDraftConflict} keepEdit={(text) => onKeepEdit(id, text)} focusHeader={focusHeader} onDeleted={onDeleted} />;
 
   return (
     <article ref={card} className="rmd-thread" data-review-card={id} onClick={(event) => {
@@ -267,14 +274,8 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
           {draft(reply)}
         </div>)}
       </> : <div className="rmd-comment-body">Loading comment…</div>)}
-      {(draftConflict || unsavedEdits.length > 0) && <p role="alert">{DRAFT_SENT_MESSAGE}</p>}
-      {unsavedEdits.map(({ id, text }, index) => <div key={id} className="rmd-draft-actions">
-        <textarea ref={index === unsavedEdits.length - 1 ? unsavedEdit : undefined} aria-label="Your unsaved edit" readOnly value={text} />
-        <button type="button" onClick={() => {
-          setUnsavedEdits((edits) => edits.filter((edit) => edit.id !== id));
-          focusHeader();
-        }}>Dismiss</button>
-      </div>)}
+      {(draftConflict || unsavedEdits) && <p role="alert">{DRAFT_SENT_MESSAGE}</p>}
+      {unsavedEdits?.map((edit) => <UnsavedEditField key={edit.id} text={edit.text} onDismiss={() => onDismissEdit(id, edit.id)} />)}
       {ready && actions && placement.thread.viewerCanReply && <>
         <button type="button" className="rmd-thread-earlier" aria-expanded={replying} onClick={(event) => {
           event.currentTarget.focus();

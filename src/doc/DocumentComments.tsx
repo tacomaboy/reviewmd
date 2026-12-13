@@ -251,7 +251,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
     let attempted: OpResult<'addDraftThread'> | undefined;
     let forcedFile = asFile;
     const result = await add(async (reviewId, reviewForcesFile) => {
-      if (reviewForcesFile && !fileNoteShown) {
+      if (!asFile && reviewForcesFile && !fileNoteShown) {
         setOpen((current) => current && current === open ? { ...current, showFileNote: true } : current);
         return { ok: false, error: { code: 'invalid', message: CONFIRM_FILE_MESSAGE } };
       }
