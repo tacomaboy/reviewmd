@@ -246,7 +246,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
     return { ...open!.spot, path, blobSha, lineIndex, body };
   }
   const fileNoteShown = forceFile || open?.showFileNote;
-  async function submit(body: string, asFile = false): Promise<SubmitOutcome> {
+  async function submit(body: string, signal: AbortSignal, asFile = false): Promise<SubmitOutcome> {
     const draft = comment(body);
     let attempted: OpResult<'addDraftThread'> | undefined;
     let forcedFile = asFile;
@@ -257,7 +257,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
       }
       forcedFile = asFile || reviewForcesFile;
       const send = forcedFile ? startFileComment : startComment;
-      attempted = await send(actions.gateway, actions.pr, { ...draft, reviewId });
+      attempted = await send(actions.gateway, actions.pr, { ...draft, reviewId }, signal);
       return attempted;
     });
     if (result.ok) {
@@ -265,7 +265,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
       return { ok: true };
     }
     if (result === attempted && !forcedFile && result.error.code === 'invalid' && lineIndex.sameHunk(draft.startLine, draft.endLine)) {
-      return { ok: false, retryAsFile: () => submit(body, true) };
+      return { ok: false, retryAsFile: (again) => submit(body, again, true) };
     }
     return { ok: false, message: result.error.message };
   }

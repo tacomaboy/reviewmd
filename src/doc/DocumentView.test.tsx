@@ -58,14 +58,17 @@ describe('document commenting', () => {
 
   async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean; forceFile?: boolean;
     forceFileOnAdd?: boolean | (() => boolean);
-    createEditor?: typeof createReviewEditor } = {}) {
+    createEditor?: typeof createReviewEditor; hold?: boolean } = {}) {
     const writes: OpRequest<'addDraftThread'>['vars'][] = [];
+    const signals: (AbortSignal | undefined)[] = [];
     const responses = [...(options.responses ?? [])];
     const refreshThreads = vi.fn();
-    const gateway: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+    const gateway: Gateway = { async call<N extends OpName>(req: OpRequest<N>, opts?: { signal?: AbortSignal }): Promise<OpResult<N>> {
       if (req.op === 'getFileText') return fileOk(text) as OpResult<N>;
       if (req.op === 'addDraftThread') {
         writes.push((req as OpRequest<'addDraftThread'>).vars);
+        signals.push(opts?.signal);
+        if (options.hold) return new Promise<OpResult<N>>(() => {});
         return (responses.shift() ?? saved) as OpResult<N>;
       }
       throw new Error(`Unexpected ${req.op}`);
@@ -79,7 +82,7 @@ describe('document commenting', () => {
     const deps = { guard: guarded, createEditor: options.createEditor };
     await show(gateway, deps, { commenting });
     const reload = (threads: Thread[]) => show(gateway, deps, { commenting, threads });
-    return { writes, refreshThreads, reload };
+    return { writes, signals, refreshThreads, reload };
   }
 
   async function select(start: Node, from: number, end: Node, to: number, shadow?: ShadowRoot) {
@@ -117,6 +120,19 @@ describe('document commenting', () => {
     await reload([lineThread(3, { id: saved.data.threadId })]);
     expect(host.querySelector(`[data-review-card="${saved.data.threadId}"]`)).not.toBeNull();
     expect(document.activeElement).toBe(opener);
+  });
+
+  test('F-41: cancelling a new comment while it waits to be sent stops the write', async () => {
+    const { signals } = await open('one\n\ntwo', { hold: true });
+    const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    await select(two, 1, two, 3);
+    await click('Comment');
+    await post('Not this one');
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+    await click('Cancel');
+    expect(signals[0]?.aborted).toBe(true);
+    expect(field()).toBeNull();
   });
 
   test('scroll frames measure the button without resolving DOM endpoints again', async () => {

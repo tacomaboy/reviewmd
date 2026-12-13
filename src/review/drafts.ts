@@ -58,7 +58,7 @@ export function commentTooLong(c: CommentPost): boolean {
 }
 
 function send(
-  gw: Gateway, pr: PrRef, c: CommentStart, subjectType: 'LINE' | 'FILE',
+  gw: Gateway, pr: PrRef, c: CommentStart, subjectType: 'LINE' | 'FILE', signal?: AbortSignal,
 ): Promise<OpResult<'addDraftThread'>> {
   const body = encode(c, subjectType);
   if (body === null) return Promise.resolve({ ok: false, error: { code: 'invalid', message: TOO_LONG_MESSAGE } });
@@ -67,17 +67,17 @@ function send(
     vars.line = c.endLine;
     if (c.startLine < c.endLine) vars.startLine = c.startLine;
   }
-  return gw.call({ op: 'addDraftThread', pr, vars });
+  return gw.call({ op: 'addDraftThread', pr, vars }, { signal });
 }
 
 /** A selection inside one hunk becomes a LINE thread; anything else becomes a FILE thread quoting the text. */
-export function startComment(gw: Gateway, pr: PrRef, c: CommentStart): Promise<OpResult<'addDraftThread'>> {
-  return send(gw, pr, c, c.lineIndex.sameHunk(c.startLine, c.endLine) ? 'LINE' : 'FILE');
+export function startComment(gw: Gateway, pr: PrRef, c: CommentStart, signal?: AbortSignal): Promise<OpResult<'addDraftThread'>> {
+  return send(gw, pr, c, c.lineIndex.sameHunk(c.startLine, c.endLine) ? 'LINE' : 'FILE', signal);
 }
 
 /** The confirmed retry after a LINE thread came back `invalid`. */
-export function startFileComment(gw: Gateway, pr: PrRef, c: CommentStart): Promise<OpResult<'addDraftThread'>> {
-  return send(gw, pr, c, 'FILE');
+export function startFileComment(gw: Gateway, pr: PrRef, c: CommentStart, signal?: AbortSignal): Promise<OpResult<'addDraftThread'>> {
+  return send(gw, pr, c, 'FILE', signal);
 }
 
 export function replyHint(hasPending: boolean): string {

@@ -5,7 +5,7 @@ import { mentionCandidates } from './mentions';
 export type SubmitOutcome =
   | { ok: true }
   | { ok: false; message: string }
-  | { ok: false; retryAsFile: () => Promise<SubmitOutcome> };
+  | { ok: false; retryAsFile: (signal: AbortSignal) => Promise<SubmitOutcome> };
 
 type ComposerProps = {
   kind: 'new' | 'reply' | 'edit';
@@ -15,7 +15,8 @@ type ComposerProps = {
   participants: string[];
   searchMentionable: (query: string) => Promise<string[] | null>;
   tooLong?: (text: string) => boolean;
-  submit: (text: string) => Promise<SubmitOutcome>;
+  /** `signal` aborts when the composer is cancelled: pass it to the write, so a write not yet sent is stopped (F-41). */
+  submit: (text: string, signal: AbortSignal) => Promise<SubmitOutcome>;
   onDone: () => void;
   onCancel: () => void;
   focusFallback?: () => void;
@@ -113,6 +114,7 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
   const opener = useRef<HTMLElement | null>(null);
   const inFlight = useRef(false);
   const cancelled = useRef(false);
+  const saving$ = useRef<AbortController | null>(null);
   const [text, setText] = useState(initialText);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<Extract<SubmitOutcome, { ok: false }> | null>(null);
@@ -136,6 +138,7 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
 
   function cancel() {
     cancelled.current = true;
+    saving$.current?.abort();
     onCancel();
     opener.current?.focus();
   }
@@ -148,18 +151,21 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
     setFailure(null);
   }
 
-  async function save(send: () => Promise<SubmitOutcome>) {
+  async function save(send: (signal: AbortSignal) => Promise<SubmitOutcome>) {
     if (inFlight.current || !canSubmit) return;
     inFlight.current = true;
     setSaving(true);
     setMention(null);
     setFailure(null);
+    const stop = new AbortController();
+    saving$.current = stop;
     let outcome: SubmitOutcome;
     try {
-      outcome = await send();
+      outcome = await send(stop.signal);
     } catch {
       outcome = { ok: false, message: 'Could not save your comment. Try again.' };
     }
+    if (saving$.current === stop) saving$.current = null;
     inFlight.current = false;
     if (cancelled.current || !field.current) return;
     setSaving(false);
@@ -178,7 +184,7 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
       if (expanded) setMention(null);
       else cancel();
     } else if (key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-      void save(() => submit(text));
+      void save((signal) => submit(text, signal));
     } else if (event.target === field.current && expanded && (key === 'ArrowDown' || key === 'ArrowUp')) {
       const step = key === 'ArrowDown' ? 1 : -1;
       setActive((selected + step + candidates.length) % candidates.length);
@@ -193,7 +199,7 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
 
   return <form className="rmd-composer" onKeyDown={onKeyDown} onSubmit={(event) => {
     event.preventDefault();
-    void save(() => submit(text));
+    void save((signal) => submit(text, signal));
   }}>
     <label htmlFor={id}>{COPY[kind].label}</label>
     <textarea id={id} ref={field} value={text} readOnly={saving} role="combobox" aria-autocomplete="list"

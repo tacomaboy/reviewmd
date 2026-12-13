@@ -15,6 +15,7 @@ export const MESSAGES: Record<GatewayErrorCode, string> = {
   upstream: 'GitHub had a problem. Try again.',
   locked: 'This conversation is locked.',
   signed_out: "You're signed out of GitHub.",
+  cancelled: 'Cancelled before it was sent.',
 };
 
 export function gwError(code: GatewayErrorCode, extra: Partial<Omit<GatewayError, 'code'>> = {}): GatewayError {

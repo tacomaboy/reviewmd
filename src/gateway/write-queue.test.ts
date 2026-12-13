@@ -119,4 +119,52 @@ describe('withWriteQueue', () => {
     expect(results.slice(0, 20).every((r) => r.ok)).toBe(true);
     expect(results[20]).toMatchObject({ ok: false, error: { code: 'write_cap' } });
   });
+
+  test('F-41: a write cancelled while it waits its turn is never sent', async () => {
+    const c = clock();
+    const seen: string[] = [];
+    let release!: () => void;
+    const first = new Promise<void>((resolve) => { release = resolve; });
+    const inner = { async call(r: OpRequest) {
+      seen.push((r.vars as { threadId: string }).threadId);
+      if (seen.length === 1) await first;
+      return good;
+    } };
+    const gw = queue(inner, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    const stop = new AbortController();
+    const a = gw.call(write(1));
+    const b = gw.call(write(2), { signal: stop.signal });
+    const after = gw.call(write(3));
+    await Promise.resolve();
+    stop.abort();
+    release();
+    expect(await b).toEqual({ ok: false, error: { code: 'cancelled', message: 'Cancelled before it was sent.' } });
+    expect((await a).ok).toBe(true);
+    expect((await after).ok).toBe(true);
+    expect(seen).toEqual(['T1', 'T3']);
+  });
+
+  test('F-41: a write cancelled during a retry wait stops waiting, is not sent again, and clears the banner', async () => {
+    const slow: Array<number | null> = [];
+    const stop = new AbortController();
+    let calls = 0;
+    // A real wait that only the abort can end.
+    const sleep = (ms: number) => new Promise<void>((resolve) => { if (ms < 60_000) resolve(); });
+    const gw = queue({ async call() { calls++; queueMicrotask(() => stop.abort()); return rl(60); } }, { onSlowDown: (u) => slow.push(u), sleep });
+    expect(await gw.call(write(1), { signal: stop.signal })).toMatchObject({ ok: false, error: { code: 'cancelled' } });
+    expect(calls).toBe(1);
+    expect(slow.at(-1)).toBeNull();
+  });
+
+  test('F-41: an already cancelled write and reads with a signal', async () => {
+    const c = clock();
+    let calls = 0;
+    const gw = queue({ async call() { calls++; return good; } }, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    const stop = new AbortController();
+    stop.abort();
+    expect(await gw.call(write(1), { signal: stop.signal })).toMatchObject({ ok: false, error: { code: 'cancelled' } });
+    // Reads are never held: the signal is not theirs to stop.
+    expect((await gw.call(read, { signal: stop.signal })).ok).toBe(true);
+    expect(calls).toBe(1);
+  });
 });

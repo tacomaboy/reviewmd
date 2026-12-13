@@ -412,6 +412,30 @@ test('finishing a cancelled reply still refreshes without closing a newly opened
   expect(field().value).toBe('Second reply');
 });
 
+test('F-41: cancelling a reply or an edit while it waits to be sent stops that write', async () => {
+  const p = placement('first', [comment(0, { state: 'PENDING', body: 'Draft' })]);
+  p.thread.viewerCanReply = true;
+  const { actions } = commentActions(true);
+  const signals = new Map<string, AbortSignal | undefined>();
+  showActions(p, { ...actions, gateway: { async call<N extends OpName>(request: OpRequest<N>, opts?: { signal?: AbortSignal }): Promise<OpResult<N>> {
+    if (request.op !== 'replyToThread' && request.op !== 'updateDraft') return actions.gateway.call(request);
+    signals.set(request.op, opts?.signal);
+    return new Promise<OpResult<N>>(() => {});
+  } } });
+  await clickAction('Reply');
+  enter('A reply');
+  await clickAction('Reply', composer());
+  expect(signals.get('replyToThread')?.aborted).toBe(false);
+  await clickAction('Cancel');
+  expect(signals.get('replyToThread')?.aborted).toBe(true);
+  await clickAction('Edit');
+  enter('Edited');
+  await clickAction('Save');
+  expect(signals.get('updateDraft')?.aborted).toBe(false);
+  await clickAction('Cancel');
+  expect(signals.get('updateDraft')?.aborted).toBe(true);
+});
+
 const meta: AnchorMeta = { v: 1, path: 'a.md', line: 1, blobSha: 'c'.repeat(40), quote: { exact: 'one\ntwo', prefix: '', suffix: '' } };
 
 test.each(['LINE', 'FILE'] as const)('Edit on a %s draft keeps the anchor and refreshes the card', async (subjectType) => {

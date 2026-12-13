@@ -112,7 +112,9 @@ export interface OpData {
 
 export type GatewayErrorCode =
   | 'invalid' | 'unauthorized' | 'token_expired' | 'forbidden' | 'not_installed' | 'not_found'
-  | 'rate_limited' | 'write_cap' | 'conflict' | 'head_moved' | 'upstream' | 'locked' | 'signed_out';
+  | 'rate_limited' | 'write_cap' | 'conflict' | 'head_moved' | 'upstream' | 'locked' | 'signed_out'
+  /** The app's own write queue: the caller stopped a write before it was sent (F-41). Never from GitHub. */
+  | 'cancelled';
 
 export type GatewayError = { code: GatewayErrorCode; message: string; retryAfterSec?: number; owner?: string };
 
@@ -122,8 +124,11 @@ export type OpResult<N extends OpName = OpName> =
   | { ok: true; data: OpData[N] }
   | { ok: false; error: GatewayError };
 
+/** F-41: `signal` stops a write that has not been sent yet (still queued, or waiting to retry); one already sent cannot be called back. */
+export type CallOptions = { signal?: AbortSignal };
+
 export interface Gateway {
-  call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>>;
+  call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>>;
 }
 
 /** What the executor needs from the PR itself (never from the client). Cached 30 s per PR. */

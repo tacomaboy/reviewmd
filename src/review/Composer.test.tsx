@@ -76,7 +76,7 @@ test('keeps a single save in flight and retains the text on an announced error',
   expect(button('Saving…').disabled).toBe(true);
   expect(field().readOnly).toBe(true);
   expect(key('Enter', { ctrlKey: true })).toBe(true);
-  expect(submit).toHaveBeenCalledExactlyOnceWith('  Keep my words\n');
+  expect(submit).toHaveBeenCalledExactlyOnceWith('  Keep my words\n', expect.any(AbortSignal));
 
   await act(async () => { finish({ ok: false, message: 'GitHub is unavailable.' }); });
   expect(button('Add to review').disabled).toBe(false);
@@ -96,8 +96,26 @@ test('offers an explicit file comment retry and reports success once it complete
   expect(onDone).not.toHaveBeenCalled();
   await click('Post as a file comment');
   expect(retryAsFile).toHaveBeenCalledOnce();
-  expect(submit).toHaveBeenCalledExactlyOnceWith('At this spot');
+  expect(submit).toHaveBeenCalledExactlyOnceWith('At this spot', expect.any(AbortSignal));
   expect(onDone).toHaveBeenCalledOnce();
+});
+
+test.each(['Cancel', 'Escape'])('F-41: %s while saving stops a write that has not been sent yet', async (how) => {
+  const signals: AbortSignal[] = [];
+  const submit = vi.fn((_text: string, signal: AbortSignal) => {
+    signals.push(signal);
+    return new Promise<SubmitOutcome>((resolve) => signal.addEventListener('abort', () => resolve({ ok: false, message: 'Cancelled before it was sent.' })));
+  });
+  const { onCancel, onDone } = render({ submit });
+  type('Never mind');
+  await click('Add to review');
+  expect(signals).toHaveLength(1);
+  expect(signals[0].aborted).toBe(false);
+  if (how === 'Cancel') await click('Cancel');
+  else key('Escape');
+  expect(signals[0].aborted).toBe(true);
+  expect(onCancel).toHaveBeenCalledOnce();
+  expect(onDone).not.toHaveBeenCalled();
 });
 
 test('shows the length error and blocks both the submit button and shortcut', async () => {
@@ -217,7 +235,7 @@ test.each(['ctrlKey', 'metaKey'])('submits with %s+Enter even when the list is o
   const { submit, onDone } = render({ participants: ['Alice'] });
   type('Thanks @a');
   await act(async () => { expect(key('Enter', { [modifier]: true })).toBe(true); });
-  expect(submit).toHaveBeenCalledExactlyOnceWith('Thanks @a');
+  expect(submit).toHaveBeenCalledExactlyOnceWith('Thanks @a', expect.any(AbortSignal));
   expect(onDone).toHaveBeenCalledOnce();
 });
 

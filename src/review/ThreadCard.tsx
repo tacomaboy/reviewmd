@@ -107,8 +107,8 @@ function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusH
     editor = <Composer kind="edit" initialText={initialText} hasPending={actions.hasPending} participants={actions.participants}
       searchMentionable={actions.searchMentionable} tooLong={(text) => {
         try { return encode(text).length > COMMENT_LIMIT; } catch { return true; }
-      }} submit={async (text) => {
-        const result = await actions.gateway.call({ op: 'updateDraft', pr: actions.pr, vars: { commentId: comment.id, body: encode(text) } });
+      }} submit={async (text, signal) => {
+        const result = await actions.gateway.call({ op: 'updateDraft', pr: actions.pr, vars: { commentId: comment.id, body: encode(text) } }, { signal });
         if (!result.ok) {
           if (result.error.code !== 'conflict') return { ok: false, message: result.error.message };
           setEditing((current) => current === editing ? null : current);
@@ -161,12 +161,12 @@ function ReplyComposer({ actions, threadId, close, focusHeader }: { actions: Com
   }, [gateway, owner, repo, number]);
 
   return <Composer kind="reply" hasPending={hasPending} participants={actions.participants}
-    searchMentionable={actions.searchMentionable} tooLong={(text) => text.length > COMMENT_LIMIT} submit={async (body) => {
+    searchMentionable={actions.searchMentionable} tooLong={(text) => text.length > COMMENT_LIMIT} submit={async (body, signal) => {
       const opened = session.current;
       if (!opened?.active) return { ok: false, message: '' };
       opened.submitting = true;
       setChecked(hasPending);
-      const result = await gateway.call({ op: 'replyToThread', pr, vars: { threadId, body, expectedPending: hasPending } });
+      const result = await gateway.call({ op: 'replyToThread', pr, vars: { threadId, body, expectedPending: hasPending } }, { signal });
       if (result.ok) {
         actions.refreshThreads();
         return { ok: true };
