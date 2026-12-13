@@ -35,12 +35,16 @@ export function builtHeaders(pathname = '/'): Record<string, string> {
 
 export type Served = { reports: string[]; requests: string[] };
 
-/** The built headers, each CSP header given a report-uri (test server only). Worker scripts must be served with them too. */
+/** Chrome batches report-to delivery and ignores report-uri alongside it. Test policies report directly to the collector. */
 export function reportingHeaders(): Record<string, string> {
   const headers = builtHeaders();
+  delete headers['reporting-endpoints'];
   for (const name of ['content-security-policy', 'content-security-policy-report-only']) {
-    expect(headers[name], name).toBeTruthy();
-    headers[name] = `${headers[name]}; report-uri ${REPORT_PATH}`;
+    const policy = headers[name];
+    expect(policy, name).toBeTruthy();
+    const directives = policy!.split(';').map((directive) => directive.trim())
+      .filter((directive) => directive && !/^report-(to|uri)(\s|$)/i.test(directive));
+    headers[name] = [...directives, `report-uri ${REPORT_PATH}`].join('; ');
   }
   return headers;
 }

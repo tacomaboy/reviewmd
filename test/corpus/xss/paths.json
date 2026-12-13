@@ -1,0 +1,52 @@
+[
+  {
+    "path": "docs/<img src=x onerror=window.__xss=1>.md",
+    "label": "docs/<img src=x onerror=window.__xss=1>.md",
+    "openable": true
+  },
+  {
+    "path": "docs/<svg onload=window.__xss=1>.md",
+    "label": "docs/<svg onload=window.__xss=1>.md",
+    "openable": true
+  },
+  {
+    "path": "docs/<details open ontoggle=window.__xss=1>.md",
+    "label": "docs/<details open ontoggle=window.__xss=1>.md",
+    "openable": true
+  },
+  {
+    "path": "docs/‮txt.md",
+    "label": "docs/⟪U+202E⟫txt.md",
+    "openable": true
+  },
+  {
+    "path": "docs/zero​width‍.md",
+    "label": "docs/zero⟪U+200B⟫width⟪U+200D⟫.md",
+    "openable": true
+  },
+  {
+    "path": "docs/%2e%2e/encoded.md",
+    "label": "docs/%2e%2e/encoded.md",
+    "openable": false
+  },
+  {
+    "path": "docs/../dot-segment.md",
+    "label": "docs/../dot-segment.md",
+    "openable": false
+  },
+  {
+    "path": "docs/hash#name.md",
+    "label": "docs/hash#name.md",
+    "openable": true
+  },
+  {
+    "path": "docs/question?name.md",
+    "label": "docs/question?name.md",
+    "openable": true
+  },
+  {
+    "path": "​‮",
+    "label": "⟪U+200B⟫⟪U+202E⟫",
+    "openable": false
+  }
+]

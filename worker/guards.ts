@@ -3,7 +3,7 @@ import { readCookies } from './cookies';
 import { apiError } from './headers';
 
 /**
- * The checks every non-navigation /api request must pass. Returns the error response, or null if fine.
+ * The checks for non-navigation /api requests, except browser CSP reports. Returns an error response, or null if fine.
  * A same-origin GET fetch carries no Origin header in browsers, so for GET/HEAD a missing Origin is accepted
  * when `Sec-Fetch-Site: same-origin` is present (page scripts cannot forge that header).
  */

@@ -12,6 +12,8 @@ Report it privately through GitHub's private vulnerability reporting: open the r
 
 **Self-hosting moves the trust to you.** If you run your own copy, you own your Cloudflare account, your GitHub App and your deploy pipeline. Anyone who can change those can change what your users run. Keep your deploy token limited to your own Workers, and keep the account's `workers.dev` subdomain away from untrusted Workers.
 
+**Browser security reports are counted and dropped.** `POST /api/csp-report` is the one exception to the API request checks because browsers send these reports without the app's custom header or JSON media type. The Worker cancels the report body without reading it, makes no changes to application state, and acknowledges it with an empty response. The usual request log counts it by route kind and status.
+
 ## Accepted risks
 
 These are known limits that the project has chosen to accept for now.

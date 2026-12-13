@@ -5,6 +5,7 @@ import { describe, expect, test } from 'vitest';
 import { sanitizeHtml, SANITIZE_CONFIG } from './sanitize';
 
 const ALLOWED_TAGS = [
+  'body', // R228: DOMPurify's own parse root only; it never reaches the output
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'b', 'i', 'strong', 'em', 'a', 'pre', 'code', 'img', 'picture', 'source', 'tt', 'div', 'span', 'ins',
   'del', 'sup', 'sub', 's', 'strike', 'ol', 'ul', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'blockquote', 'q', 'kbd',
   'samp', 'var', 'details', 'summary', 'figure', 'figcaption', 'abbr', 'cite', 'dfn', 'mark', 'small', 'time', 'wbr', 'ruby', 'rt', 'rp',

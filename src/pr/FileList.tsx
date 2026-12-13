@@ -1,5 +1,6 @@
 import { isSafePath } from '../../shared/gateway/catalog';
 import type { PrFile, PrRef } from '../../shared/gateway/types';
+import { visibleControls } from '../doc/url';
 import { hashForPr } from '../routes';
 import { markdownFiles } from './states';
 
@@ -38,23 +39,24 @@ export function FileList({ pr, files, counts, incomplete }: FileListProps) {
       <ul className="file-list">
         {openable.map((f) => {
           const count = counts === null ? null : Object.hasOwn(counts, f.path) ? counts[f.path]! : 0;
+          const label = visibleControls(f.path);
           return (
             <li key={f.path}>
-              {isSafePath(f.path) ? <a href={hashForPr(pr, f.path)}>{f.path}</a> : <span>{f.path}</span>}
-              {f.status === 'renamed' && f.previousPath ? <span className="muted"> (renamed from {f.previousPath})</span> : null}
+              {isSafePath(f.path) ? <a href={hashForPr(pr, f.path)}>{label}</a> : <span>{label}</span>}
+              {f.status === 'renamed' && f.previousPath ? <span className="muted"> (renamed from {visibleControls(f.previousPath)})</span> : null}
               {count === null ? null : <span className="muted"> · {count === 0 ? 'No comments' : plural(count)}</span>}
             </li>
           );
         })}
         {removed.map((f) => (
           <li key={`removed:${f.path}`}>
-            <span>{f.path}</span>
+            <span>{visibleControls(f.path)}</span>
             <span className="muted"> · removed, so it can't be opened</span>
           </li>
         ))}
         {other.map((f) => (
           <li key={`other:${f.path}`}>
-            <span>{f.path}</span>
+            <span>{visibleControls(f.path)}</span>
             <span className="muted"> · not shown in Review-MD</span>
           </li>
         ))}

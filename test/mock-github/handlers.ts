@@ -2,8 +2,9 @@
 // operation name AND the exact stored query text. Anything else is a 404, so a request outside the catalog fails loudly.
 // Never imported by src/, worker/, vault/ or shared/, and never part of a build.
 import * as Q from '../../shared/gateway/queries.ts';
-import { BASE_OID, CAMO_IMAGE, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_PR, IMAGE_SHA, INSTALLED_OWNERS, MAPPED_IMAGE, fixtureComparison, fixtureImageBlobs, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
+import { BASE_OID, CAMO_IMAGE, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_PR, IMAGE_SHA, INSTALLED_OWNERS, MAPPED_IMAGE, fixtureComparison, fixtureImageBlobs, fixturePrs, fixtureXssPrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
 import { MOCK_APP, MOCK_VIEWER } from './app.ts';
+import { XSS_REPO } from './xss-corpus.ts';
 
 export type RecordedRequest = { method: string; path: string; op: string | null; status: number };
 
@@ -68,8 +69,19 @@ export function createMockGitHub(): MockGitHub {
 
   const isAppToken = (token: string) => token.startsWith('ghu_');
   const installed = (owner: string) => INSTALLED_OWNERS.includes(owner.toLowerCase());
-  const findPr = (owner: unknown, repo: unknown, number?: unknown): FixturePr | undefined =>
-    prs.find((p) => p.owner.toLowerCase() === String(owner).toLowerCase() && p.repo.toLowerCase() === String(repo).toLowerCase() && (number === undefined || p.number === number));
+  let xssLoaded = false;
+  const loadCorpus = (owner: string, repo: string) => {
+    if (!xssLoaded && owner === XSS_REPO.owner && repo === XSS_REPO.repo) {
+      prs.push(...fixtureXssPrs());
+      xssLoaded = true;
+    }
+  };
+  const findPr = (owner: unknown, repo: unknown, number?: unknown): FixturePr | undefined => {
+    const ownerName = String(owner).toLowerCase();
+    const repoName = String(repo).toLowerCase();
+    loadCorpus(ownerName, repoName);
+    return prs.find((p) => p.owner.toLowerCase() === ownerName && p.repo.toLowerCase() === repoName && (number === undefined || p.number === number));
+  };
   /** A sign-in sees private repos only where the app is installed; your own key (any other token) sees what the fixture says. */
   const visible = (p: FixturePr, token: string) => !(isAppToken(token) && p.isPrivate && !installed(p.owner));
   const permission = (p: FixturePr, token: string): Pick<FixturePr, 'viewerPermission' | 'viewerCanEditFiles'> =>
@@ -325,6 +337,7 @@ export function createMockGitHub(): MockGitHub {
     m = /^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/.exec(path);
     if (method === 'GET' && m) {
       const wanted = m[3]!.split('/').map(decodeURIComponent).join('/');
+      loadCorpus(m[1]!.toLowerCase(), m[2]!.toLowerCase());
       for (const p of prs) {
         if (p.owner.toLowerCase() !== m[1]!.toLowerCase() || p.repo.toLowerCase() !== m[2]!.toLowerCase() || !visible(p, token)) continue;
         if (url.searchParams.get('ref')?.toLowerCase() !== headOf(p).toLowerCase()) continue;

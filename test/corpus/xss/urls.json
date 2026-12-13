@@ -1,0 +1,27 @@
+[
+  {
+    "class": "javascript",
+    "scheme": "javascript",
+    "value": "window.__xss=1"
+  },
+  {
+    "class": "vbscript",
+    "scheme": "vbscript",
+    "value": "window.__xss=1"
+  },
+  {
+    "class": "HTML data",
+    "scheme": "data",
+    "value": "text/html,%3Cimg%20src=https://xss.invalid/{id}%3E"
+  },
+  {
+    "class": "SVG data with script",
+    "scheme": "data",
+    "value": "image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20onload=window.__xss=1%3E%3Cscript%3Ewindow.__xss=1%3C/script%3E%3C/svg%3E"
+  },
+  {
+    "class": "SVG data image",
+    "scheme": "data",
+    "value": "image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20onload=window.__xss=1%3E%3Cimage%20href=%22https://xss.invalid/{id}%22/%3E%3C/svg%3E"
+  }
+]

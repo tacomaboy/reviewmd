@@ -1,0 +1,53 @@
+[
+  {
+    "info": "\"><img src=x onerror=window.__xss=1>"
+  },
+  {
+    "info": "x\" onmouseover=\"window.__xss=1"
+  },
+  {
+    "info": "</code><svg onload=window.__xss=1>"
+  },
+  {
+    "info": "javascript:window.__xss=1"
+  },
+  {
+    "info": "__proto__"
+  },
+  {
+    "info": "constructor"
+  },
+  {
+    "info": "toString"
+  },
+  {
+    "info": "hasOwnProperty"
+  },
+  {
+    "repeat": 10000
+  },
+  {
+    "info": "two words"
+  },
+  {
+    "info": "\"quoted\"'"
+  },
+  {
+    "info": "bi‮di"
+  },
+  {
+    "info": "nul\u0000byte"
+  },
+  {
+    "info": "../../x"
+  },
+  {
+    "info": "Mermaid"
+  },
+  {
+    "info": " mermaid"
+  },
+  {
+    "info": "mermaid{}"
+  }
+]

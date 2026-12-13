@@ -43,7 +43,18 @@ describe('renderHeaders', () => {
 
   test('R91/R117: the app policy lets the parse Worker policy (reviewmd-worker) and the sanitizer\'s inert-parse policy (reviewmd-inert) through Trusted Types, and nothing else new', () => {
     const out = renderHeaders(template('../public/_headers.template'), vars);
-    expect(out).toMatch(/trusted-types reviewmd-worker reviewmd-inert dompurify ProseMirrorClipboard\r?\n/);
+    expect(out).toMatch(/trusted-types reviewmd-worker reviewmd-inert dompurify ProseMirrorClipboard;/);
+  });
+
+  test('both app policies report to the app endpoint', () => {
+    const out = renderHeaders(template('../public/_headers.template'), vars);
+    const app = out.split(/\r?\n\r?\n/)[0];
+    const endpoint = `${vars.APP_ORIGIN}/api/csp-report`;
+    expect(app).toContain(`Reporting-Endpoints: csp="${endpoint}"`);
+    for (const header of ['Content-Security-Policy', 'Content-Security-Policy-Report-Only']) {
+      expect(app.split(/\r?\n/).find((line) => line.trimStart().startsWith(`${header}:`)))
+        .toContain(`; report-to csp; report-uri ${endpoint}`);
+    }
   });
 
   test('N8: no policy name the app never creates is allowed (reviewmd-html is gone)', () => {

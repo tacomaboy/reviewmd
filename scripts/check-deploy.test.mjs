@@ -2,14 +2,19 @@ import { describe, expect, test } from 'vitest';
 import { checkDeploy, registrableDomain } from './check-deploy.mjs';
 
 function goodRoutes() {
+  const appHeaders = {
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; report-to csp",
+    'Content-Security-Policy-Report-Only': "require-trusted-types-for 'script'; report-to csp",
+    'Reporting-Endpoints': 'csp="https://app.example/api/csp-report"',
+  };
   return {
     'https://app.example/#/x': {
       status: 200,
-      headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'" }
+      headers: { ...appHeaders }
     },
     'https://app.example/some/deep/path': {
       status: 200,
-      headers: { 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'" }
+      headers: { ...appHeaders }
     },
     'https://vault.app.example/': {
       status: 404,
@@ -86,7 +91,8 @@ describe('checkDeploy', () => {
     const routes = goodRoutes();
     delete routes['https://app.example/some/deep/path'].headers['Content-Security-Policy'];
     expect(await run(routes)).toEqual([
-      "https://app.example/some/deep/path has no Content-Security-Policy with frame-ancestors 'none'"
+      "https://app.example/some/deep/path has no Content-Security-Policy with frame-ancestors 'none'",
+      'https://app.example/some/deep/path has no Content-Security-Policy with report-to csp',
     ]);
   });
 
@@ -112,8 +118,29 @@ describe('checkDeploy', () => {
     const routes = goodRoutes();
     delete routes['https://app.example/#/x'].headers['Content-Security-Policy'];
     expect(await run(routes)).toEqual([
-      "https://app.example/#/x has no Content-Security-Policy with frame-ancestors 'none'"
+      "https://app.example/#/x has no Content-Security-Policy with frame-ancestors 'none'",
+      'https://app.example/#/x has no Content-Security-Policy with report-to csp',
     ]);
+  });
+
+  test.each(['/#/x', '/some/deep/path'])('requires all the app reporting headers at %s', async (path) => {
+    const routes = goodRoutes();
+    const address = `https://app.example${path}`;
+    const headers = routes[address].headers;
+    delete headers['Reporting-Endpoints'];
+    headers['Content-Security-Policy'] = headers['Content-Security-Policy'].replace('report-to csp', 'report-to other');
+    headers['Content-Security-Policy-Report-Only'] = headers['Content-Security-Policy-Report-Only'].replace('; report-to csp', '');
+    expect(await run(routes)).toEqual([
+      `${address} has no Reporting-Endpoints entry for the app's CSP reports`,
+      `${address} has no Content-Security-Policy with report-to csp`,
+      `${address} has no Content-Security-Policy-Report-Only with report-to csp`,
+    ]);
+  });
+
+  test('requires the reporting endpoint to point to the app origin', async () => {
+    const routes = goodRoutes();
+    routes['https://app.example/#/x'].headers['Reporting-Endpoints'] = 'csp="https://vault.app.example/api/csp-report"';
+    expect(await run(routes)).toEqual(["https://app.example/#/x has no Reporting-Endpoints entry for the app's CSP reports"]);
   });
 
   test('fails when keys.html frame-ancestors has an extra origin', async () => {

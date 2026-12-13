@@ -39,7 +39,7 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
     failures.push('The app or vault address is not a valid web address');
   }
 
-  // 1. Check app paths for CSP with frame-ancestors 'none'
+  // 1. Check that deep links have the app's CSP and point both policies to the report endpoint.
   for (const path of appPaths) {
     const url = new URL(path, appOrigin).href;
     try {
@@ -47,6 +47,15 @@ export async function checkDeploy({ appOrigin, vaultOrigin, fetch = globalThis.f
       const csp = response.headers.get('content-security-policy');
       if (!csp || !csp.includes("frame-ancestors 'none'")) {
         failures.push(`${appOrigin}${path} has no Content-Security-Policy with frame-ancestors 'none'`);
+      }
+      if (response.headers.get('reporting-endpoints') !== `csp="${appOrigin}/api/csp-report"`) {
+        failures.push(`${appOrigin}${path} has no Reporting-Endpoints entry for the app's CSP reports`);
+      }
+      for (const header of ['Content-Security-Policy', 'Content-Security-Policy-Report-Only']) {
+        const directives = response.headers.get(header)?.split(';') ?? [];
+        if (!directives.some((directive) => /^report-to\s+csp$/.test(directive.trim()))) {
+          failures.push(`${appOrigin}${path} has no ${header} with report-to csp`);
+        }
       }
     } catch {
       failures.push(`${url} could not be fetched`);

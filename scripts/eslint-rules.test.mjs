@@ -88,9 +88,18 @@ describe('Trusted Types policies are made only in src/doc/trusted.ts (R128)', ()
     'a createHTML rule': 'const rules = { createHTML: (s) => s };',
     'a createHTML call': 'const html = policy.createHTML(text);',
     'window.trustedTypes.createPolicy': 'window.trustedTypes.createPolicy("reviewmd-inert", rules);',
+    'computed string member': "trustedTypes['createPolicy']('x', rules);",
+    'computed template member': 'const f = policy[`createHTML`];',
+    'computed object key': "const rules = { ['createHTML']: f };",
+    'computed object template key': 'const rules = { [`createScript`]: f };',
+    'object destructuring': 'const { createPolicy } = trustedTypes;',
+    'standalone policy string': 'const key = "createPolicy";',
+    'standalone sink string': 'const key = "createScriptURL";',
+    'standalone sink template': 'const key = `createScript`;',
+    'template with escaped characters': 'const key = `create\\u0048TML`;',
   };
   test.each(Object.entries(USES))('%s is an error anywhere in src/ but trusted.ts', async (_n, code) => {
-    for (const file of ['src/doc/x.ts', 'src/doc/sanitize.ts', 'src/doc/renderer/nodes/x.ts', 'src/doc/parse-guard.ts', 'src/pr/x.tsx', 'src/x.ts']) {
+    for (const file of ['src/doc/x.ts', 'src/doc/sanitize.ts', 'src/doc/renderer/nodes/x.ts', 'src/doc/parse-guard.ts', 'src/pr/x.tsx', 'src/x.ts', 'worker/x.ts', 'vault/src/x.ts']) {
       const m = await messages(code, file);
       expect(m.some((x) => /no-restricted-syntax/.test(x) && /trusted\.ts/.test(x)), `${file}: ${m.join(' | ')}`).toBe(true);
     }
@@ -105,6 +114,25 @@ describe('Trusted Types policies are made only in src/doc/trusted.ts (R128)', ()
   test('the real trusted.ts and sanitize.ts lint clean', async () => {
     const results = await eslint.lintFiles(['src/doc/trusted.ts', 'src/doc/sanitize.ts']);
     expect(results.flatMap((r) => r.messages.map((m) => `${r.filePath}: ${m.message}`))).toEqual([]);
+  });
+});
+
+describe('only the sanitizer and the Trusted Types tests may import inertDocument (R226)', () => {
+  test.each([
+    ['src/doc/x.ts', "import { inertDocument } from './trusted';"],
+    ['src/review/x.ts', "import { inertDocument as parse } from '../doc/trusted.ts';"],
+    ['src/doc/x.ts', "import * as trusted from './trusted';"],
+    ['src/doc/x.ts', "export { inertDocument } from './trusted';"],
+    ['src/doc/x.test.ts', "import { inertDocument } from './trusted';"],
+  ])('rejects imports and re-exports in %s (%s)', async (file, code) => {
+    expect(await messages(code, file)).toEqual(expect.arrayContaining([expect.stringMatching(/^no-restricted-imports:.*inertDocument/)]));
+  });
+
+  test('the allowed importers and other named imports lint clean', async () => {
+    for (const file of ['src/doc/sanitize.ts', 'src/doc/trusted.test.ts']) {
+      expect(await messages("import { inertDocument } from './trusted'; inertDocument('x');", file)).toEqual([]);
+    }
+    expect(await messages("import { workerScriptUrl } from './trusted'; workerScriptUrl('/x');", 'src/doc/x.ts')).toEqual([]);
   });
 });
 

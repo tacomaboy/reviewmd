@@ -25,9 +25,15 @@ function deepFreeze<T>(o: T): T {
  * script and style (R110). R117: FORCE_BODY keeps what the parser would put in <head> (a leading title, noframes) in
  * the body, and sanitizeHtml's text check catches every other way DOMPurify removes an element with its text.
  * `reversed` and `bdo` are not on the lists: GitHub drops both (bdo's text stays).
+ * R228: `body` is listed only so DOMPurify keeps its own parse root. A root it does not allow is deep-cloned (KEEP_CONTENT)
+ * into `<html>` before it is dropped: the clone's `<script>` and `<base>` reach Chromium's inherited policy (Trusted
+ * Types and base-uri reports), and every call does the work twice. The root never reaches the output
+ * (RETURN_DOM_FRAGMENT returns its children), the parser never makes a second `body` element, and a `<body>` tag's
+ * attributes merge onto the root, where ALLOWED_ATTR filters them.
  */
 export const SANITIZE_CONFIG = deepFreeze({
   ALLOWED_TAGS: [
+    'body',
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'b', 'i', 'strong', 'em', 'a', 'pre', 'code', 'img', 'picture', 'source', 'tt', 'div', 'span', 'ins',
     'del', 'sup', 'sub', 's', 'strike', 'ol', 'ul', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'blockquote', 'q', 'kbd',
     'samp', 'var', 'details', 'summary', 'figure', 'figcaption', 'abbr', 'cite', 'dfn', 'mark', 'small', 'time', 'wbr', 'ruby', 'rt', 'rp',
@@ -111,7 +117,8 @@ const isLinkContext = (x: unknown): x is LinkContext => {
 /** R124: the attributes whose text the reader sees (a tooltip, an image's description). GitHub keeps both on every element it draws. */
 const TEXT_ATTRS = ['title', 'alt'] as const;
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
-const DRAWN_TAGS: ReadonlySet<string> = new Set(SANITIZE_CONFIG.ALLOWED_TAGS);
+// R228: `body` is DOMPurify's parse root, never drawn.
+const DRAWN_TAGS: ReadonlySet<string> = new Set<string>(SANITIZE_CONFIG.ALLOWED_TAGS.filter((t) => t !== 'body'));
 /** What a preview must show: its text exactly as written, and each title and description on an element that is drawn, in document order. */
 type Expected = { text: string; attrs: string[] };
 /** `el`'s title and description, as `name=value` entries. */

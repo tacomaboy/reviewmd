@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import type { Gateway, OpData, OpVars, PrFile, PrRef } from '../../shared/gateway/types';
 import { EXTERNAL_REL } from '../doc/links';
+import { visibleControls } from '../doc/url';
 import { canSubmit, unreviewedFiles, type FileOutcome } from './submit-rules';
 
 type ReviewEvent = OpVars['submitReview']['event'];
@@ -41,7 +42,7 @@ const drafts = (n: number) => `${n} draft ${n === 1 ? 'comment' : 'comments'}`;
 
 function FirstPaths({ paths }: { paths: readonly string[] }) {
   return <>
-    <ul>{paths.slice(0, LIST_LIMIT).map((path, i) => <li key={`${i}:${path}`}>{path}</li>)}</ul>
+    <ul>{paths.slice(0, LIST_LIMIT).map((path, i) => <li key={`${i}:${path}`}>{visibleControls(path)}</li>)}</ul>
     {paths.length > LIST_LIMIT && <p>and {paths.length - LIST_LIMIT} more</p>}
   </>;
 }

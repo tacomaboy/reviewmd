@@ -3,6 +3,7 @@
 import { encodeAnchorComment, encodeProposalComment, type AnchorMeta, type ProposalMeta } from '../../shared/metadata.ts';
 import { MOCK_VIEWER } from './app.ts';
 import { solidPng } from './image-fixtures.ts';
+import { corpusComments, corpusDocuments, corpusPaths, corpusTitles, XSS_COMMENT_FILE, XSS_COMMENT_TEXT, XSS_DOCUMENTS, XSS_REPO } from './xss-corpus.ts';
 
 export const HEAD_OID = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 export const BASE_OID = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890';
@@ -248,6 +249,29 @@ const base = (o: Partial<FixturePr> & Pick<FixturePr, 'owner' | 'repo' | 'number
   state: 'OPEN', isDraft: false, locked: false, isArchived: false, headRefDeleted: false, isCrossRepository: false, viewerDidAuthor: false,
   author: 'writer-a', isPrivate: true, viewerPermission: 'WRITE', viewerCanEditFiles: true, threads: [], pendingReview: null, ...o,
 });
+
+/** Built only for the corpus repo. Every displayed comment has a stable text marker, including earlier replies. */
+export function fixtureXssPrs(): FixturePr[] {
+  const ordinary = '# Corpus document\n\n' + XSS_COMMENT_TEXT + '\n';
+  const file = (filename: string, content = ordinary): FixtureFile => imageDoc(filename, content, 'a');
+  const comments = corpusComments();
+  const documents = corpusDocuments();
+  const titles = corpusTitles();
+  return [
+    base({ ...XSS_REPO, number: 1, title: 'Document corpus', files: XSS_DOCUMENTS.map(({ path }, i) => file(path, documents[i])) }),
+    base({ ...XSS_REPO, number: 2, title: 'Comment corpus', files: [file(XSS_COMMENT_FILE)], threads: comments.map((_, i) =>
+      thread(`PRRT_xss_${i}`, XSS_COMMENT_FILE, { line: 3, comments: Array.from({ length: 5 }, (_, j) => {
+        const body = `Corpus comment ${i + 1}.${j + 1}`;
+        return {
+          ...comment({ author: null, body }), id: `PRRC_xss_${i}_${j}`,
+          bodyHTML: `<p>${body}</p>${comments[(i + j) % comments.length]!.html}`,
+        };
+      }) })),
+    }),
+    ...titles.map(({ title }, i) => base({ ...XSS_REPO, number: i + 3, title, files: [file('docs/title.md')] })),
+    base({ ...XSS_REPO, number: titles.length + 3, title: 'Path corpus', files: corpusPaths().map(({ path }) => file(path)) }),
+  ];
+}
 
 export const COMMENT_PR = { owner: 'acme', repo: 'comment-docs', number: 1 };
 export const COMMENT_FILE = 'docs/spec.md';

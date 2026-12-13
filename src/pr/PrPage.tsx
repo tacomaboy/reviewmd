@@ -3,6 +3,7 @@ import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
 import type { DocumentViewProps } from '../doc/DocumentView';
+import { visibleControls } from '../doc/url';
 import type { FileOutcome } from '../review/submit-rules';
 import { SubmitReview } from '../review/SubmitPanel';
 import type { ReviewThread } from '../review/threads';
@@ -166,13 +167,13 @@ function OpenFile({ gateway, pr, file, data, userKey, commenting, onOutcome }: {
     <section data-role="open-file">
       {opened ? (
         <>
-          <h2>{file}</h2>
+          <h2>{visibleControls(file)}</h2>
           {/* ci-lazy-e2e #2: keyed by file, so a failure panel never outlives a switch to another file. */}
           <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} threads={data.threads} userKey={userKey} onOutcome={onOutcome}
             commenting={commenting && { ...commenting, blobSha: opened.blobSha, patch: opened.patch }} />
         </>
       ) : (
-        <p>{file} isn't one of this pull request's Markdown files.</p>
+        <p>{visibleControls(file)} isn't one of this pull request's Markdown files.</p>
       )}
       <p><a href={hashForPr(pr)}>Back to the file list</a></p>
     </section>
@@ -282,7 +283,7 @@ export function PrPage(p: PrPageProps) {
 
   return (
     <section className="pr">
-      <h1 ref={heading} tabIndex={-1}>{info?.title ?? title}</h1>
+      <h1 ref={heading} tabIndex={-1}><bdi>{info?.title ?? title}</bdi></h1>
       {info !== null ? <p className="muted">{title}{info.author ? ` · by ${info.author}` : ''}{info.isDraft ? ' · Draft' : ''}</p> : null}
       <div className={newHead === null ? undefined : 'panel'} data-role="new-commits">
         <p role="status" style={newHead === null ? { margin: 0 } : undefined}>

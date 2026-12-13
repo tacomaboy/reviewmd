@@ -12,12 +12,13 @@ const GUARDED_TEXT = [
 // R128: Trusted Types policies are made in src/doc/trusted.ts and nowhere else. Its inert-parse policy's createHTML hands
 // back its input, so neither a policy nor a createHTML call may exist outside that module.
 const TT_MESSAGE = 'Trusted Types policies are made and used only in src/doc/trusted.ts (R91, R128).';
+const TT_NAMES = '/^(createPolicy|createHTML|createScript|createScriptURL)$/';
 const TRUSTED_TYPES = [
-  { selector: "CallExpression[callee.property.name='createPolicy']", message: TT_MESSAGE },
-  { selector: "CallExpression[callee.name='createPolicy']", message: TT_MESSAGE },
-  { selector: "MemberExpression[property.name='createHTML']", message: TT_MESSAGE },
-  { selector: "Property[key.name='createHTML']", message: TT_MESSAGE },
-  { selector: "Property[key.value='createHTML']", message: TT_MESSAGE },
+  { selector: `CallExpression[callee.name=${TT_NAMES}]`, message: TT_MESSAGE },
+  { selector: `MemberExpression[property.name=${TT_NAMES}]`, message: TT_MESSAGE },
+  { selector: `Property[key.name=${TT_NAMES}]`, message: TT_MESSAGE },
+  { selector: `Literal[value=${TT_NAMES}]`, message: TT_MESSAGE },
+  { selector: `TemplateLiteral[expressions.length=0][quasis.0.value.cooked=${TT_NAMES}]`, message: TT_MESSAGE },
 ];
 
 // Renderers build DOM nodes or editor decorations, never HTML strings (spec 8.6). Reading innerHTML is fine; writing, or
@@ -46,6 +47,17 @@ const SINKS = [
 ];
 
 const BAN = 'Not allowed by the project Global Constraints (link-tooltip script-injection history, no Crepe, no emoji plugin). Use the plain @milkdown/kit entry points.';
+const RESTRICTED_IMPORTS = {
+  paths: [
+    { name: '@milkdown/components', message: BAN },
+    { name: '@milkdown/crepe', message: BAN },
+    { name: '@milkdown/plugin-emoji', message: BAN },
+    { name: '@milkdown/kit/component', message: BAN },
+  ],
+  patterns: [
+    { group: ['@milkdown/components/*', '@milkdown/crepe/*', '@milkdown/plugin-emoji/*', '@milkdown/kit/component/*', '@milkdown/kit/**/*emoji*'], message: BAN },
+  ],
+};
 
 export default tseslint.config(
   { ignores: ['dist/', 'node_modules/', '.wrangler/', '.superpowers/', 'public/sandbox/'] },
@@ -58,18 +70,23 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          paths: [
-            { name: '@milkdown/components', message: BAN },
-            { name: '@milkdown/crepe', message: BAN },
-            { name: '@milkdown/plugin-emoji', message: BAN },
-            { name: '@milkdown/kit/component', message: BAN },
-          ],
+          ...RESTRICTED_IMPORTS,
           patterns: [
-            { group: ['@milkdown/components/*', '@milkdown/crepe/*', '@milkdown/plugin-emoji/*', '@milkdown/kit/component/*', '@milkdown/kit/**/*emoji*'], message: BAN },
+            ...RESTRICTED_IMPORTS.patterns,
+            { regex: '(?:^|/)trusted(?:\\.[cm]?[jt]sx?)?$', importNames: ['inertDocument'], message: 'Only src/doc/sanitize.ts and the Trusted Types tests may import inertDocument (R226).' },
           ],
         },
       ],
     },
+  },
+  {
+    files: ['src/doc/sanitize.ts', 'src/doc/trusted.test.ts'],
+    rules: { 'no-restricted-imports': ['error', RESTRICTED_IMPORTS] },
+  },
+  {
+    files: ['{shared,worker,vault/src,sandbox}/**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}'],
+    rules: { 'no-restricted-syntax': ['error', ...TRUSTED_TYPES] },
   },
   {
     files: ['src/**/*.{ts,tsx}'],

@@ -93,6 +93,11 @@ const SVG_CONFIG = Object.freeze({
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
   FORBID_TAGS: Object.freeze(['foreignObject', 'script']),
+  // R228: DOMPurify imports the SVG into a `body` of its own and walks from there. A root its profile does not allow is
+  // deep-cloned (KEEP_CONTENT) into `<html>` before it is dropped, which puts a copy of the unsanitized SVG into a
+  // document under the page's inherited policy. Allowing `body` keeps the root; the loop below reads only its children.
+  // A `body` inside the SVG is still removed: its namespace check fails under an SVG parent.
+  ADD_TAGS: Object.freeze(['body']),
 });
 let svgPurify: ReturnType<typeof createDOMPurify> | null = null;
 

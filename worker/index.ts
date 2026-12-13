@@ -1,5 +1,6 @@
 import { handleAuth } from './auth';
 import { handleConfig, type Env } from './config';
+import { handleCspReport } from './csp-report';
 import { apiError, withApiHeaders } from './headers';
 import { handleProxy } from './proxy';
 
@@ -22,6 +23,9 @@ export default {
       } else if (pathname === '/api/gh/op') {
         kind = 'gh-op';
         res = await handleProxy(req, env, requestId, undefined, info);
+      } else if (pathname === '/api/csp-report') {
+        kind = 'csp-report';
+        res = handleCspReport(req, requestId);
       } else {
         res = apiError(404, 'not_found', 'Not found.', requestId);
       }

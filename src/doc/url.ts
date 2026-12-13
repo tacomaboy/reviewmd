@@ -8,6 +8,12 @@ const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
 const LINK_SCHEMES = new Set(['http', 'https', 'mailto']);
 const IMAGE_SCHEMES = new Set(['http', 'https']);
 
+/** R225: make controls visible wherever a file path is shown. */
+export function visibleControls(text: string): string {
+  return text.replace(new RegExp(CONTROL_OR_INVISIBLE.source, 'g'), (ch) =>
+    `⟪U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}⟫`);
+}
+
 /**
  * True when an address from document text may be put in a link (`kind: 'link'`) or an image (`kind: 'image'`).
  *
