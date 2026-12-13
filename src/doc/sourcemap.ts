@@ -1,7 +1,7 @@
 // Source map: top-level blocks (and the children of lists, block quotes and tables) to source ranges and editor positions.
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import type { AnchorQuote } from '../../shared/metadata';
-import type { DocMap, MapBlock, QuoteRun } from './guard-protocol';
+import { splitsPair, type DocMap, type MapBlock, type QuoteRun } from './guard-protocol';
 import { hasLoneCr, lineOfOffset, type MdastRoot, type SourceInfo } from './source';
 
 export type BlockRange = MapBlock;
@@ -37,8 +37,19 @@ function compatible(md: MdNode, pm: PmNode): boolean {
   return true;
 }
 
+/**
+ * What building a map carries: the source, the runs found so far, and how far the syntax tree's offsets are behind
+ * offsets in `info.text` (F-48: the Markdown parser skips one byte-order mark at the start of the text without counting
+ * it; `info.text` has already lost the file's own mark, so one left there is a second one, and every offset is 1 short).
+ */
+type Mapping = { info: SourceInfo; shift: number; runs: QuoteRun[] };
+type MdPoint = { offset?: number } | undefined;
+const offsetIn = (m: Mapping, point: MdPoint): number | undefined => (point?.offset == null ? undefined : point.offset + m.shift);
+
 /** Record literal source runs only after the syntax tree's text agrees exactly with the editor text. */
-function collectQuoteRuns(source: string, md: MdNode, pm: PmNode, start: number, runs: QuoteRun[]): void {
+function collectQuoteRuns(m: Mapping, md: MdNode, pm: PmNode, start: number): void {
+  const source = m.info.text;
+  const { runs } = m;
   const text = pm.textBetween(0, pm.content.size, undefined, leafText);
   let offset = 0;
   const first = runs.length;
@@ -47,8 +58,8 @@ function collectQuoteRuns(source: string, md: MdNode, pm: PmNode, start: number,
     if (n.children) return n.children.every(walk);
     const { value } = n;
     if (value === undefined || !text.startsWith(value, offset)) return false;
-    let from = n.position?.start.offset;
-    let to = n.position?.end.offset;
+    let from = offsetIn(m, n.position?.start);
+    let to = offsetIn(m, n.position?.end);
     if (from !== undefined && to !== undefined) {
       if (n.type === 'inlineCode') {
         const open = from;
@@ -76,17 +87,17 @@ function collectQuoteRuns(source: string, md: MdNode, pm: PmNode, start: number,
   if (!walk(md) || offset !== text.length) runs.length = first;
 }
 
-function rangeOf(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number, runs: QuoteRun[]): BlockRange | null {
+function rangeOf(m: Mapping, md: MdNode, pm: PmNode, pmPos: number): BlockRange | null {
   if (!compatible(md, pm)) return null;
-  const from = md.position?.start.offset;
-  const to = md.position?.end.offset;
+  const from = offsetIn(m, md.position?.start);
+  const to = offsetIn(m, md.position?.end);
   if (from == null || to == null || to <= from) return null;
-  if (pm.isTextblock && pm.content.size > 0) collectQuoteRuns(info.text, md, pm, pmPos + 1, runs);
+  if (pm.isTextblock && pm.content.size > 0) collectQuoteRuns(m, md, pm, pmPos + 1);
   return {
     from,
     to,
-    startLine: lineOfOffset(info, from),
-    endLine: lineOfOffset(info, Math.max(from, to - 1)),
+    startLine: lineOfOffset(m.info, from),
+    endLine: lineOfOffset(m.info, Math.max(from, to - 1)),
     pmPos,
     pmSize: pm.nodeSize,
   };
@@ -95,16 +106,26 @@ function rangeOf(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number, runs: 
 // Containers whose mdast children line up with the ProseMirror node's children one to one.
 const CONTAINERS = new Set(['list', 'listItem', 'blockquote', 'table']);
 
-function childRanges(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number, runs: QuoteRun[]): BlockRange[] | undefined {
-  if (!CONTAINERS.has(md.type) || !md.children || md.children.length !== pm.childCount) return undefined;
+/**
+ * F-19: the children the editor draws. It draws nothing for a link reference definition (`[x]: https://...`), so one
+ * has no editor node to pair with; every other child must still pair with a node of a compatible type.
+ */
+function drawnChildren(children: MdNode[]): MdNode[] {
+  return children.some((c) => c.type === 'definition') ? children.filter((c) => c.type !== 'definition') : children;
+}
+
+function childRanges(m: Mapping, md: MdNode, pm: PmNode, pmPos: number): BlockRange[] | undefined {
+  if (!CONTAINERS.has(md.type) || !md.children) return undefined;
+  const children = drawnChildren(md.children);
+  if (children.length !== pm.childCount) return undefined;
   const out: BlockRange[] = [];
-  const firstRun = runs.length;
+  const firstRun = m.runs.length;
   let pos = pmPos + 1;
-  for (let i = 0; i < md.children.length; i++) {
+  for (let i = 0; i < children.length; i++) {
     const child = pm.child(i);
-    const r = rangeOf(info, md.children[i], child, pos, runs);
-    if (!r) { runs.length = firstRun; return undefined; }
-    const nested = childRanges(info, md.children[i], child, pos, runs);
+    const r = rangeOf(m, children[i], child, pos);
+    if (!r) { m.runs.length = firstRun; return undefined; }
+    const nested = childRanges(m, children[i], child, pos);
     if (nested) r.children = nested;
     out.push(r);
     pos += child.nodeSize;
@@ -113,30 +134,52 @@ function childRanges(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number, ru
 }
 
 /**
- * Maps each top-level mdast block to its editor node. `coarse` is true when that cannot be done block for block
- * (different counts or node types, a bare \r in the text, or a CR-only file); coarse maps have no blocks.
+ * Maps each top-level mdast block the editor draws to its editor node. `coarse` is true when that cannot be done block
+ * for block (different counts or node types, a bare \r in the text, or a CR-only file); coarse maps have no blocks.
  */
 export function buildSourceMap(info: SourceInfo, root: MdastRoot, doc: PmNode): SourceMap {
-  if (info.eol === 'cr' || hasLoneCr(info.text) || root.children.length !== doc.childCount) return { coarse: true, blocks: [], info };
+  const top = drawnChildren(root.children as MdNode[]);
+  if (info.eol === 'cr' || hasLoneCr(info.text) || top.length !== doc.childCount) return { coarse: true, blocks: [], info };
+  const m: Mapping = { info, shift: info.text.charCodeAt(0) === 0xfeff ? 1 : 0, runs: [] };
   const blocks: BlockRange[] = [];
-  const quoteRuns: QuoteRun[] = [];
   let pos = 0;
-  for (let i = 0; i < root.children.length; i++) {
-    const md = root.children[i] as MdNode;
+  for (let i = 0; i < top.length; i++) {
+    const md = top[i];
     const pm = doc.child(i);
-    const r = rangeOf(info, md, pm, pos, quoteRuns);
+    const r = rangeOf(m, md, pm, pos);
     if (!r) return { coarse: true, blocks: [], info };
-    const nested = childRanges(info, md, pm, pos, quoteRuns);
+    const nested = childRanges(m, md, pm, pos);
     if (nested) r.children = nested;
     blocks.push(r);
     pos += pm.nodeSize;
   }
-  return { coarse: false, blocks, info, quoteRuns };
+  return { coarse: false, blocks, info, quoteRuns: m.runs };
 }
 
-function deepestForLine(blocks: BlockRange[], line: number): BlockRange | null {
-  const b = blocks[firstAtLeast(blocks, line, (b) => b.endLine)];
-  return b && b.startLine <= line ? (b.children && deepestForLine(b.children, line)) || b : null;
+/**
+ * Where a source line goes. The deepest block holding the line, when one does. Otherwise a position: a line that no
+ * block at some level holds (a blank line, or a link definition's line) goes to the start of the next block at that
+ * level, and after the last one to the end of the level. F-45: inside a container that is the next child, or after its
+ * last child the container's end, not the container's start.
+ */
+function placeLine(blocks: BlockRange[], line: number): BlockRange | number | null {
+  let level = blocks;
+  let parent: BlockRange | null = null;
+  for (;;) {
+    const hit = level[firstAtLeast(level, line, (b) => b.endLine)];
+    if (hit && hit.startLine <= line) {
+      if (!hit.children) return hit;
+      parent = hit;
+      level = hit.children;
+      continue;
+    }
+    // No block at this level holds the line. The first block ending at or after it starts after it.
+    if (parent && line === parent.startLine) return parent;
+    if (hit) return hit.pmPos;
+    if (parent) return parent.pmPos + parent.pmSize - 1;
+    const last = level[level.length - 1];
+    return last ? last.pmPos + last.pmSize : null;
+  }
 }
 
 function firstAtLeast<T>(items: readonly T[], value: number, key: (item: T) => number): number {
@@ -162,28 +205,35 @@ function codeLineStarts(node: PmNode): number[] {
   return starts;
 }
 
-// Where a code block's first text line sits relative to the block's first source line: a fenced block spends a line on
-// its opening fence, an indented one does not. -1 when the block's span does not fit either shape.
-function codeLineOffset(block: BlockRange, node: PmNode): number {
+/**
+ * Where a code block's first text line sits relative to the block's first source line, read from the source (F-46): a
+ * fenced block spends a line on its opening fence (1), and on a closing fence when it has one; an indented block spends
+ * none (0). -1 when the block's span does not fit its shape.
+ */
+function codeLineOffset(info: SourceInfo, block: BlockRange, node: PmNode): number {
   const lines = codeLineStarts(node).length;
   const span = block.endLine - block.startLine + 1;
-  return span === lines + 2 ? 1 : span === lines ? 0 : -1;
+  const first = info.text[block.from];
+  if (first === '`' || first === '~') return span === lines + 1 || span === lines + 2 ? 1 : -1;
+  return span === lines ? 0 : -1;
+}
+
+/** F-47: a text offset in a textblock, moved forward one when it falls between the two halves of a surrogate pair. */
+function snapToCodePoint(node: PmNode, offset: number): number {
+  if (offset <= 0 || offset >= node.content.size) return offset;
+  return splitsPair(node.textBetween(offset - 1, offset + 1, undefined, leafText), 1) ? offset + 1 : offset;
 }
 
 /**
  * The editor position for a source line, or null when the line is outside the document.
  * A blank line between blocks maps to the start of the next block (people comment on blank lines on GitHub, and the
- * comment must land somewhere visible); a blank line after the last block maps to that block's end.
+ * comment must land somewhere visible); a blank line after the last block maps to that block's end. The same holds
+ * between the children of a list, list item or block quote (placeLine).
  */
 export function lineToPos(map: SourceMap, doc: PmNode, line: number, insideClosingFence = false): number | null {
   if (map.coarse || !Number.isInteger(line) || line < 1 || line > map.info.lineCount) return null;
-  const block = deepestForLine(map.blocks, line);
-  if (!block) {
-    const next = map.blocks[firstAtLeast(map.blocks, line + 1, (b) => b.startLine)];
-    if (next) return next.pmPos;
-    const last = map.blocks[map.blocks.length - 1];
-    return last ? last.pmPos + last.pmSize : null;
-  }
+  const block = placeLine(map.blocks, line);
+  if (block === null || typeof block === 'number') return block;
   if (line === block.startLine) return block.pmPos;
   const node = indexDocument(doc).nodes.get(block.pmPos);
   if (!node || !node.isTextblock) return block.pmPos;
@@ -191,14 +241,14 @@ export function lineToPos(map: SourceMap, doc: PmNode, line: number, insideClosi
   const spanLines = block.endLine - block.startLine + 1;
   if (node.type.spec.code) {
     const starts = codeLineStarts(node);
-    const offsetLine = codeLineOffset(block, node);
+    const offsetLine = codeLineOffset(map.info, block, node);
     const idx = line - block.startLine - offsetLine;
     if (offsetLine >= 0 && idx >= 0 && idx < starts.length) return start + starts[idx];
     if (insideClosingFence && offsetLine === 1 && idx === starts.length) return start + node.content.size;
     return block.pmPos;
   }
-  // Prose: approximate by the share of lines passed.
-  return start + Math.round(node.content.size * ((line - block.startLine) / spanLines));
+  // Prose: approximate by the share of lines passed, at a whole character.
+  return start + snapToCodePoint(node, Math.round(node.content.size * ((line - block.startLine) / spanLines)));
 }
 
 function blockAtPos(map: SourceMap, pos: number): BlockRange | null {
@@ -499,7 +549,7 @@ export function locateQuoteMatch(doc: PmNode, map: SourceMap, line: number, q: A
       const { pos, node } = entry;
       if (!charge(Math.max(1, node.content.size))) return false;
       const text = entry.text ??= node.textBetween(0, node.content.size, undefined, leafText);
-      const codeOffset = block && node.type.spec.code ? codeLineOffset(block, node) : -1;
+      const codeOffset = block && node.type.spec.code ? codeLineOffset(info, block, node) : -1;
       const aligned = block && !rowLike && ptr < block.to
         ? alignToSource(info.text, codeOffset === 1 ? info.lineStarts[block.startLine] ?? ptr : ptr, block.to, text, budget)
         : null;

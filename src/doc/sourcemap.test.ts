@@ -1,11 +1,12 @@
 import { beforeAll, describe, expect, test } from 'vitest';
-import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
 import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, renderedQuoteReader, renderedSelectionLines, trimRenderedSelection, type BlockRange } from './sourcemap';
+import { splitsPair } from './guard-protocol';
+import { parseChecked } from './guard-work';
 import { githubShape } from './renderer/github-shape';
-import { createDocParser } from './renderer/schema';
+import { createDocParser, type DocParser } from './renderer/schema';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
-let parse: (markdown: string) => PmNode;
+let parse: DocParser;
 
 beforeAll(async () => {
   parse = await createDocParser();
@@ -85,7 +86,8 @@ describe('buildSourceMap', () => {
         coarse.push(f);
         continue;
       }
-      expect(map.blocks.length, f).toBe(root.children.length);
+      // F-19: a link reference definition draws nothing, so it has no block.
+      expect(map.blocks.length, f).toBe(root.children.filter((c) => c.type !== 'definition').length);
       expect(map.blocks.length, f).toBe(doc.childCount);
       checkNoOverlap(map.blocks);
       walk(map.blocks, (b) => {
@@ -93,9 +95,9 @@ describe('buildSourceMap', () => {
         expect(b.startLine, f).toBeGreaterThanOrEqual(1);
       });
     }
-    // 20 and 26 (Keep a Changelog's version links) lose their link definitions in the editor (Milkdown drops them); 21 is
-    // CR-only. Any other coarse file is a regression.
-    expect(coarse).toEqual(['20-mixed-everything.md', '21-cr-only.md', '26-changelog-keepachangelog.md']);
+    // 21 is CR-only. Any other coarse file is a regression (F-19: 20 and 26, whose link definitions the editor drops,
+    // map block for block).
+    expect(coarse).toEqual(['21-cr-only.md']);
   });
 
   test('the kitchen sink without link definitions maps block for block (setext headings, nested quote, image, rules)', () => {
@@ -515,5 +517,110 @@ describe('Task 21: reading a selection in the rendered view', () => {
       const { doc, map } = build(corpusText(f));
       for (let pos = -1; pos <= doc.content.size + 1; pos++) expect(posToLine(map, pos), `${f} ${pos}`).toBe(posToLineLinear(map, pos));
     }
+  });
+});
+
+describe('final review: the source map', () => {
+  const lines = (blocks: BlockRange[] | undefined) => blocks?.map((b) => [b.startLine, b.endLine]);
+
+  test('F-19: link reference definitions draw nothing, and the blocks around them still map one for one', () => {
+    const text = '# Title\n\nSee [the guide][g] and [v1].\n\n[g]: https://example.com/guide\n\n- one\n- two\n\n[v1]: https://example.com/v1\n';
+    const { map, doc } = build(text);
+    expect(map.coarse).toBe(false);
+    expect(lines(map.blocks)).toEqual([[1, 1], [3, 3], [7, 8]]);
+    expect(map.blocks.map((b) => b.pmPos)).toEqual([0, doc.child(0).nodeSize, doc.child(0).nodeSize + doc.child(1).nodeSize]);
+    // A definition's line is treated like a blank line: the next block's start, or after the last block, its end.
+    expect(lineToPos(map, doc, 5)).toBe(map.blocks[2].pmPos);
+    expect(lineToPos(map, doc, 10)).toBe(doc.content.size);
+    const two = lineToPos(map, doc, 8)!;
+    expect(doc.textBetween(two, two + 4, '\n')).toContain('two');
+    expect(posToLine(map, two)).toBe(8);
+    const see = map.blocks[1].pmPos + 1;
+    expect(renderedSelectionLines(map, see, see + 3)).toEqual({ startLine: 3, endLine: 3 });
+  });
+
+  test('F-19: definitions inside a list item and a block quote keep their containers\' child ranges', () => {
+    const { map } = build('- a\n\n  [x]: https://example.com/x\n\n  b\n\n> q\n>\n> [y]: https://example.com/y\n>\n> r\n');
+    expect(map.coarse).toBe(false);
+    const [list, quote] = map.blocks;
+    expect(lines(list.children![0].children)).toEqual([[1, 1], [5, 5]]);
+    expect(lines(quote.children)).toEqual([[7, 7], [11, 11]]);
+  });
+
+  test('F-19: the kitchen sink and a Keep a Changelog file map block for block through the Worker\'s pipeline', () => {
+    for (const f of ['20-mixed-everything.md', '26-changelog-keepachangelog.md']) {
+      const r = parseChecked(parse, corpusText(f));
+      expect(r.ok, f).toBe(true);
+      if (r.ok) expect(r.map.coarse, f).toBe(false);
+    }
+    // 20 is 24 with two link definitions at its end: the same blocks on the same source. (In 24 the reference link has
+    // no definition, so it is drawn as its literal text and editor positions differ.)
+    const source = (blocks: BlockRange[]): unknown => blocks.map((b) => ({ from: b.from, to: b.to, startLine: b.startLine, endLine: b.endLine, children: b.children && source(b.children) }));
+    expect(source(build(corpusText('20-mixed-everything.md')).map.blocks)).toEqual(source(build(corpusText('24-mixed-everything-no-definitions.md')).map.blocks));
+  });
+
+  test('F-45: a blank line inside a list or block quote maps to the next child, or to the end of the container', () => {
+    const list = build('1. a\n\n   more\n\n2. b\n');
+    const [first, second] = list.map.blocks[0].children!;
+    expect(lineToPos(list.map, list.doc, 2)).toBe(first.children![1].pmPos);
+    expect(lineToPos(list.map, list.doc, 4)).toBe(second.pmPos);
+    // the line before a blank one ends where the next child starts, so a range over it is not empty
+    expect(lineToPos(list.map, list.doc, 4)!).toBeGreaterThan(lineToPos(list.map, list.doc, 3)!);
+    const quote = build('> a\n>\n> b\n>\n\nafter\n');
+    const q = quote.map.blocks[0];
+    expect(q.endLine).toBe(4);
+    expect(lineToPos(quote.map, quote.doc, 2)).toBe(q.children![1].pmPos);
+    expect(lineToPos(quote.map, quote.doc, 4)).toBe(q.pmPos + q.pmSize - 1);
+    expect(lineToPos(quote.map, quote.doc, 5)).toBe(quote.map.blocks[1].pmPos);
+  });
+
+  test.each([
+    ['at the top level', 'intro\n\n```ts\none\ntwo\nthree\n', 3],
+    ['at the top level, with blank lines at the end', '```\none\ntwo\nthree\n\n\n', 1],
+    ['inside a list', '- x\n\n  ```\n  one\n  two\n  three\n\nafter\n', 3],
+    ['inside a block quote', '> ~~~\n> one\n> two\n> three\n\nafter\n', 1],
+  ] as const)('F-46: the lines of a fenced code block with no closing fence %s map to their own code lines', (_name, text, fence) => {
+    const { map, doc } = build(text);
+    expect(map.coarse).toBe(false);
+    ['one', 'two', 'three'].forEach((word, i) => {
+      const pos = lineToPos(map, doc, fence + 1 + i)!;
+      expect(doc.resolve(pos).parent.type.name, word).toBe('code_block');
+      expect(doc.textBetween(pos, pos + word.length), word).toBe(word);
+    });
+  });
+
+  test('F-46: closed fences and indented code keep their line offsets', () => {
+    const { map, doc } = build('```\none\ntwo\n```\n\n    three\n    four\n    five\n');
+    for (const [line, word] of [[2, 'one'], [3, 'two'], [7, 'four'], [8, 'five']] as const) {
+      const pos = lineToPos(map, doc, line)!;
+      expect(doc.textBetween(pos, pos + word.length), word).toBe(word);
+    }
+    // a block's first line is the block's start
+    expect(lineToPos(map, doc, 6)).toBe(map.blocks[1].pmPos);
+  });
+
+  test('F-47: an estimated position inside a paragraph never splits a surrogate pair', () => {
+    const rocket = '\u{1F680}';
+    const one = build(`ab\n${rocket.repeat(10)}`);
+    const pos = lineToPos(one.map, one.doc, 2)!;
+    expect(splitsPair(one.doc.child(0).textContent, pos - 1)).toBe(false);
+    // every line of a hard-wrapped paragraph of emoji, whatever its odd or even prefix
+    const text = Array.from({ length: 30 }, (_, i) => `${'a'.repeat(i % 3)}${rocket.repeat(7 + (i % 5))}`).join('\n');
+    const { map, doc } = build(text);
+    const content = doc.child(0).textContent;
+    for (let line = 1; line <= 30; line++) expect(splitsPair(content, lineToPos(map, doc, line)! - 1), `line ${line}`).toBe(false);
+  });
+
+  test('F-48: a file starting with two byte-order marks maps every block to its own lines', () => {
+    const { map, info, doc } = build('\uFEFF\uFEFFa\n\nb\n\n```\ncode\n```\n');
+    expect(info.text.charCodeAt(0)).toBe(0xfeff);
+    expect(map.coarse).toBe(false);
+    expect(lines(map.blocks)).toEqual([[1, 1], [3, 3], [5, 7]]);
+    expect(map.blocks.map((b) => info.text.slice(b.from, b.to))).toEqual(['a', 'b', '```\ncode\n```']);
+    const b = map.blocks[1].pmPos + 1;
+    expect(renderedSelectionLines(map, b, b + 1)).toEqual({ startLine: 3, endLine: 3 });
+    const code = lineToPos(map, doc, 6)!;
+    expect(doc.textBetween(code, code + 4)).toBe('code');
+    expect(map.quoteRuns?.map((r) => info.text.slice(r.from, r.from + r.length))).toEqual(['a', 'b', 'code']);
   });
 });
