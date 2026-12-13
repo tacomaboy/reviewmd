@@ -392,7 +392,13 @@ describe('document commenting', () => {
     const shadow = host.querySelector('[data-role="source-view"]')!.shadowRoot!;
     await act(async () => { shadow.querySelector('.cm-earmark-gutter')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true })); });
     expect(field()).not.toBeNull();
+    // Posting hands focus back to the Source text, and CodeMirror draws its caret there 10 ms later. happy-dom fires
+    // selectionchange synchronously inside that update (browsers queue it), which throws, so give it no selection to
+    // write, as focusSource does. CI was slow enough to reach that timer before the test ended; wait for it here.
+    Object.defineProperty(shadow, 'getSelection', { value: () => null });
     await post('Whole line');
+    await act(() => new Promise<void>((resolve) => { setTimeout(resolve, 50); }));
+    expect(shadow.activeElement).toBe(sourceContent());
     expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { line: 1, quote: {
       exact: 'a'.repeat(999), prefix: '', suffix: '😀z\r\nsecond',
     } } });
