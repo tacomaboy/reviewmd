@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
 import { expect, test, type Cookie, type Locator, type Page } from '@playwright/test';
+import { gwError } from '../../shared/gateway/errors.ts';
 import type { OpRequest, OpResult } from '../../shared/gateway/types.ts';
 import { MOCK_VIEWER } from '../mock-github/app.ts';
 import { COMMENT_FILE, COMMENT_PR as BASE_PR, COMMENT_THREAD as BASE_THREAD, forProject, threadForProject } from '../mock-github/fixtures.ts';
@@ -165,6 +166,39 @@ test('a reply shows when it will post and appears on the submitted thread', asyn
   await expect(posted).toContainText('I will add an example to the checklist.');
   await deleteDraft(posted);
   await deleteDraft(draft);
+});
+
+// A panel opened low in a short window, with more in it than fits below its top (here the reviewer made the text box
+// taller, as dragging its corner does; notes and messages do the same), ends 0.5rem inside the window and scrolls, so
+// its buttons take a mouse click. Nothing is written to GitHub: the Worker's answer to the write is stood in for.
+test('a comment panel taller than the room below it ends inside a short window, and its buttons take a mouse click', async ({ page }) => {
+  const height = 520;
+  await page.setViewportSize({ width: 1000, height });
+  const writes: string[] = [];
+  await page.route(GATEWAY_URL, async (route) => {
+    const call = route.request().postDataJSON() as OpRequest;
+    if (call.op !== 'createPendingReview' && call.op !== 'addDraftThread') { await route.fallback(); return; }
+    writes.push(call.op);
+    await route.fulfill({ status: 429, json: { ok: false, error: gwError('write_cap', { retryAfterSec: 60 }), requestId: 'e2e' } });
+  });
+  const panel = await openComment(page, 'remaining details');
+  const field = panel.getByRole('combobox');
+  await field.fill('This should say which details.');
+  await field.evaluate((el) => { el.style.height = '30rem'; });  const inside = async () => {
+    const box = await panel.boundingBox();
+    if (!box) throw new Error('The comment panel is not drawn');
+    expect(box.y + box.height, 'the panel ends 0.5rem inside the window').toBeLessThanOrEqual(height - 8);
+  };
+  expect(await panel.evaluate((el) => el.getBoundingClientRect().top), 'opened low: its top is held at 18rem from the bottom').toBe(height - 18 * 16);
+  expect(await panel.evaluate((el) => el.scrollHeight), 'its content is taller than 18rem').toBeGreaterThan(18 * 16);
+  await inside();
+
+  await panel.getByRole('button', { name: 'Add to review', exact: true }).click();
+  await expect(panel.getByText(gwError('write_cap').message, { exact: true })).toBeVisible();
+  expect(writes).toEqual(['createPendingReview']);
+  await inside();
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(panel).toHaveCount(0);
 });
 
 test('the Source gutter opens the composer for its line and Cancel restores focus', async ({ page }) => {

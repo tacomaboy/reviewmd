@@ -50,11 +50,14 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
   top: clamp(0.5rem, var(--rmd-comment-top), calc(100% - 2.5rem));
   left: clamp(0.5rem, var(--rmd-comment-left), calc(100% - 12rem));
 }
+/* The panel is bounded from its own top, so however much it holds (notes, messages, a text box made taller) its bottom
+   stays 0.5rem inside the window and it scrolls: its buttons can always be clicked. */
 .rmd-comment-panel {
+  --rmd-comment-panel-top: clamp(0.5rem, var(--rmd-comment-top), max(0.5rem, calc(100% - 18rem)));
   width: min(24rem, calc(100% - 1rem));
-  top: clamp(0.5rem, var(--rmd-comment-top), max(0.5rem, calc(100% - 18rem)));
+  top: var(--rmd-comment-panel-top);
   left: clamp(0.5rem, var(--rmd-comment-left), calc(100% - 24.5rem));
-  max-height: calc(100% - 1rem);
+  max-height: calc(100% - var(--rmd-comment-panel-top) - 0.5rem);
   overflow: auto;
   padding: 0.75rem;
   background: var(--surface);

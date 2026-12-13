@@ -201,8 +201,8 @@ test('F-15: a comment added after new commits starts the review on them and is a
   expect(sent('addDraftThread'), 'nothing is added before the reviewer confirms').toHaveLength(0);
   expect(sent('createPendingReview').map((c) => c.vars)).toEqual([{ commitOid: HEAD_OID }, { commitOid: NEW_HEAD }]);
 
-  // The panel now holds two notes and can reach past the bottom of the window (reported to G3): the keyboard still sends.
-  await panel.getByRole('combobox').press('Control+Enter');
+  // The panel now holds two notes; it stays inside the window (and scrolls), so the button takes a mouse click.
+  await panel.getByRole('button', { name: 'Add to review', exact: true }).click();
   await expect(panel).toHaveCount(0);
   expect(sent('addDraftThread')).toHaveLength(1);
   expect(sent('addDraftThread')[0]!.vars).toMatchObject({ subjectType: 'FILE', path: LIVE_FILE });
