@@ -236,7 +236,7 @@ The sign-in page offers both modes, each with one plain sentence about who can s
 - To start a comment, select text and click **Comment**, or click the earmark gutter beside a line.
 - **Review-MD anchors its own comments to the exact text selected.** It writes a small hidden anchor (8.5) holding the quoted selection and its line.
   - **Selection inside one diff hunk:** posted as a normal GitHub line comment on those lines.
-  - **Selection anywhere else:** posted as a file-level comment, beginning with a visible quote of the selected text so github.com readers know what it refers to.
+  - **Selection anywhere else:** posted as a file-level comment, beginning with a visible quote of the selected text so github.com readers know what it refers to. The quote is a fenced code block inside a block quote, so the selected text shows exactly as written (no Markdown in it is drawn).
   - Review-MD places both kinds beside the exact phrase.
 - **Threads started on github.com** highlight their whole line range. For a one-line paragraph, that is the whole paragraph.
 - **Every line with a visible thread gets a yellow earmark.** Drafts get an outlined earmark, outdated threads a grey one. Earmarks carry an icon so color is not the only signal.
@@ -381,6 +381,7 @@ Two implementations share one operation catalog and one set of rules:
 | Review drafts | GitHub (the pending review) | GitHub |
 | Unsaved document edits | App-origin IndexedDB, keyed by GitHub user ID, PR, file and base head commit | Not described as encrypted. Cleared on sign-out, on account change and after 14 days |
 | Preferences, recent PRs | App-origin localStorage, keyed by user | Recent PRs cleared on sign-out |
+| Comment text being written and the review summary | App-origin sessionStorage (this tab only), `rmd:kept:<user>\|<PR>\|<slot>` | Text only (no login, token or GitHub response); dropped when sent or cancelled, cleared on sign-out |
 | Anything on the server | Nothing | — |
 
 Requests carrying duplicate cookie names are rejected.
@@ -457,7 +458,7 @@ The owner asked for security to be triple-checked. Script injection is the one a
    - `connect-src 'self' https://api.github.com`
    - `frame-src 'self'` plus the vault origin
    - `base-uri 'none'`, `object-src 'none'`, `form-action 'self'`, `frame-ancestors 'none'`
-   - Trusted Types with only the named policies `reviewmd-html`, `dompurify` and `ProseMirrorClipboard`: report-only during development, **enforced before public launch**
+   - Trusted Types with only the named policies `reviewmd-worker`, `reviewmd-inert`, `dompurify` and `ProseMirrorClipboard`: report-only during development, **enforced before public launch**
    - Plus `Referrer-Policy: no-referrer`, `nosniff`, `Cross-Origin-Opener-Policy: same-origin`, HSTS and a minimal `Permissions-Policy`. `Cross-Origin-Resource-Policy: same-origin` is set everywhere except the sandbox path.
    - A deploy check confirms the CSP is served on deep links.
 7. **Every `/api` request, reads included,** requires an exact `Origin` match, `Sec-Fetch-Site: same-origin` when the header is present, a custom `X-ReviewMD` header and, for writes, a JSON content type. No CORS headers are ever sent. Every Worker response sets its own security headers.
@@ -503,7 +504,7 @@ The owner asked for security to be triple-checked. Script injection is the one a
 
 ## 10. Spikes before feature work
 
-The owner will provide a test GitHub org and one machine account; GitHub allows one per person for automation. Across different test repos, the machine account plays the outside collaborator, the public non-member and the fork owner. Tokens for these accounts are stored as GitHub Actions secrets for a manually triggered contract-test workflow.
+The owner will provide a test GitHub org and one machine account; GitHub allows one per person for automation. Across different test repos, the machine account plays the outside collaborator, the public non-member and the fork owner. Tokens for these accounts are stored as GitHub Actions secrets for a contract-test workflow that runs by hand, weekly, and on pushes and pull requests to `main` (with a setting missing it fails a hand-started or scheduled run, and only warns on a push or pull request).
 
 | # | Question | What it decides |
 |---|---|---|
@@ -525,7 +526,7 @@ Test matrix for S3 to S5: token type (fine-grained, GitHub App user, classic) ×
   - the splice module, with fuzz and round-trip tests over the document corpus, including CRLF, BOM, tabs and hard-wrapped paragraphs;
   - line mapping, diff-hunk parsing, suggestion fences, anchor and proposal metadata (including the inconsistent and forged cases);
   - cookie sealing, gateway rules (PR binding, path rules, persisted operations, query-parameter and JSONP rejection), and vault message checks.
-- **Contract:** the spike suite against the test org, run on demand and before releases.
+- **Contract:** the spike suite against the test org, run by hand, weekly, on pushes and pull requests to `main`, and before releases. The mock GitHub the browser tests use refuses what GitHub refuses (a line comment off the diff, approving or requesting changes on your own pull request, requesting changes with no summary); the contract run confirms its wording.
 - **Browser (Playwright):** against a mocked GitHub:
   - sign-in in both modes, including passkey or passphrase unlock;
   - opening a PR, commenting inside and outside hunks, @mention autocomplete;
