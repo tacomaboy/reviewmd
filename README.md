@@ -92,7 +92,7 @@ You need a free Cloudflare account and Node 24 or newer.
 
 ## Browsers
 
-"Sign in with GitHub" uses ordinary secure cookies and is meant to work in every current browser, Safari included; the automated tests run it in Chromium and Firefox. **"Your own key" does not work in Safari yet**: Safari keeps a framed page's stored data apart from the same page opened on its own, so the app cannot see a key saved in the vault window. Use Chrome, Edge or Firefox for "Your own key", or use "Sign in with GitHub" in Safari.
+"Sign in with GitHub" uses ordinary secure cookies and is meant to work in every current browser, Safari included; the CI runs its automated tests in Chromium and Firefox. **"Your own key" does not work in Safari yet**: Safari keeps a framed page's stored data apart from the same page opened on its own, so the app cannot see a key saved in the vault window. Use Chrome, Edge or Firefox for "Your own key", or use "Sign in with GitHub" in Safari.
 
 ## Running the browser tests
 

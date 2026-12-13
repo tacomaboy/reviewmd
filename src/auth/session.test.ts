@@ -103,6 +103,23 @@ describe('sign out', () => {
     expect(localStorage.getItem('rmd:theme')).toBe('dark'); // device-level: survives sign-out
   });
 
+  test('clearing never throws when storage is denied (a localStorage getter that throws SecurityError)', () => {
+    const own = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() { throw new DOMException('The operation is insecure.', 'SecurityError'); },
+    });
+    try {
+      expect(() => clearUserData('gh:1')).not.toThrow();
+      expect(() => clearUserData('vault')).not.toThrow();
+    } finally {
+      if (own) Object.defineProperty(globalThis, 'localStorage', own);
+      else delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+    localStorage.setItem('rmd:theme', 'dark');
+    expect(localStorage.getItem('rmd:theme')).toBe('dark'); // storage is back for the other tests
+  });
+
   test('worker sign out POSTs the logout route with X-ReviewMD; everywhere uses its own route', async () => {
     const seen: Array<{ url: string; method?: string; h: Headers }> = [];
     const f = (async (u: string, init?: RequestInit) => { seen.push({ url: u, method: init?.method, h: new Headers(init?.headers) }); return new Response(null, { status: 204 }); }) as typeof fetch;

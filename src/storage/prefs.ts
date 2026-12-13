@@ -12,8 +12,9 @@ const MODE_KEY = 'rmd:mode';
 const DEFAULTS: Prefs = { showResolved: false };
 
 export function readJson(key: string, storage?: Storage): unknown {
-  const s = storage ?? localStorage;
   try {
+    // Inside the try: reading a denied `localStorage` throws.
+    const s = storage ?? localStorage;
     const raw = s.getItem(key);
     if (raw === null) return undefined;
     try {
@@ -65,8 +66,8 @@ export function clearPrefs(userKey: UserKey, storage?: Storage): void {
 
 /** Device-level: which way this browser signs in. */
 export function getMode(storage?: Storage): Mode | null {
-  const s = storage ?? localStorage;
   try {
+    const s = storage ?? localStorage;
     const v = s.getItem(MODE_KEY);
     if (v === 'worker' || v === 'vault') return v;
     if (v !== null) s.removeItem(MODE_KEY);

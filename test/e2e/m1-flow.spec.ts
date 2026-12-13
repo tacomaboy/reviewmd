@@ -12,19 +12,35 @@ import { RMD_listThreads } from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_GITHUB_ORIGIN } from '../mock-github/app.ts';
 import {
-  M1_EXTERNAL_IMAGE, M1_GUIDE, M1_IMAGE, M1_OUTSIDE_PHRASE, M1_PATCHED_PHRASE, M1_PR, M1_SPEC, M1_THREAD,
+  M1_EXTERNAL_IMAGE, M1_GUIDE, M1_IMAGE, M1_OUTSIDE_PHRASE, M1_PATCHED_PHRASE, M1_PR, M1_SPEC, m1Number, m1ThreadId,
 } from '../mock-github/fixtures.ts';
-import type { MockGitHub, RecordedRequest } from '../mock-github/handlers.ts';
+import type { MockGitHub, MockSubmittedReview, RecordedRequest } from '../mock-github/handlers.ts';
 import { expectNoReports, serveBuilt, signIn, watch, type Seen, type Served } from './built-app';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
 import { OWN_KEY, signInWithOwnKey } from './own-key';
 
 const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
 const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1' };
-const LIST_HASH = new RegExp(`#/${M1_PR.owner}/${M1_PR.repo}/pull/${M1_PR.number}$`);
-const SPEC_HASH = new RegExp(`#/${M1_PR.owner}/${M1_PR.repo}/pull/${M1_PR.number}\\?file=${encodeURIComponent(M1_SPEC).replace(/\./g, '\\.')}$`);
-const THREAD_CARD = `[data-review-card="${M1_THREAD}"]`;
 const DIAGRAM = '[data-node="mermaid"]';
+
+/**
+ * The copy of the M1 PR one run uses: one per browser project (and per repeat), so projects and repeats running at once,
+ * and retries, never share thread state in the shared mock. Chosen at test time, from the running project.
+ */
+type M1Target = { pr: PrRef; thread: string; listHash: RegExp; specHash: RegExp; threadCard: string };
+function m1Target(project: string, repeatEachIndex: number): M1Target {
+  const number = m1Number(project, repeatEachIndex);
+  const pr: PrRef = { ...M1_PR, number };
+  const thread = m1ThreadId(number);
+  const prefix = `#/${pr.owner}/${pr.repo}/pull/${pr.number}`;
+  return {
+    pr, thread,
+    listHash: new RegExp(`${prefix}$`),
+    specHash: new RegExp(`${prefix}\\?file=${encodeURIComponent(M1_SPEC).replace(/\./g, '\\.')}$`),
+    threadCard: `[data-review-card="${thread}"]`,
+  };
+}
+const samePr = (a: PrRef | undefined, b: PrRef) => a !== undefined && a.owner === b.owner && a.repo === b.repo && a.number === b.number;
 const BLOB = /^blob:[^\s,]+$/;
 const MUTATIONS: readonly OpName[] = ['createPendingReview', 'addDraftThread', 'replyToThread', 'resolveThread', 'unresolveThread', 'submitReview', 'discardReview'];
 
@@ -37,20 +53,22 @@ type MockThread = {
 /** What differs between the two sign-in modes. Everything else in the flow is shared. */
 type Mode = {
   title: string;
+  /** Starts each comment's text, so a run's comments are told apart. */
+  tagPrefix: string;
   /** How the PR link is pasted: the full address in one mode and the short form in the other, so both are covered. */
-  link: string;
+  link(pr: PrRef): string;
   /** Whether the app pages come from the built bundle under the production CSP (serveBuilt). */
   built: boolean;
   signIn(context: BrowserContext): Promise<{ page: Page; seen: Seen }>;
-  /** Puts the mock back to the fixture's state for this PR where it is shared across runs. */
-  reset(page: Page): Promise<void>;
+  /** Puts this run's PR back to the fixture's state where the mock is shared across runs. */
+  reset(page: Page, pr: PrRef): Promise<void>;
   /** Where the mock's request log stands now. */
   mark(page: Page): Promise<number>;
-  /** Successful mutations the mock answered since `mark`, by name. */
-  mutations(page: Page, since: number): Promise<OpName[]>;
-  /** Shared mock (mode 2): other specs write to it too, so counts are lower bounds; mode 1 has its own mock, so they are exact. */
-  exactCounts: boolean;
-  threads(page: Page): Promise<MockThread[]>;
+  /** Successful mutations the mock answered on this run's PR since `mark`, by name. Counts are exact in both modes. */
+  mutations(page: Page, since: number, pr: PrRef): Promise<OpName[]>;
+  threads(page: Page, pr: PrRef): Promise<MockThread[]>;
+  /** The reviews the mock recorded as submitted on this run's PR. */
+  reviews(page: Page, pr: PrRef): Promise<MockSubmittedReview[]>;
   signOut(context: BrowserContext, page: Page): Promise<void>;
   /** Why this mode cannot run in WebKit: `fixme` for a product gap, `skip` for a test-harness limit. */
   webkit: { kind: 'fixme' | 'skip'; reason: string };
@@ -66,6 +84,13 @@ async function api<N extends OpName>(page: Page, op: N, pr: PrRef, vars: OpReque
   return await response.json() as OpResult<N>;
 }
 
+/** The successful mutations in `log` that acted on `pr`, by name (other specs' and other runs' calls are left out). */
+function mutationsOn(log: RecordedRequest[], pr: PrRef): OpName[] {
+  return log
+    .filter((r) => r.status === 200 && r.op !== null && (MUTATIONS as readonly string[]).includes(r.op) && samePr(r.pr, pr))
+    .map((r) => r.op as OpName);
+}
+
 function ownKeyMode(): Mode {
   let mock: MockGitHub | null = null;
   const theMock = () => {
@@ -76,7 +101,8 @@ function ownKeyMode(): Mode {
     title: 'your own key',
     webkit: { kind: 'fixme', reason: "\"Your own key\" in WebKit: the vault frame's IndexedDB and BroadcastChannel are partitioned by the top-level origin, so it never sees the saved key (Task 25 R252)" },
     built: false,
-    link: `https://github.com/${M1_PR.owner}/${M1_PR.repo}/pull/${M1_PR.number}/files`,
+    tagPrefix: 'key',
+    link: (pr) => `https://github.com/${pr.owner}/${pr.repo}/pull/${pr.number}/files`,
     async signIn(context) {
       const watched: { seen?: Seen } = {};
       const signedIn = await signInWithOwnKey(context, { owner: M1_PR.owner, prepare: async (app) => { watched.seen = await watch(app); } });
@@ -86,18 +112,14 @@ function ownKeyMode(): Mode {
     },
     async reset() { /* a fresh in-process mock per run */ },
     async mark() { return theMock().requests.length; },
-    async mutations(_page, since) {
-      return theMock().requests.slice(since)
-        .filter((r) => r.status === 200 && r.op !== null && (MUTATIONS as readonly string[]).includes(r.op))
-        .map((r) => r.op as OpName);
-    },
-    exactCounts: true,
-    async threads() {
+    async mutations(_page, since, pr) { return mutationsOn(theMock().requests.slice(since), pr); },
+    async reviews(_page, pr) { return theMock().reviews(pr); },
+    async threads(_page, pr) {
       // The mock itself, asked the way the vault asks it (the stored query text, the key as the token).
       const res = await theMock().handle(new Request('https://api.github.com/graphql', {
         method: 'POST',
         headers: { authorization: `token ${OWN_KEY}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ query: RMD_listThreads, variables: { ...M1_PR, after: null } }),
+        body: JSON.stringify({ query: RMD_listThreads, variables: { ...pr, after: null } }),
       }));
       type Node = Omit<MockThread, 'comments'> & { comments: { nodes: MockThread['comments'] } };
       const body = await res.json() as { data: { repository: { pullRequest: { reviewThreads: { nodes: Node[] } } } } };
@@ -126,32 +148,30 @@ function githubMode(): Mode {
     title: 'Sign in with GitHub',
     webkit: { kind: 'skip', reason: 'WebKit sends no Secure cookies over http://localhost (Task 25 R253)' },
     built: true,
-    link: `${M1_PR.owner}/${M1_PR.repo}#${M1_PR.number}`,
+    tagPrefix: 'gh',
+    link: (pr) => `${pr.owner}/${pr.repo}#${pr.number}`,
     async signIn(context) {
       const page = await context.newPage();
       const seen = await watch(page);
       await signIn(page); // also checks the reloaded page carries the production policy
       return { page, seen };
     },
-    async reset(page) {
-      // The shared mock outlives a failed run: leave no pending review, and the thread open, before the flow starts.
-      const pending = await api(page, 'getPendingReview', M1_PR, {});
-      if (!pending.ok) throw new Error('Could not read the pending review');
-      if (pending.data) expect(await api(page, 'discardReview', M1_PR, { reviewId: pending.data.reviewId })).toMatchObject({ ok: true });
-      expect(await api(page, 'unresolveThread', M1_PR, { threadId: M1_THREAD })).toMatchObject({ ok: true });
+    async reset(page, pr) {
+      // The shared mock outlives a run (a retry, or a second run in one invocation): put this run's PR back to the
+      // fixture (threads, comments, reviews), leaving the request log that other specs read alone.
+      const res = await page.request.delete(`${MOCK_GITHUB_ORIGIN}/__pr`, { data: pr });
+      expect(res.status(), 'the mock put the pull request back').toBe(200);
     },
     async mark(page) { return (await requestLog(page)).length; },
-    async mutations(page, since) {
-      return (await requestLog(page)).slice(since)
-        .filter((r) => r.status === 200 && r.op !== null && (MUTATIONS as readonly string[]).includes(r.op))
-        .map((r) => r.op as OpName);
+    async mutations(page, since, pr) { return mutationsOn((await requestLog(page)).slice(since), pr); },
+    async reviews(page, pr) {
+      return await (await page.request.post(`${MOCK_GITHUB_ORIGIN}/__reviews`, { data: pr })).json() as MockSubmittedReview[];
     },
-    exactCounts: false,
-    async threads(page) {
+    async threads(page, pr) {
       const threads: MockThread[] = [];
       let after: string | null = null;
       do {
-        const r: OpResult<'listThreads'> = await api(page, 'listThreads', M1_PR, { after });
+        const r: OpResult<'listThreads'> = await api(page, 'listThreads', pr, { after });
         if (!r.ok) throw new Error(`Could not list the threads: ${JSON.stringify(r.error)}`);
         for (const t of r.data.threads) {
           threads.push({
@@ -216,11 +236,18 @@ async function expectNoSeriousAxe(page: Page, state: string): Promise<void> {
 }
 
 /**
- * R242, run in the page on the document body. Colors come from computed styles; a translucent background is composited
- * over whatever is behind it, up to the first opaque ancestor (white if none is). Text on a highlight needs 4.5:1;
- * earmarks, the active highlight's underline and the active card's outline need 3:1 against what is next to them.
+ * R242, run in the page on the document body, or on the Source view's host (its editor is in a shadow root). Colors come
+ * from computed styles; a translucent background is composited over whatever is behind it, up to the first opaque
+ * ancestor, crossing shadow roots (white if none is). Text on a highlight needs 4.5:1; earmarks, the active highlight's
+ * underline and the active card's outline need 3:1 against what is next to them. An earmark is measured against what is
+ * painted under its middle (in the rendered view it sits in the gutter, `position: absolute`, outside its paragraph).
  */
-function measureContrast(body: Element): { highlights: number; earmarks: number; outlines: number; failures: string[] } {
+function measureContrast(root: Element): { highlights: number; threads: string[]; earmarks: number; outlines: number; failures: string[] } {
+  const scope: ParentNode = root.shadowRoot ?? root;
+  const up = (el: Element): Element | null => {
+    const parent = el.parentNode;
+    return el.parentElement ?? (parent instanceof ShadowRoot ? parent.host : null);
+  };
   type Rgba = [number, number, number, number];
   const parse = (css: string): Rgba => {
     const m = /rgba?\(([^)]*)\)/.exec(css);
@@ -235,7 +262,7 @@ function measureContrast(body: Element): { highlights: number; earmarks: number;
   /** What is painted behind `el`'s content, its own background included. */
   const backdrop = (el: Element | null): Rgba => {
     const layers: Rgba[] = [];
-    for (let at = el; at; at = at.parentElement) {
+    for (let at = el; at; at = up(at)) {
       const c = parse(getComputedStyle(at).backgroundColor);
       if (c[3] > 0) layers.push(c);
       if (c[3] >= 1) break;
@@ -258,8 +285,16 @@ function measureContrast(body: Element): { highlights: number; earmarks: number;
     if (r < min) failures.push(`${what}: ${r.toFixed(2)}:1 (needs ${min}:1)`);
   };
 
+  /** What is painted under the middle of `el`, not counting `el` itself or what it holds. */
+  const behind = (el: Element): Rgba => {
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    const r = el.getBoundingClientRect();
+    const hits = (el.getRootNode() as Document | ShadowRoot).elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return backdrop(hits.find((hit) => hit !== el && !el.contains(hit)) ?? up(el));
+  };
+
   // Text on each highlight: the highlight itself and every element inside it that holds text.
-  const highlights = [...body.querySelectorAll('.rmd-hl')];
+  const highlights = [...scope.querySelectorAll('.rmd-hl')];
   for (const hl of highlights) {
     const holders = [hl, ...hl.querySelectorAll('*')].filter((el) => [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.trim()));
     for (const el of holders) {
@@ -267,14 +302,15 @@ function measureContrast(body: Element): { highlights: number; earmarks: number;
       check(`text on the highlight of ${hl.getAttribute('data-thread') ?? '?'} ("${(el.textContent ?? '').trim().slice(0, 30)}")`, fg, backdrop(el), 4.5);
     }
   }
-  // Earmarks against the page behind them.
-  const earmarks = [...body.querySelectorAll('.rmd-earmark')];
+  // Earmarks against what is actually behind them.
+  const earmarks = [...scope.querySelectorAll('.rmd-earmark')];
   for (const mark of earmarks) {
-    check(`earmark ${mark.className}`, over(parse(getComputedStyle(mark).color), backdrop(mark.parentElement)), backdrop(mark.parentElement), 3);
+    const bg = behind(mark);
+    check(`earmark ${mark.className}`, over(parse(getComputedStyle(mark).color), bg), bg, 3);
   }
   // The active highlight's underline (an inset box-shadow) against the highlight, and the active card's outline against the margin.
   let outlines = 0;
-  for (const hl of body.querySelectorAll('.rmd-hl-active')) {
+  for (const hl of scope.querySelectorAll('.rmd-hl-active')) {
     const shadow = getComputedStyle(hl).boxShadow;
     if (shadow === 'none') continue;
     outlines++;
@@ -284,7 +320,8 @@ function measureContrast(body: Element): { highlights: number; earmarks: number;
     outlines++;
     check(`active card outline ${card.getAttribute('data-review-card') ?? ''}`, over(parse(getComputedStyle(card).borderTopColor), backdrop(card.parentElement)), backdrop(card.parentElement), 3);
   }
-  return { highlights: new Set(highlights.map((h) => h.getAttribute('data-thread'))).size, earmarks: earmarks.length, outlines, failures };
+  const threads = [...new Set(highlights.map((h) => h.getAttribute('data-thread') ?? ''))].filter(Boolean);
+  return { highlights: threads.length, threads, earmarks: earmarks.length, outlines, failures };
 }
 
 /** One step of the keyboard walk. `id` is 0 when the document itself has focus. */
@@ -346,7 +383,7 @@ function flow(makeMode: () => Mode): void {
     else test.skip(({ browserName }) => browserName === 'webkit', mode.webkit.reason);
 
     // Unique per run (a retry starts a new worker, so a new tag), so nothing matches comments a failed run left behind.
-    const tag = `${mode.link.startsWith('https:') ? 'key' : 'gh'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const tag = `${mode.tagPrefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const inside = `Inside the change ${tag}`;
     const outside = `Outside the change ${tag}`;
     const reply = `Reply ${tag}`;
@@ -356,6 +393,8 @@ function flow(makeMode: () => Mode): void {
     let served: Served | null = null;
     let seen: Seen;
     let since = 0;
+    /** This run's copy of the M1 PR, set in beforeAll from the running project. */
+    let t: M1Target;
 
     const nothingBlocked = async () => {
       if (served) await expectNoReports(page, served);
@@ -364,17 +403,16 @@ function flow(makeMode: () => Mode): void {
       expect(seen.console).toEqual([]);
     };
     const expectMutations = async (expected: Partial<Record<OpName, number>>) => {
+      // Exact in both modes: only this run's PR is counted, and the PR is put back to the fixture before the flow.
       await expect.poll(async () => {
-        const counts = countOps(await mode.mutations(page, since));
-        return Object.entries(expected).every(([op, n]) => {
-          const got = counts[op as OpName] ?? 0;
-          return mode.exactCounts ? got === n : got >= n!;
-        }) ? 'ok' : JSON.stringify(counts);
+        const counts = countOps(await mode.mutations(page, since, t.pr));
+        return Object.entries(expected).every(([op, n]) => (counts[op as OpName] ?? 0) === n) ? 'ok' : JSON.stringify(counts);
       }).toBe('ok');
     };
     const docBody = () => page.locator('[data-role="doc-body"]');
 
-    test.beforeAll(async ({ browser }) => {
+    test.beforeAll(async ({ browser }, testInfo) => {
+      t = m1Target(testInfo.project.name, testInfo.repeatEachIndex);
       context = await browser.newContext({ baseURL: E2E_APP_ORIGIN, colorScheme: 'light' });
       if (mode.built) served = await serveBuilt(context);
     });
@@ -383,12 +421,12 @@ function flow(makeMode: () => Mode): void {
 
     test('1. sign in and paste the pull request link', async () => {
       ({ page, seen } = await mode.signIn(context));
-      await mode.reset(page);
+      await mode.reset(page, t.pr);
       since = await mode.mark(page);
 
-      await page.getByLabel('Paste a pull request link').fill(mode.link);
+      await page.getByLabel('Paste a pull request link').fill(mode.link(t.pr));
       await page.getByRole('button', { name: 'Open' }).click();
-      await expect(page).toHaveURL(LIST_HASH);
+      await expect(page).toHaveURL(t.listHash);
       await expect(page.getByRole('heading', { level: 1 })).toContainText('Describe the review flow');
       const row = (path: string) => page.locator('li', { hasText: path });
       await expect(row(M1_GUIDE)).toContainText('No comments');
@@ -405,7 +443,7 @@ function flow(makeMode: () => Mode): void {
 
       await page.getByRole('link', { name: 'Back to the file list' }).click();
       await page.locator('li', { hasText: M1_SPEC }).getByRole('link').click();
-      await expect(page).toHaveURL(SPEC_HASH);
+      await expect(page).toHaveURL(t.specHash);
       await expect(page.locator('[data-role="open-file"] h2')).toHaveText(M1_SPEC);
       await expect(docBody().getByText('Reviewers sign off at the end.')).toBeVisible({ timeout: 30_000 });
 
@@ -429,7 +467,7 @@ function flow(makeMode: () => Mode): void {
       await expect(external.locator('img')).toHaveCount(0);
 
       // The open thread is in the margin.
-      await expect(page.locator(THREAD_CARD)).toContainText('Should the sign-off name a person?');
+      await expect(page.locator(t.threadCard)).toContainText('Should the sign-off name a person?');
       await nothingBlocked();
     });
 
@@ -449,7 +487,7 @@ function flow(makeMode: () => Mode): void {
       await expect(outsideCard.getByText('Draft', { exact: true })).toBeVisible();
 
       // A reply on the open thread, with an @mention picked from the suggestions.
-      const card = page.locator(THREAD_CARD);
+      const card = page.locator(t.threadCard);
       await card.getByRole('button', { name: 'Reply', exact: true }).click();
       const composer = card.locator('.rmd-composer');
       await expect(composer.getByText('Your reply will be sent with your review', { exact: true })).toBeVisible();
@@ -464,21 +502,21 @@ function flow(makeMode: () => Mode): void {
 
       // The mock received all three, as drafts of one pending review.
       await expectMutations({ createPendingReview: 1, addDraftThread: 2, replyToThread: 1 });
-      const threads = await mode.threads(page);
-      const withBody = (text: string) => threads.find((t) => t.comments.some((c) => c.body.includes(text)));
+      const threads = await mode.threads(page, t.pr);
+      const withBody = (text: string) => threads.find((th) => th.comments.some((c) => c.body.includes(text)));
       const line = withBody(inside);
       expect(line).toMatchObject({ path: M1_SPEC, subjectType: 'LINE', line: 5 });
       expect(line!.comments.every((c) => c.state === 'PENDING')).toBe(true);
       const file = withBody(outside);
       expect(file).toMatchObject({ path: M1_SPEC, subjectType: 'FILE', line: null });
       expect(file!.comments[0]!.body.startsWith(`> ${M1_OUTSIDE_PHRASE}\n\n`), 'the file comment starts with the selected quote').toBe(true);
-      const replied = threads.find((t) => t.id === M1_THREAD);
+      const replied = threads.find((th) => th.id === t.thread);
       expect(replied?.comments.find((c) => c.body.includes(reply))).toMatchObject({ state: 'PENDING' });
       expect(replied?.comments.find((c) => c.body.includes(reply))?.body).toContain('@reviewer-a');
     });
 
     test('4. resolve and unresolve, and toggle Show resolved', async () => {
-      const card = page.locator(THREAD_CARD);
+      const card = page.locator(t.threadCard);
       const showResolved = page.getByLabel('Show resolved');
       await showResolved.check();
 
@@ -499,7 +537,58 @@ function flow(makeMode: () => Mode): void {
       await expect(card.getByRole('button', { name: 'Resolve', exact: true })).toBeVisible();
 
       await expectMutations({ resolveThread: 2, unresolveThread: 2 });
-      expect((await mode.threads(page)).find((t) => t.id === M1_THREAD)?.isResolved).toBe(false);
+      expect((await mode.threads(page, t.pr)).find((th) => th.id === t.thread)?.isResolved).toBe(false);
+    });
+
+    // R242 for the pending drafts: before step 5 submits them, their highlights, earmarks and outlines are measured in
+    // both themes, in the rendered document and in the Source view.
+    const pickTheme = async (value: 'light' | 'dark' | 'system') => {
+      await page.getByLabel('Theme').selectOption(value);
+    };
+    const expectShown = async (theme: 'light' | 'dark') => {
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('body')).toHaveCSS('background-color', theme === 'dark' ? 'rgb(13, 17, 23)' : 'rgb(255, 255, 255)');
+    };
+    /** Measures contrast in both themes, rendered and Source; `minThreads` distinct highlighted threads, `drafts` of them not the open thread. */
+    const expectContrast = async (what: string, o: { minThreads: number; minOthers: number; activeCard: Locator }) => {
+      const header = o.activeCard.locator('.rmd-thread-header');
+      await header.click();
+      await expect(header).toHaveAttribute('aria-current', 'true');
+      const source = page.locator('[data-role="source-view"]');
+      for (const theme of ['light', 'dark'] as const) {
+        await pickTheme(theme);
+        await expectShown(theme);
+        await expect(docBody().locator('.rmd-hl-active').first()).toBeVisible();
+        const found = await docBody().evaluate(measureContrast);
+        expect(found.highlights, `${what}, ${theme}: highlighted threads measured`).toBeGreaterThanOrEqual(o.minThreads);
+        expect(found.threads.filter((id) => id !== t.thread).length, `${what}, ${theme}: highlights other than the open thread`).toBeGreaterThanOrEqual(o.minOthers);
+        expect(found.earmarks, `${what}, ${theme}: earmarks measured`).toBeGreaterThanOrEqual(1);
+        expect(found.outlines, `${what}, ${theme}: outlines measured`).toBeGreaterThanOrEqual(2);
+        expect(found.failures, `${what}, ${theme}: contrast below the minimum`).toEqual([]);
+
+        // The same highlights in the Source view (rmd-hl and rmd-hl-active in SourceView.tsx), then back.
+        await page.getByRole('button', { name: 'Source', exact: true }).click();
+        await expect(source.locator('.cm-content')).toBeVisible();
+        await expect(source.locator('.rmd-hl').first()).toBeVisible();
+        const inSource = await source.evaluate(measureContrast);
+        expect(inSource.highlights, `${what}, ${theme}, Source: highlighted threads measured`).toBeGreaterThanOrEqual(o.minThreads);
+        expect(inSource.threads.filter((id) => id !== t.thread).length, `${what}, ${theme}, Source: highlights other than the open thread`).toBeGreaterThanOrEqual(o.minOthers);
+        expect(inSource.earmarks, `${what}, ${theme}, Source: earmarks measured`).toBeGreaterThanOrEqual(1);
+        expect(inSource.outlines, `${what}, ${theme}, Source: outlines measured`).toBeGreaterThanOrEqual(2);
+        expect(inSource.failures, `${what}, ${theme}, Source: contrast below the minimum`).toEqual([]);
+        await page.getByRole('button', { name: 'Rendered', exact: true }).click();
+        await expect(docBody().getByText('Reviewers sign off at the end.')).toBeVisible();
+      }
+      await pickTheme('light');
+      await expectShown('light');
+    };
+
+    test('4b. the pending drafts\' highlights, earmarks and outlines have enough contrast in both themes (R242)', async () => {
+      // The line draft is the active thread: its highlight carries the underline and its card the outline.
+      await expectContrast('pending drafts', {
+        minThreads: 2, minOthers: 1, activeCard: page.locator('[data-review-card]', { hasText: inside }),
+      });
+      await expectMutations({ submitReview: 0 }); // nothing was submitted here
     });
 
     test('5. Approve with the acknowledgement for files not reviewed here', async () => {
@@ -532,9 +621,12 @@ function flow(makeMode: () => Mode): void {
 
       // The mock submitted the review: nothing is pending, and the drafts and the reply are now submitted comments.
       await expectMutations({ submitReview: 1 });
-      const threads = await mode.threads(page);
+      // It was submitted as an approval, not as a plain comment (the success message is the same for both).
+      await expect.poll(() => mode.reviews(page, t.pr), { message: 'the mock recorded one APPROVE review on this PR' })
+        .toEqual([{ id: expect.any(String), event: 'APPROVE', state: 'APPROVED' }]);
+      const threads = await mode.threads(page, t.pr);
       for (const text of [inside, outside, reply]) {
-        const comment = threads.flatMap((t) => t.comments).find((c) => c.body.includes(text));
+        const comment = threads.flatMap((th) => th.comments).find((c) => c.body.includes(text));
         expect(comment?.state, text).toBe('SUBMITTED');
       }
       // A fresh load shows them as posted comments, not drafts.
@@ -545,7 +637,7 @@ function flow(makeMode: () => Mode): void {
         await expect(card).toBeVisible();
         await expect(card.getByText('Draft', { exact: true })).toHaveCount(0);
       }
-      await expect(page.locator(THREAD_CARD)).toContainText(`${reply} @reviewer-a`);
+      await expect(page.locator(t.threadCard)).toContainText(`${reply} @reviewer-a`);
       await expect(opener).toHaveText('Submit review');
       await nothingBlocked();
     });
@@ -553,16 +645,9 @@ function flow(makeMode: () => Mode): void {
     // Part A2. The accessibility checks (step 7) run before the theme step (6) so that a failure in one does not hide the
     // other's result in this serial suite; both still run before sign-out. State here: signed in, spec.md open after a
     // reload, the review submitted (the two drafts and the reply are now posted comments), nothing pending.
-    const pickTheme = async (value: 'light' | 'dark' | 'system') => {
-      await page.getByLabel('Theme').selectOption(value);
-    };
-    const expectShown = async (theme: 'light' | 'dark') => {
-      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
-      await expect(page.locator('body')).toHaveCSS('background-color', theme === 'dark' ? 'rgb(13, 17, 23)' : 'rgb(255, 255, 255)');
-    };
 
     test('7a. axe finds no serious or critical problem, in light and dark (R241)', async () => {
-      const card = page.locator(THREAD_CARD);
+      const card = page.locator(t.threadCard);
       const opener = page.locator('.rmd-submit > button').first();
       const dialog = page.getByRole('dialog', { name: 'Submit review' });
       for (const theme of ['light', 'dark'] as const) {
@@ -592,21 +677,9 @@ function flow(makeMode: () => Mode): void {
     });
 
     test('7b. highlights, earmarks and outlines have enough contrast in both themes (R242)', async () => {
-      // An active thread draws the underline on its highlight and the outline on its card.
-      const header = page.locator(THREAD_CARD).locator('.rmd-thread-header');
-      await header.click();
-      await expect(header).toHaveAttribute('aria-current', 'true');
-      for (const theme of ['light', 'dark'] as const) {
-        await pickTheme(theme);
-        await expectShown(theme);
-        await expect(docBody().locator('.rmd-hl-active').first()).toBeVisible();
-        const found = await docBody().evaluate(measureContrast);
-        // The open thread's line, the posted line comment's line, and the file comment's quote.
-        expect(found.highlights, `${theme}: highlights measured`).toBeGreaterThanOrEqual(2);
-        expect(found.earmarks, `${theme}: earmarks measured`).toBeGreaterThanOrEqual(1);
-        expect(found.outlines, `${theme}: outlines measured`).toBeGreaterThanOrEqual(2);
-        expect(found.failures, `${theme}: contrast below the minimum`).toEqual([]);
-      }
+      // The open thread is active: the underline on its highlight and the outline on its card. Highlights: the open
+      // thread's line, the posted line comment's line, and the file comment's quote.
+      await expectContrast('posted comments', { minThreads: 2, minOthers: 1, activeCard: page.locator(t.threadCard) });
     });
 
     test('7c. every control is reached by Tab, focus stays visible, and Shift+Tab goes back (R243)', async () => {
@@ -656,33 +729,55 @@ function flow(makeMode: () => Mode): void {
       expect(back, 'Shift+Tab returned to the previous element').toMatchObject({ id: before.id });
     });
 
-    test('6. theme: light, dark, then match my device, with the diagram drawn again each time (R244)', async () => {
+    test('6. theme: dark, light, then match my device, with the diagram drawn again each time (R244)', async () => {
       const diagram = docBody().locator(DIAGRAM);
       const host = diagram.locator('[data-role="mermaid-host"]');
-      const drawnIn = async (theme: 'light' | 'dark') => {
+      const FRAMES = '[data-role="doc-body"] [data-node="mermaid"] [data-role="mermaid-host"] iframe';
+      // Every switch below changes the effective theme, and before each one the diagram's current frame is remembered
+      // (in a page-side WeakSet, so the DOM ProseMirror observes is untouched). Afterwards only a frame that was not there
+      // before, on a host marked drawn in the new theme, counts: old state cannot pass.
+      const markOld = async () => {
+        await diagram.scrollIntoViewIfNeeded();
+        const old = await page.evaluate((selector) => {
+          const frames = [...document.querySelectorAll(selector)];
+          (window as unknown as { __rmdOldFrames: WeakSet<Element> }).__rmdOldFrames = new WeakSet(frames);
+          return frames.length;
+        }, FRAMES);
+        expect(old, 'a drawn frame to replace').toBe(1);
+      };
+      const drawnAgainIn = async (theme: 'light' | 'dark') => {
         await diagram.scrollIntoViewIfNeeded();
         // `data-drawn-theme` is set on the host only when a draw in that theme finishes (src/mermaid/frame-manager.ts).
-        await expect(host, `the diagram is drawn again in ${theme}`).toHaveAttribute('data-drawn-theme', theme, { timeout: 15_000 });
+        await expect.poll(() => page.evaluate((selector) => {
+          const old = (window as unknown as { __rmdOldFrames: WeakSet<Element> }).__rmdOldFrames;
+          return [...document.querySelectorAll(selector)].map((frame) => ({
+            fresh: !old.has(frame),
+            drawn: frame.closest('[data-role="mermaid-host"]')?.getAttribute('data-drawn-theme') ?? null,
+          }));
+        }, FRAMES), { message: `the diagram is drawn again, in a new frame, in ${theme}`, timeout: 15_000 }).toEqual([{ fresh: true, drawn: theme }]);
         await expect(host.locator('iframe')).toHaveCount(1);
         await expect(diagram.frameLocator('iframe').locator('svg')).toBeVisible({ timeout: 15_000 });
         await expect(diagram.locator('[data-role="mermaid-fallback"]')).toHaveCount(0);
       };
+      const switchTo = async (pick: () => Promise<void>, theme: 'light' | 'dark') => {
+        await markOld();
+        await pick();
+        await expectShown(theme);
+        await drawnAgainIn(theme);
+      };
 
-      await pickTheme('light');
+      // 7c left the page light, with the diagram drawn light.
       await expectShown('light');
-      await drawnIn('light');
+      await expect(host).toHaveAttribute('data-drawn-theme', 'light', { timeout: 15_000 });
+      await switchTo(() => pickTheme('dark'), 'dark');
+      await switchTo(() => pickTheme('light'), 'light');
 
-      await pickTheme('dark');
-      await expectShown('dark');
-      await drawnIn('dark');
-
-      await pickTheme('system');
+      // Match my device: the device says the opposite of the page first (no change while the page is set to light),
+      // then the choice follows it, then the device flips back.
       await page.emulateMedia({ colorScheme: 'dark' });
-      await expectShown('dark');
-      await drawnIn('dark');
-      await page.emulateMedia({ colorScheme: 'light' });
       await expectShown('light');
-      await drawnIn('light');
+      await switchTo(() => pickTheme('system'), 'dark');
+      await switchTo(() => page.emulateMedia({ colorScheme: 'light' }), 'light');
       await expect(page.getByLabel('Theme')).toHaveValue('system');
     });
 

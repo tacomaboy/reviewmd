@@ -6,13 +6,29 @@ import { BASE_OID, CAMO_IMAGE, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_PR, IMA
 import { MOCK_APP, MOCK_VIEWER } from './app.ts';
 import { XSS_REPO } from './xss-corpus.ts';
 
-export type RecordedRequest = { method: string; path: string; op: string | null; status: number };
+/** A fixture PR by its address. Test-only memory: never logged. */
+export type MockPrKey = { owner: string; repo: string; number: number };
+/** A review the mock submitted: which review, and the state its event gave it. No body is kept. */
+export type MockSubmittedReview = { id: string; event: string; state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' };
+
+export type RecordedRequest = {
+  method: string; path: string; op: string | null; status: number;
+  /**
+   * The one PR the request read or changed, when there is one: from the REST path (`/pulls/<n>/files`), or from the
+   * GraphQL variables, or the PR a mutation's id (review, thread, comment) belongs to. Absent for repository-level calls.
+   */
+  pr?: MockPrKey;
+};
 
 export type MockGitHub = {
   handle(req: Request): Promise<Response>;
   /** Every request seen, in order. Tokens, bodies and query strings are not kept. */
   requests: RecordedRequest[];
   reset(): void;
+  /** The reviews submitted on one PR since the mock started (or since `restorePr`), oldest first. */
+  reviews(pr: MockPrKey): MockSubmittedReview[];
+  /** Puts one fixture PR's threads, comments, pending review and submitted reviews back to the fixture state. */
+  restorePr(pr: MockPrKey): boolean;
 };
 
 const PAGE_SIZE = 100;
@@ -48,6 +64,8 @@ const toBase64 = (text: string) => {
   return btoa(bin);
 };
 
+/** What one request is recorded as, besides its method, path and status. */
+type Note = { op: string | null; pr?: MockPrKey };
 type Rec = Record<string, unknown>;
 const isRec = (x: unknown): x is Rec => typeof x === 'object' && x !== null && !Array.isArray(x);
 type HeadMove = { fromOid: string; headOid: string; commits: unknown[]; files: unknown[] };
@@ -59,6 +77,7 @@ export function createMockGitHub(): MockGitHub {
   const prs: FixturePr[] = fixturePrs();
   const requests: RecordedRequest[] = [];
   const movedHeads = new Map<FixturePr, HeadMove>();
+  const submitted = new Map<FixturePr, MockSubmittedReview[]>();
   const codes = new Map<string, { challenge: string; redirectUri: string }>();
   const refreshTokens = new Set<string>();
   const revoked = new Set<string>();
@@ -93,7 +112,12 @@ export function createMockGitHub(): MockGitHub {
   const allThreads = () => prs.flatMap((p) => p.threads.map((t) => ({ p, t })));
   const allComments = () => allThreads().flatMap(({ p, t }) => t.comments.map((c) => ({ p, t, c })));
 
-  async function handleGql(op: string, v: Rec, token: string): Promise<GqlResult> {
+  async function handleGql(op: string, v: Rec, token: string, note: Note): Promise<GqlResult> {
+    /** Records which PR this request acted on (RecordedRequest.pr). */
+    const touch = <T extends FixturePr | undefined>(p: T): T => {
+      if (p) note.pr = { owner: p.owner, repo: p.repo, number: p.number };
+      return p;
+    };
     switch (op) {
       case 'RmdGetViewer': return { data: { viewer: { login: MOCK_VIEWER.login, databaseId: MOCK_VIEWER.id, avatarUrl: MOCK_VIEWER.avatarUrl } } };
       case 'RmdSearchMentionable': {
@@ -125,7 +149,7 @@ export function createMockGitHub(): MockGitHub {
         return { data: { repository: { object: entries.size ? { __typename: 'Tree', entries: [...entries.values()] } : null } } };
       }
       case 'RmdNode': {
-        const p = findPr(v['owner'], v['repo'], v['number']);
+        const p = touch(findPr(v['owner'], v['repo'], v['number']));
         const id = String(v['id']);
         let node: Rec | null = null;
         if (p) {
@@ -138,14 +162,14 @@ export function createMockGitHub(): MockGitHub {
         return { data: { repository: { pullRequest: p ? { id: prId(p) } : null }, node } };
       }
       case 'RmdCreatePendingReview': {
-        const p = prs.find((x) => prId(x) === v['prId']);
+        const p = touch(prs.find((x) => prId(x) === v['prId']));
         if (!p) return gqlNotFound('PullRequest');
         if (p.pendingReview) return gqlUnprocessable('User can only have one pending review per pull request');
         p.pendingReview = { id: nextId('PRR'), commitOid: String(v['commitOid']) };
         return { data: { addPullRequestReview: { pullRequestReview: { id: p.pendingReview.id } } } };
       }
       case 'RmdAddDraftThread': {
-        const p = prs.find((x) => x.pendingReview?.id === v['reviewId']);
+        const p = touch(prs.find((x) => x.pendingReview?.id === v['reviewId']));
         if (!p) return gqlNotFound('PullRequestReview');
         const at = new Date().toISOString();
         const body = String(v['body']);
@@ -167,6 +191,7 @@ export function createMockGitHub(): MockGitHub {
       case 'RmdReplyToThread': {
         const hit = allThreads().find(({ t }) => t.id === v['threadId']);
         if (!hit) return gqlNotFound('PullRequestReviewThread');
+        touch(hit.p);
         const at = new Date().toISOString();
         const body = String(v['body']);
         const c: FixtureComment = {
@@ -179,6 +204,7 @@ export function createMockGitHub(): MockGitHub {
       case 'RmdUpdateDraft': {
         const hit = allComments().find(({ c }) => c.id === v['commentId']);
         if (!hit || hit.c.state !== 'PENDING') return gqlNotFound('PullRequestReviewComment');
+        touch(hit.p);
         hit.c.body = String(v['body']);
         hit.c.bodyHTML = `<p>${escapeHtml(hit.c.body)}</p>`;
         hit.c.updatedAt = new Date().toISOString();
@@ -187,20 +213,23 @@ export function createMockGitHub(): MockGitHub {
       case 'RmdDeleteDraft': {
         const hit = allComments().find(({ c }) => c.id === v['commentId']);
         if (!hit || hit.c.state !== 'PENDING') return gqlNotFound('PullRequestReviewComment');
+        touch(hit.p);
         hit.t.comments = hit.t.comments.filter((c) => c.id !== hit.c.id);
         if (hit.t.comments.length === 0) hit.p.threads = hit.p.threads.filter((t) => t.id !== hit.t.id);
         return { data: { deletePullRequestReviewComment: { clientMutationId: null } } };
       }
       case 'RmdSubmitReview': {
-        const p = prs.find((x) => x.pendingReview?.id === v['reviewId']);
+        const p = touch(prs.find((x) => x.pendingReview?.id === v['reviewId']));
         if (!p) return gqlNotFound('PullRequestReview');
         for (const t of p.threads) for (const c of t.comments) if (c.state === 'PENDING') c.state = 'SUBMITTED';
+        const reviewId = p.pendingReview!.id;
         p.pendingReview = null;
         const state = v['event'] === 'APPROVE' ? 'APPROVED' : v['event'] === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED';
+        submitted.set(p, [...(submitted.get(p) ?? []), { id: reviewId, event: String(v['event']), state }]);
         return { data: { submitPullRequestReview: { pullRequestReview: { state } } } };
       }
       case 'RmdDiscardReview': {
-        const p = prs.find((x) => x.pendingReview?.id === v['reviewId']);
+        const p = touch(prs.find((x) => x.pendingReview?.id === v['reviewId']));
         if (!p) return gqlNotFound('PullRequestReview');
         for (const t of p.threads) t.comments = t.comments.filter((c) => c.state !== 'PENDING');
         p.threads = p.threads.filter((t) => t.comments.length > 0);
@@ -211,6 +240,7 @@ export function createMockGitHub(): MockGitHub {
       case 'RmdResolveThread': case 'RmdUnresolveThread': {
         const hit = allThreads().find(({ t }) => t.id === v['threadId']);
         if (!hit) return gqlNotFound('PullRequestReviewThread');
+        touch(hit.p);
         hit.t.isResolved = op === 'RmdResolveThread';
         const key = op === 'RmdResolveThread' ? 'resolveReviewThread' : 'unresolveReviewThread';
         return { data: { [key]: { thread: { isResolved: hit.t.isResolved } } } };
@@ -220,7 +250,7 @@ export function createMockGitHub(): MockGitHub {
     // Everything left reads one repository and one PR.
     const p = findPr(v['owner'], v['repo']);
     if (!p || !visible(p, token)) return gqlNotFound('Repository');
-    const pr = findPr(v['owner'], v['repo'], v['number']);
+    const pr = touch(findPr(v['owner'], v['repo'], v['number']));
     if (!pr) return { data: { repository: { isArchived: p.isArchived, viewerPermission: p.viewerPermission, pullRequest: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a PullRequest.' }] };
     switch (op) {
       case 'RmdGetPullRequest':
@@ -299,7 +329,7 @@ export function createMockGitHub(): MockGitHub {
   const comparison = (status: 'ahead' | 'identical', commits: unknown[], files: unknown[]) =>
     json(200, { status, total_commits: commits.length, commits, files });
 
-  async function handleRest(req: Request, url: URL, token: string): Promise<Response | null> {
+  async function handleRest(req: Request, url: URL, token: string, note: Note): Promise<Response | null> {
     const path = url.pathname;
     const method = req.method;
     if (method === 'GET' && path === '/user') return json(200, { id: MOCK_VIEWER.id, login: MOCK_VIEWER.login, avatar_url: MOCK_VIEWER.avatarUrl });
@@ -310,6 +340,7 @@ export function createMockGitHub(): MockGitHub {
     if (method === 'GET' && m) {
       const p = findPr(m[1], m[2], Number(m[3]));
       if (!p || !visible(p, token)) return notFound();
+      note.pr = { owner: p.owner, repo: p.repo, number: p.number };
       const page = Math.max(1, Number(url.searchParams.get('page') ?? '1') || 1);
       const per = Math.min(PAGE_SIZE, Number(url.searchParams.get('per_page') ?? PAGE_SIZE) || PAGE_SIZE);
       const slice = p.files.slice((page - 1) * per, page * per);
@@ -430,7 +461,7 @@ export function createMockGitHub(): MockGitHub {
     return t === 'bad-token' || t.startsWith('ghu_expired') || revoked.has(t) ? null : t;
   }
 
-  async function route(req: Request, url: URL, note: { op: string | null }): Promise<Response> {
+  async function route(req: Request, url: URL, note: Note): Promise<Response> {
     const web = await handleWeb(req, url);
     if (web) return web;
 
@@ -445,7 +476,7 @@ export function createMockGitHub(): MockGitHub {
       const name = /^(?:query|mutation)\s+(Rmd\w+)/.exec(body['query'])?.[1];
       if (!name || QUERIES.get(name) !== body['query']) return notFound();
       note.op = opNameOf(name);
-      const result = await handleGql(name, body['variables'], token);
+      const result = await handleGql(name, body['variables'], token, note);
       return json(200, result);
     }
     if (req.method === 'POST' && url.pathname === '/markdown') {
@@ -458,7 +489,7 @@ export function createMockGitHub(): MockGitHub {
         : `<p>${body['text'].replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
       return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
     }
-    return (await handleRest(req, url, token)) ?? notFound();
+    return (await handleRest(req, url, token, note)) ?? notFound();
   }
 
   const REST_OPS: Array<[RegExp, string]> = [
@@ -500,9 +531,41 @@ export function createMockGitHub(): MockGitHub {
     return json(200, { ok: true });
   }
 
+  const reviewsOf = (key: MockPrKey): MockSubmittedReview[] => {
+    const pr = findPr(key.owner, key.repo, key.number);
+    return pr ? [...(submitted.get(pr) ?? [])] : [];
+  };
+
+  /** A fresh deep copy of the fixture PR (fixturePrs and fixtureXssPrs build new objects on every call). */
+  const freshFixture = (key: MockPrKey): FixturePr | undefined => {
+    const same = (p: FixturePr) => p.owner.toLowerCase() === key.owner.toLowerCase() && p.repo.toLowerCase() === key.repo.toLowerCase() && p.number === key.number;
+    return fixturePrs().find(same) ?? (xssLoaded ? fixtureXssPrs().find(same) : undefined);
+  };
+
+  function restorePr(key: MockPrKey): boolean {
+    const pr = findPr(key.owner, key.repo, key.number);
+    const fresh = freshFixture(key);
+    if (!pr || !fresh) return false;
+    pr.threads = fresh.threads;
+    pr.pendingReview = fresh.pendingReview;
+    submitted.delete(pr);
+    return true;
+  }
+
+  /** Reads `{ owner, repo, number }` from a control request's JSON body. */
+  async function prKeyOf(req: Request): Promise<MockPrKey | null> {
+    const target: unknown = await req.json().catch(() => null);
+    if (!isRec(target)) return null;
+    const { owner, repo, number } = target;
+    if (typeof owner !== 'string' || typeof repo !== 'string' || typeof number !== 'number' || !Number.isSafeInteger(number)) return null;
+    return { owner, repo, number };
+  }
+
   return {
     requests,
     reset,
+    reviews: reviewsOf,
+    restorePr,
     async handle(req: Request): Promise<Response> {
       const url = new URL(req.url);
       if (url.pathname === '/__requests') {
@@ -511,7 +574,19 @@ export function createMockGitHub(): MockGitHub {
       }
       if (url.pathname === '/__head' && req.method === 'POST') return moveHead(req);
       if (url.pathname === '/__head' && req.method === 'DELETE') return restoreHead(req);
-      const note: { op: string | null } = { op: null };
+      // Puts one PR's threads, comments and reviews back to the fixture state, leaving the request log alone (other specs read it).
+      if (url.pathname === '/__pr' && req.method === 'DELETE') {
+        const key = await prKeyOf(req);
+        if (!key) return json(400, { message: 'That pull request was not valid.' });
+        return restorePr(key) ? json(200, { ok: true }) : notFound();
+      }
+      // The reviews submitted on one PR (POST, so the PR travels in the body like the other control routes).
+      if (url.pathname === '/__reviews' && req.method === 'POST') {
+        const key = await prKeyOf(req);
+        if (!key) return json(400, { message: 'That pull request was not valid.' });
+        return json(200, reviewsOf(key));
+      }
+      const note: Note = { op: null };
       let res: Response;
       try {
         res = await route(req, url, note);
@@ -519,7 +594,7 @@ export function createMockGitHub(): MockGitHub {
         res = json(500, { message: 'The mock failed.' });
       }
       note.op ??= res.status === 404 ? null : (REST_OPS.find(([re]) => re.test(url.pathname))?.[1] ?? null);
-      requests.push({ method: req.method, path: url.pathname, op: note.op, status: res.status });
+      requests.push({ method: req.method, path: url.pathname, op: note.op, status: res.status, ...(note.pr ? { pr: note.pr } : {}) });
       return res;
     },
   };

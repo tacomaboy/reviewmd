@@ -1,5 +1,5 @@
 // Test-only. Serves the mock GitHub on port 5199 for the end-to-end run, where the Worker's GitHub origins point at it.
-// Answers /__health for Playwright and forwards /__requests and /__head to the test-only handler.
+// Answers /__health for Playwright and forwards /__requests, /__head, /__pr and /__reviews to the test-only handler.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { MOCK_GITHUB_PORT } from './app.ts';
 import { createMockGitHub } from './handlers.ts';

@@ -330,13 +330,30 @@ async function writeClipboard(page: Page, html: string, plain: string): Promise<
   }, { html, plain });
 }
 
-/** R234: a real Control+V into a text field must insert exactly the plain text. */
-async function expectPlainPaste(page: Page, field: Locator, html: string, plain: string): Promise<void> {
+/**
+ * Only Chromium can be granted the real clipboard here: Playwright's Firefox knows no clipboard permission at all, and its
+ * WebKit only `clipboard-read`. The other browsers get a synthetic paste event carrying the same HTML and plain text.
+ */
+const hasRealClipboard = (browserName: string) => browserName === 'chromium';
+
+/**
+ * R234: a paste into a text field must insert exactly the plain text. With the real clipboard: a real Control+V. Without
+ * it: a synthetic paste carrying the HTML must not be cancelled or insert anything (a page-sent paste has no default
+ * action, so only the app's own handling could act on it), then the plain text goes in as the browser's paste would put it.
+ */
+async function expectPlainPaste(page: Page, field: Locator, html: string, plain: string, realClipboard: boolean): Promise<void> {
   await field.focus();
   await expect(field).toHaveValue('');
-  await writeClipboard(page, html, plain);
-  await expect(field).toBeFocused();
-  await page.keyboard.press('Control+V');
+  if (realClipboard) {
+    await writeClipboard(page, html, plain);
+    await expect(field).toBeFocused();
+    await page.keyboard.press('Control+V');
+  } else {
+    expect(await dispatchPaste(field, html, plain)).toBe(true);
+    await expect(field).toHaveValue('');
+    await expect(field).toBeFocused();
+    await page.keyboard.insertText(plain);
+  }
   await expect(field).toHaveValue(plain);
 }
 
@@ -385,9 +402,10 @@ for (const mode of headerModes) {
       }
     });
 
-    test('sanitizes each comment and earlier reply and handles paste and copy', async ({ page, openPr }) => {
+    test('sanitizes each comment and earlier reply and handles paste and copy', async ({ page, openPr, browserName }) => {
       test.setTimeout(90_000);
-      await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: E2E_APP_ORIGIN });
+      const realClipboard = hasRealClipboard(browserName);
+      if (realClipboard) await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: E2E_APP_ORIGIN });
       await openPr(2, XSS_COMMENT_FILE);
       const editor = documentEditor(page);
       await expect(editor).toHaveAttribute('contenteditable', 'false');
@@ -413,11 +431,14 @@ for (const mode of headerModes) {
       // R234: the trailing "@" opens the mention suggestions after the paste, next to a live payload that names no one.
       const plain = `Paste as plain text: ${html} @<img src=x onerror=window.__xss=1> @`;
       const before = await editor.textContent();
-      // A real Control+V over a selection in the read-only document changes nothing.
-      await writeClipboard(page, html, plain);
+      // A real Control+V over a selection in the read-only document changes nothing (where the real clipboard can be
+      // used; the synthetic paste below is sent in every browser).
       await editor.scrollIntoViewIfNeeded();
       await editor.evaluate((el) => document.getSelection()!.selectAllChildren(el));
-      await page.keyboard.press('Control+V');
+      if (realClipboard) {
+        await writeClipboard(page, html, plain);
+        await page.keyboard.press('Control+V');
+      }
       // The document is not editable and holds no focus, so the browser has nowhere to insert the paste.
       await expect(editor).toHaveAttribute('contenteditable', 'false');
       expect(await page.evaluate(() => !!document.activeElement?.closest('[contenteditable="true"], [contenteditable="plaintext-only"], textarea, input'))).toBe(false);
@@ -442,7 +463,7 @@ for (const mode of headerModes) {
 
       const card = cards.first();
       await card.getByRole('button', { name: 'Reply', exact: true }).click();
-      await expectPlainPaste(page, card.getByRole('combobox', { name: 'Reply' }), html, plain);
+      await expectPlainPaste(page, card.getByRole('combobox', { name: 'Reply' }), html, plain, realClipboard);
       // The trailing "@" opens the suggestions (the PR author is a participant), which must hold text only.
       const suggestions = card.getByRole('listbox', { name: 'People to mention' });
       await expect(suggestions).toBeVisible();
@@ -454,7 +475,7 @@ for (const mode of headerModes) {
       await card.getByRole('button', { name: 'Cancel', exact: true }).click();
       await page.locator('.rmd-submit > button').first().click();
       const dialog = page.getByRole('dialog', { name: 'Submit review' });
-      await expectPlainPaste(page, dialog.getByRole('textbox', { name: 'Summary' }), html, plain);
+      await expectPlainPaste(page, dialog.getByRole('textbox', { name: 'Summary' }), html, plain, realClipboard);
       // The dialog is the app's own form (checkboxes, buttons); the paste must stay text in the Summary, checked above.
       await checkFrameMarkers(page);
     });

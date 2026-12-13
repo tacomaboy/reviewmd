@@ -422,11 +422,12 @@ test('a theme change draws a drawn diagram again in the new theme, marking the h
   observe.mockClear();
   unobserve.mockClear();
   frames.setTheme('light');
-  expect(host.querySelector('iframe')).toBeNull();
+  // In view: the old frame is gone and a new one starts at once, without waiting for an observer callback (F5).
+  expect(first.frame.isConnected).toBe(false);
+  expect(host.querySelectorAll('iframe')).toHaveLength(1);
   expect(host.hasAttribute('data-drawn-theme')).toBe(false);
   expect(host.style.minHeight).toBe('120px'); // the page keeps its place while it draws again
-  // A real observer reports an observed target only when observing starts or its visibility changes; this one is in
-  // view and stays there, so the host is observed afresh (unobserve, then observe) to be reported, and drawn, now.
+  // The host is observed afresh (unobserve, then observe), so its visibility is still tracked.
   expect(unobserve).toHaveBeenCalledWith(host);
   expect(observe).toHaveBeenCalledWith(host);
   expect(unobserve.mock.invocationCallOrder.at(-1)!).toBeLessThan(observe.mock.invocationCallOrder.at(-1)!);
@@ -446,9 +447,10 @@ test('a diagram still drawing when the theme changes finishes, then draws again 
   expect(host.querySelector('iframe')).toBe(first.frame); // not interrupted
   answer(first.port1, first.id);
   await expect(result).resolves.toBe('rendered');
-  expect(host.querySelector('iframe')).toBeNull();
+  expect(first.frame.isConnected).toBe(false);
   expect(host.hasAttribute('data-drawn-theme')).toBe(false);
   const again = load(host);
+  expect(again.frame).not.toBe(first.frame);
   expect(again.port1.postMessage.mock.calls[0]![0].theme).toBe('light');
 });
 
@@ -518,6 +520,123 @@ test('without IntersectionObserver a theme change still draws the diagram again'
   expect(host.querySelector('iframe')).toBeNull();
   expect(await answerFrame()).toBe('light');
   expect(host.getAttribute('data-drawn-theme')).toBe('light');
+});
+
+/** Loads the host's current frame without any observer report, and returns its port and the theme it was asked for. */
+function loadQuietly(host: HTMLElement) {
+  const frame = host.querySelector('iframe')!;
+  vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => undefined);
+  frame.dispatchEvent(new Event('load'));
+  const { port1 } = channels.at(-1)!;
+  const { id, theme } = port1.postMessage.mock.calls[0]![0];
+  return { frame, port1, id, theme };
+}
+
+test('a visible drawn diagram starts a new frame at once on a theme change, with no observer callback (F5)', async () => {
+  const { host, result } = render();
+  const first = load(host); // the only observer callback this diagram ever gets
+  answer(first.port1, first.id);
+  await expect(result).resolves.toBe('rendered');
+  frames.setTheme('light');
+  const frame = host.querySelector('iframe');
+  expect(frame).not.toBeNull();
+  expect(frame).not.toBe(first.frame);
+  const again = loadQuietly(host);
+  expect(again.theme).toBe('light');
+  answer(again.port1, again.id);
+  expect(host.getAttribute('data-drawn-theme')).toBe('light');
+});
+
+test('a diagram unloaded for room when the theme changes draws in the new theme when it comes back', async () => {
+  const diagrams = await drawn(8);
+  const first = diagrams[0]!.host;
+  report(false, first);
+  const next = render();
+  makeVisible(next.host); // takes first's slot
+  expect(first.querySelector('iframe')).toBeNull();
+  report(false, ...diagrams.slice(1).map(({ host }) => host)); // off screen: they wait to be seen before drawing again
+  frames.setTheme('light');
+  expect(first.querySelector('iframe')).toBeNull(); // not in view: no frame yet
+  report(true, first);
+  expect(first.querySelector('iframe')).not.toBeNull();
+  expect(loadQuietly(first).theme).toBe('light');
+});
+
+test('dark, light, then dark again while a diagram is drawing ends with no redraw', async () => {
+  const { host, result } = render();
+  const first = load(host);
+  frames.setTheme('light');
+  frames.setTheme('dark');
+  answer(first.port1, first.id);
+  await expect(result).resolves.toBe('rendered');
+  expect(host.querySelector('iframe')).toBe(first.frame);
+  expect(host.querySelectorAll('iframe')).toHaveLength(1);
+  expect(host.getAttribute('data-drawn-theme')).toBe('dark');
+  expect(channels).toHaveLength(1);
+});
+
+test('a theme change while a redraw is in flight ends with the newest theme', async () => {
+  const { host, result } = render();
+  const first = load(host);
+  answer(first.port1, first.id);
+  await expect(result).resolves.toBe('rendered');
+  frames.setTheme('light');
+  const redraw = loadQuietly(host);
+  expect(redraw.theme).toBe('light');
+  frames.setTheme('dark'); // the light redraw is still in flight
+  expect(host.querySelector('iframe')).toBe(redraw.frame);
+  answer(redraw.port1, redraw.id);
+  expect(redraw.frame.isConnected).toBe(false);
+  const last = loadQuietly(host);
+  expect(last.theme).toBe('dark');
+  answer(last.port1, last.id);
+  expect(host.getAttribute('data-drawn-theme')).toBe('dark');
+  expect(host.querySelectorAll('iframe')).toHaveLength(1);
+});
+
+test('a first draw that times out after a theme change draws once more in the current theme (F6)', async () => {
+  const { host, result } = render();
+  const first = load(host);
+  expect(first.port1.postMessage.mock.calls[0]![0].theme).toBe('dark');
+  frames.setTheme('light');
+  vi.advanceTimersByTime(10_000); // the dark draw times out
+  expect(first.frame.isConnected).toBe(false);
+  const retry = loadQuietly(host);
+  expect(retry.theme).toBe('light');
+  answer(retry.port1, retry.id);
+  await expect(result).resolves.toBe('rendered');
+  expect(host.getAttribute('data-drawn-theme')).toBe('light');
+});
+
+test('a redraw that fails after a further theme change draws again and does not call onLost (F6)', async () => {
+  const onLost = vi.fn();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const result = frames.render(host, SOURCE, 'dark', { onLost });
+  const first = load(host);
+  answer(first.port1, first.id);
+  await expect(result).resolves.toBe('rendered');
+  frames.setTheme('light');
+  const redraw = loadQuietly(host);
+  frames.setTheme('dark');
+  vi.advanceTimersByTime(10_000); // the light redraw times out after the change to dark
+  const retry = loadQuietly(host);
+  expect(retry.theme).toBe('dark');
+  expect(retry.frame).not.toBe(redraw.frame);
+  answer(retry.port1, retry.id);
+  expect(onLost).not.toHaveBeenCalled();
+  expect(host.getAttribute('data-drawn-theme')).toBe('dark');
+});
+
+test('a draw that fails in the current theme still falls back, with no second try (F6)', async () => {
+  frames.setTheme('light');
+  const { host, result } = render();
+  const first = load(host);
+  expect(first.port1.postMessage.mock.calls[0]![0].theme).toBe('light');
+  vi.advanceTimersByTime(10_000);
+  await expect(result).resolves.toBe('timeout');
+  expect(host.querySelector('iframe')).toBeNull();
+  expect(channels).toHaveLength(1);
 });
 
 test('setTheme after disposeAll does nothing', () => {

@@ -7,7 +7,7 @@ import { WriteLimiter } from '../../shared/gateway/limiter.ts';
 import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
-import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, MAIN_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
+import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
 import { createMockGitHub } from './handlers.ts';
 
 const API = 'https://api.github.com';
@@ -234,6 +234,113 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect((await mock.handle(new Request(`${API}/user`, { headers: { authorization: 'Bearer bad-token' } }))).status).toBe(401);
     const { call } = setup('bad-token');
     expect(await call('getViewer', {})).toMatchObject({ ok: false, error: { code: 'unauthorized' } });
+  });
+});
+
+describe('mock GitHub: one M1 pull request per browser project, and putting one back', () => {
+  const m1 = (number: number): PrRef => ({ ...M1_PR, number });
+  const control = (mock: ReturnType<typeof createMockGitHub>, path: string, method: string, body: unknown) =>
+    mock.handle(new Request(`${API}${path}`, { method, body: JSON.stringify(body) }));
+
+  test('each project has its own copy with the same content and its own open thread', async () => {
+    const { call } = setup();
+    expect(Object.values(M1_PROJECT_NUMBERS).sort()).toEqual([1, 2, 3]);
+    expect(['chromium', 'firefox', 'webkit'].map((p) => m1Number(p))).toEqual([1, 2, 3]);
+    expect(m1Number('chromium', 1)).toBe(4);
+    expect(m1Number('webkit', 2)).toBe(9);
+    expect((await call('getPullRequest', {}, m1(9))).ok).toBe(true);
+    const files = async (pr: PrRef) => {
+      const r = await call('listPrFiles', { page: 1 }, pr);
+      if (!r.ok) throw new Error('files');
+      return r.data.files;
+    };
+    const threads = async (pr: PrRef) => {
+      const r = await call('listThreads', { after: null }, pr);
+      if (!r.ok) throw new Error('threads');
+      return r.data.threads;
+    };
+    const first = await files(m1(1));
+    for (const number of [2, 3]) {
+      expect(await files(m1(number))).toEqual(first);
+      expect((await threads(m1(number))).map((t) => t.id)).toEqual([m1ThreadId(number)]);
+    }
+    expect(m1ThreadId(1)).toBe(M1_THREAD);
+    // Resolving copy 2's thread leaves copy 1's open.
+    expect(await call('resolveThread', { threadId: m1ThreadId(2) }, m1(2))).toMatchObject({ ok: true });
+    expect((await threads(m1(1)))[0]!.isResolved).toBe(false);
+    expect((await threads(m1(2)))[0]!.isResolved).toBe(true);
+  });
+
+  test('every request records the pull request it acted on, from the REST path, the GraphQL variables or the mutation\'s id', async () => {
+    const { call, mock } = setup();
+    const pr = m1(2);
+    const key = { owner: 'acme', repo: 'm1-docs', number: 2 };
+    const last = () => mock.requests.at(-1)!;
+    await call('listPrFiles', { page: 1 }, pr);
+    expect(last()).toMatchObject({ op: 'listPrFiles', pr: key });
+    await call('getPullRequest', {}, pr);
+    expect(mock.requests.filter((r) => r.op === 'getPullRequest').at(-1)).toMatchObject({ pr: key });
+    const created = await call('createPendingReview', { commitOid: HEAD_OID }, pr);
+    if (!created.ok) throw new Error('create');
+    expect(mock.requests.filter((r) => r.op === 'createPendingReview').at(-1)).toMatchObject({ pr: key });
+    await call('addDraftThread', { reviewId: created.data.reviewId, path: M1_SPEC, body: 'x', subjectType: 'LINE', line: 5 }, pr);
+    expect(mock.requests.filter((r) => r.op === 'addDraftThread').at(-1)).toMatchObject({ pr: key });
+    await call('resolveThread', { threadId: m1ThreadId(2) }, pr);
+    expect(mock.requests.filter((r) => r.op === 'resolveThread').at(-1)).toMatchObject({ pr: key });
+    await call('submitReview', { reviewId: created.data.reviewId, event: 'APPROVE', body: '', expectedHeadOid: HEAD_OID }, pr);
+    expect(mock.requests.filter((r) => r.op === 'submitReview').at(-1)).toMatchObject({ pr: key });
+    // A repository-level call names no single PR.
+    await call('searchMentionable', { query: 'rev' }, pr);
+    expect(last().op).toBe('searchMentionable');
+    expect(last().pr).toBeUndefined();
+  });
+
+  test('submitted reviews are kept per PR with their state, and readable over POST /__reviews', async () => {
+    const { call, mock } = setup();
+    const pr = m1(3);
+    const created = await call('createPendingReview', { commitOid: HEAD_OID }, pr);
+    if (!created.ok) throw new Error('create');
+    await call('submitReview', { reviewId: created.data.reviewId, event: 'APPROVE', body: '', expectedHeadOid: HEAD_OID }, pr);
+    expect(mock.reviews(pr)).toEqual([{ id: created.data.reviewId, event: 'APPROVE', state: 'APPROVED' }]);
+    expect(mock.reviews(m1(1))).toEqual([]);
+    const res = await control(mock, '/__reviews', 'POST', pr);
+    expect(await res.json()).toEqual([{ id: created.data.reviewId, event: 'APPROVE', state: 'APPROVED' }]);
+    expect((await control(mock, '/__reviews', 'POST', {})).status).toBe(400);
+  });
+
+  test('DELETE /__pr puts one PR\'s threads, comments and reviews back to the fixture, and keeps the request log', async () => {
+    const { call, mock } = setup();
+    const pr = m1(1);
+    const created = await call('createPendingReview', { commitOid: HEAD_OID }, pr);
+    if (!created.ok) throw new Error('create');
+    await call('addDraftThread', { reviewId: created.data.reviewId, path: M1_SPEC, body: 'x', subjectType: 'LINE', line: 5 }, pr);
+    await call('replyToThread', { threadId: M1_THREAD, body: 'y', expectedPending: true }, pr);
+    await call('resolveThread', { threadId: M1_THREAD }, pr);
+    await call('submitReview', { reviewId: created.data.reviewId, event: 'APPROVE', body: '', expectedHeadOid: HEAD_OID }, pr);
+    // A second PR's state is left alone.
+    await call('resolveThread', { threadId: m1ThreadId(2) }, m1(2));
+    const logged = mock.requests.length;
+
+    const res = await control(mock, '/__pr', 'DELETE', pr);
+    expect(res.status).toBe(200);
+    expect(mock.requests).toHaveLength(logged);
+    const threads = await call('listThreads', { after: null }, pr);
+    if (!threads.ok) throw new Error('threads');
+    expect(threads.data.threads.map((t) => [t.id, t.isResolved, t.comments.length])).toEqual([[M1_THREAD, false, 1]]);
+    expect(await call('getPendingReview', {}, pr)).toMatchObject({ ok: true, data: null });
+    expect(mock.reviews(pr)).toEqual([]);
+    const other = await call('listThreads', { after: null }, m1(2));
+    if (!other.ok) throw new Error('other');
+    expect(other.data.threads[0]!.isResolved).toBe(true);
+    // A fresh copy: changing the PR again does not reach the fixture the next restore uses.
+    await call('resolveThread', { threadId: M1_THREAD }, pr);
+    expect(mock.restorePr(pr)).toBe(true);
+    const again = await call('listThreads', { after: null }, pr);
+    if (!again.ok) throw new Error('again');
+    expect(again.data.threads[0]!.isResolved).toBe(false);
+
+    expect((await control(mock, '/__pr', 'DELETE', {})).status).toBe(400);
+    expect((await control(mock, '/__pr', 'DELETE', { owner: 'nobody', repo: 'nothing', number: 1 })).status).toBe(404);
   });
 });
 

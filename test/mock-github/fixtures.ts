@@ -403,7 +403,22 @@ const m1Files = (): FixtureFile[] => [
   { filename: M1_IMAGE, status: 'added', sha: IMAGE_SHA, additions: 0, deletions: 0 },
   appFile(),
 ];
-const m1Thread = () => thread(M1_THREAD, M1_SPEC, {
+/**
+ * One copy of the M1 PR per browser project (`acme/m1-docs#1` chromium, `#2` firefox, `#3` webkit), identical in content
+ * with independent thread state, so projects running at once (one shared mock in GitHub mode) never touch each other's.
+ */
+export const M1_PROJECT_NUMBERS: Readonly<Record<string, number>> = { chromium: 1, firefox: 2, webkit: 3 };
+/** `--repeat-each` runs repeats side by side (fullyParallel), so each of the first three repeats has its own copies too. */
+export const M1_REPEAT_COPIES = 3;
+/** The copy one run uses: its project's, shifted by 3 for each repeat (1–3, 4–6, 7–9). */
+export function m1Number(project: string, repeatEachIndex = 0): number {
+  const base = M1_PROJECT_NUMBERS[project];
+  if (base === undefined) throw new Error(`No M1 pull request for the "${project}" project`);
+  return base + Object.keys(M1_PROJECT_NUMBERS).length * (repeatEachIndex % M1_REPEAT_COPIES);
+}
+/** The open thread's id on copy `number` (thread ids are unique across the mock). */
+export const m1ThreadId = (number: number) => (number === 1 ? M1_THREAD : `${M1_THREAD}_${number}`);
+const m1Thread = (number = 1) => thread(m1ThreadId(number), M1_SPEC, {
   line: 16, originalLine: 16, comments: [comment({ body: 'Should the sign-off name a person?' })],
 });
 
@@ -416,7 +431,8 @@ export function fixturePrs(): FixturePr[] {
     base({ ...SUBMIT_APP_PR, title: 'Notes and an app change', files: [submitFile(), appFile()] }),
     base({ ...SUBMIT_AUTHOR_PR, title: 'My release notes', author: MOCK_VIEWER.login, viewerDidAuthor: true, files: [submitFile()] }),
     base({ ...LIVE_PR, title: 'Update the status page', files: [liveFile()], threads: [liveThread()] }),
-    base({ ...M1_PR, title: 'Describe the review flow', files: m1Files(), threads: [m1Thread()] }),
+    ...Array.from({ length: Object.keys(M1_PROJECT_NUMBERS).length * M1_REPEAT_COPIES }, (_, i) => i + 1).map((number) =>
+      base({ ...M1_PR, number, title: 'Describe the review flow', files: m1Files(), threads: [m1Thread(number)] })),
     base({ ...IMAGE_PR, title: 'Review image loading', files: [
       imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
       imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),

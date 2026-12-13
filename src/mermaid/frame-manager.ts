@@ -79,6 +79,7 @@ export class MermaidFrames implements MermaidRenderer {
    * §7.14: diagrams follow the theme. A diagram waiting to draw uses the new theme; one drawn in another theme is
    * unloaded and draws again in this one (straight away if it is near the view, otherwise when it comes near); one still
    * drawing draws again once it finishes. Redraws do not count against the limit. A redraw that fails calls `onLost`.
+   * A draw that fails after the theme changed is tried once more in the current theme before it counts as failed.
    */
   setTheme(theme: 'light' | 'dark'): void {
     if (this.disposed || theme === this.theme) return;
@@ -135,6 +136,7 @@ export class MermaidFrames implements MermaidRenderer {
       visible: true, leftAt: 0, drawn: false, height: 0, theme: job.theme,
       // Back to the pending state at the last drawn height, in the app's theme now; the next time it is seen it draws again.
       unload: () => {
+        const wasVisible = entry.visible;
         remove();
         job.host.style.minHeight = `${entry.height}px`;
         this.observed.set(job.host, {
@@ -143,13 +145,15 @@ export class MermaidFrames implements MermaidRenderer {
           height: entry.height,
           resolve: (result) => { if (result !== 'rendered' && !this.disposed) job.onLost?.(); },
         });
-        // A drawn host is already observed, and an observer reports a target only when it starts observing it or when
-        // its visibility changes: start again, so a diagram in view now (a theme change) is reported and draws at once.
-        // Without an observer nothing is known about visibility (and nothing is unloaded for room): draw again now.
         if (this.observer !== null) {
-          this.observer.unobserve(job.host);
+          // A diagram known to be in view (a theme change) is queued now: nothing needs to wait for an observer
+          // callback. The caller drains. Unloads for room are always of frames out of view, and wait until it is seen.
+          if (wasVisible) this.enqueue(job.host);
+          else this.observer.unobserve(job.host);
+          // Observed afresh either way, so visibility tracking continues (an observer reports a target when observing starts).
           this.observer.observe(job.host);
         }
+        // Without an observer nothing is known about visibility (and nothing is unloaded for room): draw again now.
         else queueMicrotask(() => { this.enqueue(job.host); this.drain(); });
       },
     };
@@ -169,13 +173,26 @@ export class MermaidFrames implements MermaidRenderer {
         port.onmessageerror = null;
         port.close();
       }
-      if (result !== 'rendered') remove();
-      else {
+      const current = this.theme;
+      if (result !== 'rendered') {
+        remove();
+        // Drawn in a theme the app has since left: before giving up (the source, or onLost), draw once more in the
+        // current one. Bounded: a draw in the current theme that fails is a failure as before.
+        if (!this.disposed && current !== null && job.theme !== current) {
+          this.active--;
+          this.waiting.push({ ...job, theme: current });
+          this.drain();
+          return;
+        }
+      } else {
         entry.drawn = true;
         job.host.style.minHeight = '';
         // The theme this frame was drawn in, set only once the draw finishes (R244's test hook).
         job.host.setAttribute('data-drawn-theme', job.theme);
-        this.observer?.observe(job.host); // reports whether it is on screen now, and each time that changes
+        // Reports whether it is on screen now, and each time that changes. Observed afresh: a host queued straight from a
+        // theme change was already observed while it waited, and observing it again alone would report nothing.
+        this.observer?.unobserve(job.host);
+        this.observer?.observe(job.host);
       }
       this.active--;
       job.resolve(result);
