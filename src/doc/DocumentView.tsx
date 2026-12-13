@@ -32,7 +32,8 @@ export type DocumentViewProps = {
   userKey?: UserKey | null;
   /**
    * R188: how this file could be shown, once known: `too_large` when the parse guard refused it, `coarse` when its
-   * source map is coarse, `ok` otherwise. Called again if that changes (a retry, or a drawing that proves too complex).
+   * source map is coarse, `ok` otherwise. Called again if that changes (a retry, or a drawing that proves too complex or
+   * fails: then `too_large`, R200).
    */
   onOutcome?: (report: { path: string; headOid: string; outcome: DocumentOutcome }) => void;
   /** Overrides the sandboxed diagram renderer in tests. */
@@ -163,7 +164,11 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
         if (e instanceof DocumentTooComplex && source !== null) {
           setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false });
           reportOutcome.current?.({ path, headOid, outcome: 'too_large' });
-        } else setDrawFailed(true);
+        } else {
+          // R200: Review-MD did not show this document drawn, so it was not reviewed here, whatever the guard said.
+          setDrawFailed(true);
+          reportOutcome.current?.({ path, headOid, outcome: 'too_large' });
+        }
       },
     );
     return () => {

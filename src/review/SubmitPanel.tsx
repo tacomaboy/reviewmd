@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import type { Gateway, OpData, OpVars, PrFile, PrRef } from '../../shared/gateway/types';
 import { EXTERNAL_REL } from '../doc/links';
 import { canSubmit, unreviewedFiles, type FileOutcome } from './submit-rules';
@@ -33,7 +33,8 @@ const EVENTS: { value: ReviewEvent; label: string }[] = [
   { value: 'COMMENT', label: 'Comment' }, { value: 'APPROVE', label: 'Approve' }, { value: 'REQUEST_CHANGES', label: 'Request changes' },
 ];
 
-type Moved = { head: string; compare: OpData['compareHeads'] | null };
+/** New commits found from the page's head `from` to `head`. */
+type Moved = { from: string; head: string; compare: OpData['compareHeads'] | null };
 
 const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
 const drafts = (n: number) => `${n} draft ${n === 1 ? 'comment' : 'comments'}`;
@@ -45,7 +46,9 @@ function FirstPaths({ paths }: { paths: readonly string[] }) {
   </>;
 }
 
-function NewCommits({ moved, prUrl, seen, onSeen }: { moved: Moved; prUrl: string; seen: boolean; onSeen(value: boolean): void }) {
+function NewCommits({ moved, prUrl, seen, onSeen, busy, seenBox }: {
+  moved: Moved; prUrl: string; seen: boolean; onSeen(value: boolean): void; busy: boolean; seenBox: RefObject<HTMLInputElement | null>;
+}) {
   const heading = useId();
   const { compare } = moved;
   return <section aria-labelledby={heading}>
@@ -59,7 +62,9 @@ function NewCommits({ moved, prUrl, seen, onSeen }: { moved: Moved; prUrl: strin
       <p>Files changed:</p>
       <FirstPaths paths={compare.files.map((f) => f.path)} />
     </>}
-    <label><input type="checkbox" checked={seen} onChange={(event) => onSeen(event.currentTarget.checked)} /> I've seen these</label>
+    {/* R201: focus lands here when a submit stops on new commits; the heading says why. */}
+    <label><input type="checkbox" ref={seenBox} checked={seen} disabled={busy} aria-describedby={heading}
+      onChange={(event) => onSeen(event.currentTarget.checked)} /> I've seen these</label>
   </section>;
 }
 
@@ -74,13 +79,23 @@ export function SubmitReview(p: SubmitReviewProps) {
   const summaryField = useRef<HTMLTextAreaElement>(null);
   const discardButton = useRef<HTMLButtonElement>(null);
   const keepButton = useRef<HTMLButtonElement>(null);
+  const seenBox = useRef<HTMLInputElement>(null);
+  const focusSeen = useRef(false);
   const inFlight = useRef(false);
   const [open, setOpen] = useState(false);
   const [summary, setSummary] = useState('');
   const [chosen, setChosen] = useState<ReviewEvent>('COMMENT');
-  const [acknowledged, setAcknowledged] = useState(false);
+  // The acknowledgement holds for exactly the list it was ticked against (head, unreviewed paths, completeness).
+  const [acknowledgedKey, setAcknowledgedKey] = useState<string | null>(null);
   const [moved, setMoved] = useState<Moved | null>(null);
   const [seen, setSeen] = useState(false);
+  // A new page head drops the new commits found from the old one, and their tick.
+  const [movedFrom, setMovedFrom] = useState(headOid);
+  if (movedFrom !== headOid) {
+    setMovedFrom(headOid);
+    setMoved(null);
+    setSeen(false);
+  }
   const [busy, setBusy] = useState<'submit' | 'discard' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -90,8 +105,10 @@ export function SubmitReview(p: SubmitReviewProps) {
 
   // R194: O(files) once per opening or change of the file facts, never per keystroke.
   const unreviewed = useMemo(() => open ? unreviewedFiles(p.files, p.outcomes) : [], [open, p.files, p.outcomes]);
+  const ackKey = useMemo(() => `${headOid}\0${p.incomplete ? 'incomplete' : 'complete'}\0${unreviewed.join('\0')}`, [headOid, p.incomplete, unreviewed]);
+  const acknowledged = acknowledgedKey === ackKey;
   // A moved head belongs to the head the page showed when it was found.
-  const movedNow = moved !== null && moved.head !== headOid ? moved : null;
+  const movedNow = moved !== null && moved.from === headOid && moved.head !== headOid ? moved : null;
   const rules = canSubmit({
     event, summary, draftCount, viewerDidAuthor, headMoved: movedNow !== null, newCommitsSeen: seen, unreviewed, acknowledged,
   });
@@ -100,6 +117,12 @@ export function SubmitReview(p: SubmitReviewProps) {
 
   useEffect(() => { if (open) summaryField.current?.focus(); }, [open]);
   useEffect(() => { if (confirming) keepButton.current?.focus(); }, [confirming]);
+  // R201: a submit that stopped on new commits moves focus to "I've seen these" once it is enabled again.
+  useEffect(() => {
+    if (busy !== null || !focusSeen.current) return;
+    focusSeen.current = false;
+    seenBox.current?.focus();
+  }, [busy]);
 
   function close() {
     setOpen(false);
@@ -113,7 +136,7 @@ export function SubmitReview(p: SubmitReviewProps) {
     p.forget();
     setSummary('');
     setChosen('COMMENT');
-    setAcknowledged(false);
+    setAcknowledgedKey(null);
     setMoved(null);
     setSeen(false);
     setAnnouncement(message);
@@ -147,12 +170,15 @@ export function SubmitReview(p: SubmitReviewProps) {
           setMoved(null);
         } else if (known?.head !== head) {
           const compare = await gateway.call({ op: 'compareHeads', pr, vars: { fromOid: headOid } }).catch(() => null);
-          known = { head, compare: compare?.ok ? compare.data : null };
+          known = { from: headOid, head, compare: compare?.ok ? compare.data : null };
           seenNow = false;
           setMoved(known);
           setSeen(false);
         }
-        if (event !== 'COMMENT' && known !== null && !seenNow) return;
+        if (event !== 'COMMENT' && known !== null && !seenNow) {
+          focusSeen.current = true;
+          return;
+        }
         // 3. The pending review, or a new one on the head just read.
         const found = await findReview();
         if (!found.ok) { setError(found.message); return; }
@@ -237,7 +263,8 @@ export function SubmitReview(p: SubmitReviewProps) {
         onChange={(e) => { setSummary(e.currentTarget.value); }} />
       {showAck && <div data-role="acknowledgement">
         <label>
-          <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.currentTarget.checked)} />{' '}
+          <input type="checkbox" checked={acknowledged} disabled={busy !== null}
+            onChange={(e) => setAcknowledgedKey(e.currentTarget.checked ? ackKey : null)} />{' '}
           {unreviewed.length > 0
             ? `Approving also approves ${files(unreviewed.length)} you have not reviewed here.`
             : 'This pull request has more files than Review-MD could list. Approving also approves them.'}
@@ -245,17 +272,20 @@ export function SubmitReview(p: SubmitReviewProps) {
         {unreviewed.length > 0 && <FirstPaths paths={unreviewed} />}
         {unreviewed.length > 0 && p.incomplete && <p>This pull request has more files than Review-MD could list. Approving also approves them.</p>}
       </div>}
-      {movedNow && <NewCommits moved={movedNow} prUrl={prUrl} seen={seen} onSeen={setSeen} />}
+      {movedNow && <NewCommits moved={movedNow} prUrl={prUrl} seen={seen} onSeen={setSeen} busy={busy !== null} seenBox={seenBox} />}
       {error && <p role="alert">{error}</p>}
-      <button type="button" disabled={busy !== null || !check.ok} aria-describedby={check.ok ? undefined : reasonId}
+      {/* R201: while busy the buttons keep focus (aria-disabled, guarded by inFlight) rather than being disabled. */}
+      <button type="button" disabled={busy === null && !check.ok} aria-disabled={busy !== null ? true : undefined}
+        aria-describedby={check.ok ? undefined : reasonId}
         onClick={() => void submit()}>{busy === 'submit' ? 'Submitting…' : 'Submit review'}</button>
       {!check.ok && <p id={reasonId}>{check.reason}</p>}
       {p.hasPending && <div>
-        <button type="button" ref={discardButton} aria-expanded={confirming} disabled={busy !== null}
-          onClick={() => { setError(null); setConfirming(true); }}>Discard review</button>
+        <button type="button" ref={discardButton} aria-expanded={confirming} aria-disabled={busy !== null ? true : undefined}
+          onClick={() => { if (busy !== null) return; setError(null); setConfirming(true); }}>Discard review</button>
         {confirming && <div>
           <p>Discard your pending review? Its {drafts(draftCount)} will be deleted.</p>
-          <button type="button" disabled={busy !== null} onClick={() => void discard()}>{busy === 'discard' ? 'Discarding…' : 'Discard'}</button>
+          <button type="button" aria-disabled={busy !== null ? true : undefined}
+            onClick={() => void discard()}>{busy === 'discard' ? 'Discarding…' : 'Discard'}</button>
           <button type="button" ref={keepButton} disabled={busy !== null} onClick={keep}>Keep</button>
         </div>}
       </div>}

@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { Gateway, OpData, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo } from '../../shared/gateway/types';
 import { SubmitReview, type SubmitReviewProps } from './SubmitPanel';
+import type { FileOutcome } from './submit-rules';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -188,6 +189,117 @@ test('an incomplete file list always needs the acknowledgement', () => {
   expect(ack()!.textContent).toContain(more);
 });
 
+test('the acknowledgement resets when the head or the unreviewed files change', () => {
+  const { gateway } = fakeGateway({});
+  const ackReason = 'Tick the box to approve the files you have not reviewed here.';
+  const files = [md('docs/a.md'), md('docs/b.md'), md('src/app.ts')];
+  const outcomes = new Map<string, FileOutcome>([['docs/a.md', 'ok'], ['docs/b.md', 'ok']]);
+  const one = 'Approving also approves 1 file you have not reviewed here.';
+  show(gateway, { files, outcomes });
+  open();
+  type('Fine');
+  choose('Approve');
+  act(() => checkbox(one)!.click());
+  expect(sendButton()!.disabled).toBe(false);
+  // The same list again (a new map with the same facts) keeps the tick.
+  show(gateway, { files, outcomes: new Map(outcomes) });
+  expect(checkbox(one)!.checked).toBe(true);
+  expect(reason()).toBeNull();
+  // A new head: the tick no longer holds.
+  show(gateway, { files, outcomes: new Map(outcomes), headOid: NEW });
+  expect(checkbox(one)!.checked).toBe(false);
+  expect(sendButton()!.disabled).toBe(true);
+  expect(reason()).toBe(ackReason);
+  act(() => checkbox(one)!.click());
+  expect(reason()).toBeNull();
+  // A file that was ok is no longer: the longer list needs a new tick.
+  show(gateway, { files, outcomes: new Map<string, FileOutcome>([['docs/a.md', 'ok'], ['docs/b.md', 'too_large']]), headOid: NEW });
+  const two = 'Approving also approves 2 files you have not reviewed here.';
+  expect(checkbox(two)!.checked).toBe(false);
+  expect(sendButton()!.disabled).toBe(true);
+  expect(reason()).toBe(ackReason);
+});
+
+test('a new page head clears the new commits found from the old one and their tick', async () => {
+  const { gateway } = fakeGateway({ getPullRequest: heads(NEW), compareHeads: () => ok(compare) });
+  show(gateway, { reviewId: 'R1' });
+  open();
+  type('Fine');
+  choose('Approve');
+  await click(sendButton());
+  act(() => checkbox("I've seen these")!.click());
+  expect(dialog()!.querySelector('section')).not.toBeNull();
+  show(gateway, { reviewId: 'R1', headOid: NEWER });
+  expect(dialog()!.querySelector('section')).toBeNull();
+  expect(reason()).toBeNull();
+  // Back on the first head, the old commits and tick are gone rather than merely hidden.
+  show(gateway, { reviewId: 'R1', headOid: HEAD });
+  expect(dialog()!.querySelector('section')).toBeNull();
+  expect(checkbox("I've seen these")).toBeNull();
+});
+
+test('a submit that stops on new commits moves focus to "I\'ve seen these", named by its heading', async () => {
+  const { gateway } = fakeGateway({ getPullRequest: heads(NEW), compareHeads: () => ok(compare) });
+  show(gateway, { reviewId: 'R1' });
+  open();
+  type('Fine');
+  choose('Approve');
+  await click(sendButton());
+  const seenBox = checkbox("I've seen these")!;
+  expect(seenBox.disabled).toBe(false);
+  expect(document.activeElement).toBe(seenBox);
+  expect(document.getElementById(seenBox.getAttribute('aria-describedby')!)?.textContent).toBe('New commits since you opened this pull request');
+});
+
+test('while sending, Submit keeps focus, the acknowledgement is locked and a second press sends nothing more', async () => {
+  let finish!: (result: OpResult) => void;
+  const { gateway, ops } = fakeGateway({
+    getPullRequest: heads(HEAD),
+    submitReview: () => new Promise<OpResult>((resolve) => { finish = resolve; }),
+  });
+  show(gateway, { reviewId: 'R1', files: [md('docs/a.md'), md('src/app.ts')] });
+  open();
+  type('Fine');
+  choose('Approve');
+  const one = 'Approving also approves 1 file you have not reviewed here.';
+  act(() => checkbox(one)!.click());
+  const send = sendButton()!;
+  act(() => send.focus());
+  await click(send);
+  expect(send.textContent).toBe('Submitting…');
+  expect(send.disabled).toBe(false);
+  expect(send.getAttribute('aria-disabled')).toBe('true');
+  expect(document.activeElement).toBe(send);
+  expect(checkbox(one)!.disabled).toBe(true);
+  await click(send);
+  expect(ops()).toEqual(['getPullRequest', 'submitReview']);
+  await act(async () => { finish(ok({ state: 'APPROVED' })); });
+  await settle();
+  expect(ops()).toEqual(['getPullRequest', 'submitReview']);
+  expect(status()).toBe('Your review was submitted.');
+});
+
+test('while discarding, Discard keeps focus and a second press sends nothing more', async () => {
+  let finish!: (result: OpResult) => void;
+  const { gateway, ops } = fakeGateway({ discardReview: () => new Promise<OpResult>((resolve) => { finish = resolve; }) });
+  show(gateway, { hasPending: true, reviewId: 'R1', draftCount: 1 });
+  open();
+  await click(button('Discard review'));
+  const confirm = button('Discard')!;
+  act(() => confirm.focus());
+  await click(confirm);
+  expect(confirm.textContent).toBe('Discarding…');
+  expect(confirm.disabled).toBe(false);
+  expect(confirm.getAttribute('aria-disabled')).toBe('true');
+  expect(document.activeElement).toBe(confirm);
+  await click(confirm);
+  expect(ops()).toEqual(['discardReview']);
+  await act(async () => { finish(ok({})); });
+  await settle();
+  expect(ops()).toEqual(['discardReview']);
+  expect(status()).toBe('Your pending review was discarded.');
+});
+
 test('success sends the head just read, then refreshes, forgets, closes, focuses the button and announces', async () => {
   let finish!: (result: OpResult) => void;
   const { gateway, calls, ops } = fakeGateway({
@@ -200,7 +312,7 @@ test('success sends the head just read, then refreshes, forgets, closes, focuses
   choose('Approve');
   await click(sendButton());
   expect(sendButton()!.textContent).toBe('Submitting…');
-  expect(sendButton()!.disabled).toBe(true);
+  expect(sendButton()!.getAttribute('aria-disabled')).toBe('true');
   await act(async () => { finish(ok({ state: 'APPROVED' })); });
   await settle();
   expect(ops()).toEqual(['getPullRequest', 'submitReview']);

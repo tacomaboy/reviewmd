@@ -585,6 +585,20 @@ describe('DocumentView', () => {
     expect(onOutcome).not.toHaveBeenCalled();
   });
 
+  test('R200: a file the guard passed but that failed to draw is reported too_large after ok', async () => {
+    const fine = (t: string): GuardResult => {
+      const r = okResult(t) as Extract<GuardResult, { status: 'ok' }>;
+      return { ...r, doc: { ...r.doc, map: { coarse: false, blocks: [] } } as unknown as GuardedText };
+    };
+    const onOutcome = vi.fn();
+    await show(gateway(fileOk('# hi\n')).gw, {
+      guard: async (t) => fine(t), createEditor: async () => { throw new Error('content could not be built'); },
+    }, { onOutcome });
+    expect(host.textContent).toContain("couldn't draw this document");
+    expect(onOutcome.mock.calls.map((call) => (call[0] as { outcome: string }).outcome)).toEqual(['ok', 'too_large']);
+    expect(onOutcome).toHaveBeenLastCalledWith({ path: 'docs/spec.md', headOid: OID, outcome: 'too_large' });
+  });
+
   test('Rendered | Source toggle: Source shows the file text read-only, Rendered brings the document back', async () => {
     const ed = fakeEditor();
     await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: okGuard(), createEditor: async () => ed });
