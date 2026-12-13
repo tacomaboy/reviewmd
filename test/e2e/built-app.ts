@@ -1,8 +1,8 @@
 /// <reference lib="dom" />
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { existsSync, readFileSync } from 'node:fs';
-import { extname, join } from 'node:path';
-import { E2E_APP_ORIGIN } from './origins';
+import { expect, test, type BrowserContext, type Page, type Route } from '@playwright/test';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, extname, join, sep } from 'node:path';
+import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
 
 // The dev server ignores _headers, and its unbundled scripts and injected styles could never satisfy the real policy
 // (script-src is the /assets/ folder). So specs that need the real CSP serve the built app (global-setup.ts builds it with
@@ -14,8 +14,8 @@ const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.j
 /** Test server only (never in _headers.template): every CSP the built app is served with also reports here. */
 export const REPORT_PATH = '/__csp-report';
 
-export function builtHeaders(pathname = '/'): Record<string, string> {
-  const lines = readFileSync(join(CLIENT, '_headers'), 'utf8').split('\n');
+export function builtHeaders(pathname = '/', dir = CLIENT): Record<string, string> {
+  const lines = readFileSync(join(dir, '_headers'), 'utf8').split('\n');
   const out: Record<string, string> = {};
   let applies = false;
   for (const line of lines) {
@@ -66,14 +66,7 @@ export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes 
   await context.route((u) => u.origin === E2E_APP_ORIGIN && !u.pathname.startsWith('/api/'), async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === REPORT_PATH) {
-      const body = route.request().postData() ?? '';
-      let text = body;
-      try {
-        const r = (JSON.parse(body) as { 'csp-report'?: Record<string, unknown> })['csp-report'] ?? {};
-        text = `${String(r['disposition'])} ${String(r['violated-directive'] ?? r['effective-directive'])} ${String(r['blocked-uri'])} ${String(r['source-file'])}:${String(r['line-number'])}`;
-      } catch { /* keep the raw body */ }
-      served.reports.push(text);
-      await route.fulfill({ status: 204, body: '' });
+      await collectReport(route, served);
       return;
     }
     served.requests.push(pathname);
@@ -86,6 +79,47 @@ export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes 
     if (!file.startsWith(CLIENT) || !existsSync(file)) file = join(CLIENT, 'index.html'); // single-page fallback
     const responseHeaders = pathname.startsWith('/sandbox/') ? sandboxHeaders : headers;
     await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...responseHeaders, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
+  });
+  return served;
+}
+
+async function collectReport(route: Route, served: Served): Promise<void> {
+  const body = route.request().postData() ?? '';
+  let text = body;
+  try {
+    const r = (JSON.parse(body) as { 'csp-report'?: Record<string, unknown> })['csp-report'] ?? {};
+    text = `${String(r['disposition'])} ${String(r['violated-directive'] ?? r['effective-directive'])} ${String(r['blocked-uri'])} ${String(r['source-file'])}:${String(r['line-number'])}`;
+  } catch { /* keep the raw body */ }
+  served.reports.push(text);
+  await route.fulfill({ status: 204, body: '' });
+}
+
+export const VAULT_DIST = join(process.cwd(), 'dist', 'vault');
+
+/**
+ * F-54: serves dist/vault (global-setup.ts builds it with the e2e origins) at the vault's address, as the vault Worker
+ * does: real files only, under their own names (html_handling and not_found_handling "none"), never `_headers` or what
+ * .assetsignore lists, each with the headers dist/vault/_headers gives its path. Each CSP also reports to the collector.
+ */
+export async function serveBuiltVault(context: BrowserContext): Promise<Served> {
+  const served: Served = { reports: [], requests: [] };
+  const hidden = new Set(['_headers', ...readFileSync(join(VAULT_DIST, '.assetsignore'), 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)]);
+  await context.route((u) => u.origin === E2E_VAULT_ORIGIN, async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === REPORT_PATH) {
+      await collectReport(route, served);
+      return;
+    }
+    served.requests.push(pathname);
+    const file = join(VAULT_DIST, decodeURIComponent(pathname));
+    if (!file.startsWith(VAULT_DIST + sep) || !existsSync(file) || statSync(file).isDirectory() || hidden.has(basename(file))) {
+      await route.fulfill({ status: 404, body: '' });
+      return;
+    }
+    const headers = builtHeaders(pathname, VAULT_DIST);
+    expect(headers['content-security-policy'], `the vault's CSP for ${pathname}`).toBeTruthy();
+    headers['content-security-policy'] += `; report-uri ${REPORT_PATH}`;
+    await route.fulfill({ status: 200, body: readFileSync(file), headers: { ...headers, 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' } });
   });
   return served;
 }

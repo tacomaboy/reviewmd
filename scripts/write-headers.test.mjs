@@ -87,6 +87,57 @@ describe('renderHeaders', () => {
     expect(keys.join('\n')).not.toContain('app.example');
   });
 
+  // F-54: every rendered policy is pinned whole, directive by directive, so a weakened template (an 'unsafe-inline', an
+  // extra connect-src) fails here even where the substring checks above still pass.
+  test('F-54: the app and vault policies are exactly these', () => {
+    const policies = (path) => {
+      const out = [];
+      for (const rule of renderHeaders(template(path), vars).split(/\r?\n\r?\n/)) {
+        const [head, ...lines] = rule.trim().split(/\r?\n/).map((line) => line.trim());
+        for (const line of lines) {
+          const m = /^(Content-Security-Policy(?:-Report-Only)?|Permissions-Policy): (.*)$/.exec(line);
+          if (m) out.push([head, m[1], m[1] === 'Permissions-Policy' ? m[2] : m[2].split(';').map((d) => d.trim().split(/\s+/))]);
+        }
+      }
+      return out;
+    };
+    const vaultPolicy = (frameAncestors) => [
+      ['default-src', "'none'"], ['script-src', "'self'"], ['style-src', "'self'"], ['connect-src', 'https://api.github.com'],
+      ['base-uri', "'none'"], ['object-src', "'none'"], ['form-action', "'none'"], ['frame-ancestors', frameAncestors],
+    ];
+    expect(policies('../public/_headers.template')).toEqual([
+      ['/*', 'Content-Security-Policy', [
+        ['default-src', "'none'"],
+        ['script-src', 'https://app.example/assets/'],
+        ['style-src', "'self'"],
+        ['img-src', "'self'", 'blob:', 'data:', 'https://camo.githubusercontent.com', 'https://avatars.githubusercontent.com', 'https://raw.githubusercontent.com', 'https://user-images.githubusercontent.com'],
+        ['connect-src', "'self'", 'https://api.github.com'],
+        ['frame-src', "'self'", 'https://vault.example'],
+        ['base-uri', "'none'"],
+        ['object-src', "'none'"],
+        ['form-action', "'self'"],
+        ['frame-ancestors', "'none'"],
+        ['report-to', 'csp'],
+        ['report-uri', 'https://app.example/api/csp-report'],
+      ]],
+      ['/*', 'Content-Security-Policy-Report-Only', [
+        ['require-trusted-types-for', "'script'"],
+        ['trusted-types', 'reviewmd-worker', 'reviewmd-inert', 'dompurify', 'ProseMirrorClipboard'],
+        ['report-to', 'csp'],
+        ['report-uri', 'https://app.example/api/csp-report'],
+      ]],
+      ['/*', 'Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=(self "https://vault.example")'],
+      ['/sandbox/*', 'Content-Security-Policy', [
+        ['sandbox', 'allow-scripts'], ['default-src', "'none'"], ['script-src', 'https://app.example/sandbox/'], ['style-src', "'unsafe-inline'"],
+        ['img-src', 'data:'], ['font-src', 'https://app.example/sandbox/'], ['connect-src', "'none'"], ['frame-ancestors', 'https://app.example'],
+      ]],
+    ]);
+    expect(policies('../vault/public/_headers.template')).toEqual([
+      ['/*', 'Content-Security-Policy', vaultPolicy('https://app.example')],
+      ['/keys.html', 'Content-Security-Policy', vaultPolicy("'none'")],
+    ]);
+  });
+
   test('throws when a rendered line exceeds 2000 characters', () => {
     const long = `/*\n  Content-Security-Policy: ${'a'.repeat(2000)}{{APP_ORIGIN}}\n`;
     expect(() => renderHeaders(long, vars)).toThrow(/2000/);
