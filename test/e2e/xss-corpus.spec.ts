@@ -417,6 +417,9 @@ for (const mode of headerModes) {
       await editor.scrollIntoViewIfNeeded();
       await editor.evaluate((el) => document.getSelection()!.selectAllChildren(el));
       await page.keyboard.press('Control+V');
+      // The document is not editable and holds no focus, so the browser has nowhere to insert the paste.
+      await expect(editor).toHaveAttribute('contenteditable', 'false');
+      expect(await page.evaluate(() => !!document.activeElement?.closest('[contenteditable="true"], [contenteditable="plaintext-only"], textarea, input'))).toBe(false);
       await expect(editor).toHaveText(before ?? '', { useInnerText: false });
       await expectNoActiveMarkup(editor);
       await page.evaluate(() => document.getSelection()!.removeAllRanges());
@@ -439,10 +442,11 @@ for (const mode of headerModes) {
       const card = cards.first();
       await card.getByRole('button', { name: 'Reply', exact: true }).click();
       await expectPlainPaste(page, card.getByRole('combobox', { name: 'Reply' }), html, plain);
-      // The suggestions list appears only if someone can be mentioned; when it does, it must hold text only.
+      // The trailing "@" opens the suggestions (the PR author is a participant), which must hold text only.
       const suggestions = card.getByRole('listbox', { name: 'People to mention' });
-      await suggestions.waitFor({ timeout: 2_000 }).catch(() => undefined);
-      if (await suggestions.count() > 0) await expectNoActiveMarkup(suggestions);
+      await expect(suggestions).toBeVisible();
+      await expect(suggestions.getByRole('option')).not.toHaveCount(0);
+      await expectNoActiveMarkup(suggestions);
       // The open reply box is the app's own form; the untrusted content is the comment bodies.
       await expectNoActiveMarkup(card.locator('.rmd-comment-body'));
       await checkFrameMarkers(page);
