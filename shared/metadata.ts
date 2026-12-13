@@ -67,6 +67,22 @@ function longestBacktickRun(text: string): number {
   return max;
 }
 
+/**
+ * H2: the quote shown above a file comment. A fenced block inside a block quote, so GitHub shows the selected text as
+ * written: no Markdown, @mentions or #references re-emitted from it. CRLF and a bare CR become line breaks, so a CR
+ * cannot end a quote line early. The fence is longer than any run of backticks in the text.
+ */
+export function visibleQuoteBlock(exact: string): string {
+  const text = exact.replace(/\r\n?/g, '\n');
+  const fence = '`'.repeat(Math.max(3, longestBacktickRun(text) + 1));
+  return [fence, ...text.split('\n'), fence].map((line) => (line === '' ? '>' : `> ${line}`)).join('\n');
+}
+
+/** The visible quote as file comments were written before H2: each line of the text after `> `. Still read. */
+export function legacyQuoteBlock(exact: string): string {
+  return exact.split('\n').map((line) => '> ' + line).join('\n');
+}
+
 function buildDiffBlock(original: string, replacement: string): string {
   const fenceLen = Math.max(3, longestBacktickRun(original + replacement) + 1);
   const fence = '`'.repeat(fenceLen);
@@ -165,8 +181,7 @@ export function encodeAnchorComment(body: string, a: AnchorMeta, o: { visibleQuo
 
   let content = body;
   if (o.visibleQuote) {
-    const quoteLines = a.quote.exact.split('\n').map(line => '> ' + line);
-    content = quoteLines.join('\n') + '\n\n' + body;
+    content = visibleQuoteBlock(a.quote.exact) + '\n\n' + body;
   }
   content = closeOpenFence(content);
 

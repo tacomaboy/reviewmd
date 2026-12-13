@@ -1,7 +1,7 @@
 import type { LineIndex } from '../../shared/diff/hunks';
 import { gwError } from '../../shared/gateway/errors';
 import type { Gateway, GatewayError, OpResult, OpVars, PrRef } from '../../shared/gateway/types';
-import { encodeAnchorComment } from '../../shared/metadata';
+import { encodeAnchorComment, legacyQuoteBlock, visibleQuoteBlock } from '../../shared/metadata';
 import type { AnchorMeta, AnchorQuote } from '../../shared/metadata';
 
 export type PendingReviewResult =
@@ -99,11 +99,18 @@ export function replyHint(hasPending: boolean): string {
   return hasPending ? 'Your reply will be sent with your review' : 'Replies post right away';
 }
 
-/** Unwraps a draft only when its anchor and optional visible quote are in the expected places. */
+/**
+ * Unwraps a draft only when its anchor and optional visible quote are in the expected places. The visible quote may be
+ * in today's fenced shape or the earlier `> line` shape (H2).
+ */
 export function editableText(body: string, meta: AnchorMeta | null, visibleQuote: boolean): string {
   if (meta === null) return body;
   const end = body.lastIndexOf('\n');
   if (end < 0 || !/^<!-- reviewmd:anchor v1 [A-Za-z0-9_-]+ -->(?![\s\S])/.test(body.slice(end + 1))) return body;
-  const quote = visibleQuote ? meta.quote.exact.split('\n').map((line) => '> ' + line).join('\n') + '\n\n' : '';
-  return end >= quote.length && body.startsWith(quote) ? body.slice(quote.length, end) : body;
+  if (!visibleQuote) return body.slice(0, end);
+  for (const block of [visibleQuoteBlock(meta.quote.exact), legacyQuoteBlock(meta.quote.exact)]) {
+    const quote = block + '\n\n';
+    if (end >= quote.length && body.startsWith(quote)) return body.slice(quote.length, end);
+  }
+  return body;
 }

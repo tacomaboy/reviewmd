@@ -130,7 +130,7 @@ test('a Rendered selection outside the patch creates a file draft with the visib
   await expect(draft.getByText('Draft', { exact: true })).toBeVisible();
   expect(drafts[0]?.pr).toEqual(COMMENT_PR);
   expect(drafts[0]?.vars.subjectType).toBe('FILE');
-  expect(drafts[0]?.vars.body.startsWith(`> ${OUTSIDE_PHRASE}\n\n`), 'file comment starts with the selected quote').toBe(true);
+  expect(drafts[0]?.vars.body.startsWith(`> \`\`\`\n> ${OUTSIDE_PHRASE}\n> \`\`\`\n\n`), 'file comment starts with the selected quote, as written').toBe(true);
   await deleteDraft(draft);
 });
 

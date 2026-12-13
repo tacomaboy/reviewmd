@@ -43,7 +43,19 @@ describe('metadata', () => {
     expect(parsedHidden?.kind).toBe('anchor');
     expect(parsedHidden?.meta).toEqual(meta);
 
-    expect(encodedVisible.startsWith('> Hello world\n\n' + body + '\n')).toBe(true);
+    expect(encodedVisible.startsWith('> ```\n> Hello world\n> ```\n\n' + body + '\n')).toBe(true);
+  });
+
+  test('1b. H2: the visible quote shows the text as written: no Markdown, mentions or references, and a bare CR cannot end a line early', () => {
+    const exact = 'one\r\ntwo\rthree @alice #12 ```x``` ~~~\n\n# heading\n<b>bold</b>';
+    const meta: AnchorMeta = { v: 1, path: 'docs/guide.md', line: 4, blobSha: 'a'.repeat(40), quote: { exact, prefix: '', suffix: '' } };
+    const encoded = encodeAnchorComment('My comment', meta, { visibleQuote: true });
+    expect(encoded.slice(0, encoded.indexOf('My comment'))).toBe([
+      '> ````', '> one', '> two', '> three @alice #12 ```x``` ~~~', '>', '> # heading', '> <b>bold</b>', '> ````', '', '',
+    ].join('\n'));
+    expect(encoded.indexOf('\r')).toBe(-1);
+    // The anchor keeps the text exactly as selected.
+    expect(parseReviewMdMeta(encoded, 'docs/guide.md')).toEqual({ kind: 'anchor', meta });
   });
 
   test('2. ignores metadata whose path differs from the thread path -> toBeNull()', () => {

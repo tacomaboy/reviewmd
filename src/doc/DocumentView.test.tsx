@@ -203,7 +203,7 @@ describe('document commenting', () => {
     expect(host.querySelector('form')?.textContent).toContain('Your pending review started on an earlier version of this pull request, so this comment is added as a file comment.');
     expect(writes).toHaveLength(0);
     await post('A file comment');
-    expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> wo\n\nA file comment/) }]);
+    expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> ```\n> wo\n> ```\n\nA file comment/) }]);
     expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { blobSha, line: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } });
     expect(button('Post as a file comment')).toBeUndefined();
   });
@@ -222,7 +222,7 @@ describe('document commenting', () => {
     expect(host.querySelector('form')?.textContent).toContain(note);
     expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe('Press Add to review again to add it as a file comment.');
     await click('Add to review');
-    expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> wo\n\nA file comment/) }]);
+    expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> ```\n> wo\n> ```\n\nA file comment/) }]);
     expect(refreshThreads).toHaveBeenCalledOnce();
   });
 
@@ -328,7 +328,7 @@ describe('document commenting', () => {
     forceFile = true;
     await click('Post as a file comment');
     expect(writes.map(({ subjectType }) => subjectType)).toEqual(['LINE', 'FILE']);
-    expect(writes[1].body).toMatch(/^> one\n\nKeep this\n/);
+    expect(writes[1].body).toMatch(/^> ```\n> one\n> ```\n\nKeep this\n/);
     expect(refreshThreads).toHaveBeenCalledOnce();
     expect(field()).toBeNull();
   });
@@ -340,7 +340,7 @@ describe('document commenting', () => {
     await select(start, 1, end, 4);
     await click('Comment');
     await post('A file comment');
-    expect(writes[0]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> ick\n> Last\n\nA file comment\n/) });
+    expect(writes[0]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> ```\n> ick\n> Last\n> ```\n\nA file comment\n/) });
     expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { quote: { exact: 'ick\nLast', prefix: 'Intro p', suffix: ' line' } } });
     expect(refreshThreads).toHaveBeenCalledOnce();
   });
@@ -538,11 +538,11 @@ describe('document commenting', () => {
     expect(writes[0].subjectType).toBe(line ? 'LINE' : 'FILE');
     if (line) {
       await click('Post as a file comment');
-      expect(writes[1]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> one\n\nKeep this\n/) });
+      expect(writes[1]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> ```\n> one\n> ```\n\nKeep this\n/) });
       expect(writes[1]).not.toHaveProperty('line');
       expect(refreshThreads).toHaveBeenCalledOnce();
     } else {
-      expect(writes[0].body).toMatch(/^> one\n\nKeep this\n/);
+      expect(writes[0].body).toMatch(/^> ```\n> one\n> ```\n\nKeep this\n/);
       expect(button('Post as a file comment')).toBeUndefined();
       expect(host.textContent).toContain(invalid.error.message);
     }

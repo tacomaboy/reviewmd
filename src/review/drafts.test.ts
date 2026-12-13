@@ -61,7 +61,7 @@ describe('startComment', () => {
     expect(v.subjectType).toBe('FILE');
     expect('line' in v).toBe(false);
     expect('startLine' in v).toBe(false);
-    expect(v.body.startsWith('> hello\n\nNice\n')).toBe(true);
+    expect(v.body.startsWith('> ```\n> hello\n> ```\n\nNice\n')).toBe(true);
     expect(parseReviewMdMeta(v.body, 'docs/spec.md')?.kind).toBe('anchor');
   });
 
@@ -212,6 +212,19 @@ describe('editableText', () => {
     ]) {
       expect(editableText(changed, meta, true)).toBe(changed);
     }
+  });
+
+  test('H2: a file comment written before the quote was fenced still unwraps', () => {
+    const legacy = `> first\n> \n> last\n\nwords\n${encodeAnchorComment('', meta, { visibleQuote: false }).trimStart()}`;
+    expect(parseReviewMdMeta(legacy, meta.path)).toMatchObject({ kind: 'anchor' });
+    expect(editableText(legacy, meta, true)).toBe('words');
+  });
+
+  test('H2: a quote with a bare CR or CRLF round-trips through the editor', () => {
+    const crMeta = { ...meta, quote: { ...meta.quote, exact: 'a\rb\r\nc' } };
+    const body = encodeAnchorComment('words', crMeta, { visibleQuote: true });
+    expect(body.startsWith('> ```\n> a\n> b\n> c\n> ```\n\nwords\n')).toBe(true);
+    expect(editableText(body, crMeta, true)).toBe('words');
   });
 
   test('returns a reply without metadata as is', () => {
