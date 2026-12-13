@@ -204,7 +204,7 @@ test('the keys page works under the vault CSP: no inline script, style or handle
   expect(violations).toEqual([]);
 });
 
-test('the app opens /keys (no .html) with #from=app and the page closes itself after unlock', async ({ context }) => {
+test('the app opens keys.html with #from=app and the page closes itself after unlock; /keys is not served (R208)', async ({ context }) => {
   await stubGitHub(context);
   const app = await appWithGateway(context);
   const keys = await context.newPage();
@@ -219,7 +219,9 @@ test('the app opens /keys (no .html) with #from=app and the page closes itself a
   await keys.close();
 
   const popupPromise = app.waitForEvent('popup');
-  await app.evaluate((vault) => { window.open(`${vault}/keys#from=app&owner=acme`, '_blank'); }, E2E_VAULT_ORIGIN);
+  // R208: the vault serves each page at its one exact path (html_handling "none"); /keys is a plain 404, not a redirect.
+  expect((await context.request.get(`${E2E_VAULT_ORIGIN}/keys`, { maxRedirects: 0 })).status()).toBe(404);
+  await app.evaluate((vault) => { window.open(`${vault}/keys.html#from=app&owner=acme`, '_blank'); }, E2E_VAULT_ORIGIN);
   const popup = await popupPromise;
   await expect(popup.locator('form[data-form="unlock"]')).toBeVisible();
   const closed = popup.waitForEvent('close');
