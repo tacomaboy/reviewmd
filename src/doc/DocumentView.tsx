@@ -30,11 +30,18 @@ export type DocumentViewProps = {
     blobSha: string; patch: string | null; add: AddToPendingReview; forceFile: boolean;
   };
   userKey?: UserKey | null;
+  /**
+   * R188: how this file could be shown, once known: `too_large` when the parse guard refused it, `coarse` when its
+   * source map is coarse, `ok` otherwise. Called again if that changes (a retry, or a drawing that proves too complex).
+   */
+  onOutcome?: (report: { path: string; headOid: string; outcome: DocumentOutcome }) => void;
   /** Overrides the sandboxed diagram renderer in tests. */
   mermaid?: MermaidRenderer;
   /** For tests. */
   deps?: { guard?: typeof guardParse; createEditor?: typeof createReviewEditor };
 };
+
+export type DocumentOutcome = 'ok' | 'coarse' | 'too_large';
 
 type Phase =
   | { s: 'loading' }
@@ -64,7 +71,7 @@ function useAppTheme(): 'light' | 'dark' {
 const scrollToText = (top: number) => window.scrollBy({ top: top - window.innerHeight / 3 });
 const NO_ANCHORS = new Map<string, number>();
 
-export function DocumentView({ gateway, pr, headOid, path, threads, commenting, userKey, mermaid, deps }: DocumentViewProps) {
+export function DocumentView({ gateway, pr, headOid, path, threads, commenting, userKey, onOutcome, mermaid, deps }: DocumentViewProps) {
   const [phase, setPhase] = useState<Phase>({ s: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [mode, setMode] = useState<'rendered' | 'source'>('rendered');
@@ -78,6 +85,9 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
   const themeNow = useRef(theme);
   themeNow.current = theme;
   const body = useRef<HTMLDivElement>(null);
+  // Read when an outcome is known, so a new callback never reloads the file.
+  const reportOutcome = useRef(onOutcome);
+  reportOutcome.current = onOutcome;
   const guard = deps?.guard ?? guardParse;
   const createEditor = deps?.createEditor ?? createReviewEditor;
   const gitHubUrl = githubFileUrl({ owner: pr.owner, repo: pr.repo, headOid, path });
@@ -89,22 +99,33 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
     // R112: leaving the file, switching files or unmounting stops this file's guard Worker at once.
     const stop = new AbortController();
     setPhase({ s: 'loading' });
+    const report = (outcome: DocumentOutcome) => reportOutcome.current?.({ path, headOid, outcome });
     void (async () => {
       const res = await gateway.call({ op: 'getFileText', pr, vars: { ref: headOid, path } });
       if (!live) return;
       if (!res.ok) {
         // 'invalid' is what a file GitHub will not hand over (too large) comes back as.
         setPhase(res.error.code === 'invalid' ? { s: 'blocked', why: 'too_large' } : { s: 'error' });
+        if (res.error.code === 'invalid') report('too_large');
         return;
       }
       const r = await guard(res.data.text, { signal: stop.signal });
       if (!live || r.status === 'aborted') return;
-      if (r.status === 'ok') setPhase({ s: 'ready', path, headOid, doc: r.doc, source: r.source });
+      if (r.status === 'ok') {
+        setPhase({ s: 'ready', path, headOid, doc: r.doc, source: r.source });
+        report(r.doc.map.coarse ? 'coarse' : 'ok');
+      }
       // The Worker never loaded in time (slow network): the same "couldn't load" state, with Try again.
       else if (r.status === 'load_failed') setPhase({ s: 'error' });
       else if (r.status === 'script_failed') setPhase({ s: 'stale' });
-      else if (r.status === 'too_large') setPhase({ s: 'blocked', why: 'too_large' });
-      else if ('source' in r) setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout' });
+      else if (r.status === 'too_large') {
+        setPhase({ s: 'blocked', why: 'too_large' });
+        report('too_large');
+      } else if ('source' in r) {
+        // Refused by the guard, so only the plain text is shown: not reviewed as drawn.
+        setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout' });
+        report('too_large');
+      }
     })();
     return () => { live = false; stop.abort(); };
     // pr is an object; its parts are what identify it
@@ -139,8 +160,10 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
       (e: unknown) => {
         if (!live) return;
         // R116: the page's own count says this document is over the limits: the same notice, with the source on offer.
-        if (e instanceof DocumentTooComplex && source !== null) setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false });
-        else setDrawFailed(true);
+        if (e instanceof DocumentTooComplex && source !== null) {
+          setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false });
+          reportOutcome.current?.({ path, headOid, outcome: 'too_large' });
+        } else setDrawFailed(true);
       },
     );
     return () => {

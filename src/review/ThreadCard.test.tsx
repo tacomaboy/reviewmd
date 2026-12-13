@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
 import { encodeAnchorComment, type AnchorMeta } from '../../shared/metadata';
 import { sanitizeHtml } from '../doc/sanitize';
-import { getPrefs } from '../storage/prefs';
+import { getPrefs, setPrefs } from '../storage/prefs';
 import { renderedTops } from './geometry';
 import { Margin, useShowResolved, type ReviewGeometry } from './Margin';
 import { ThreadCard, type CommentActions } from './ThreadCard';
@@ -566,6 +566,94 @@ test('the margin keeps an unsaved edit at the top when its only thread disappear
   await clickAction('Dismiss', group);
   expect(host.querySelector('.rmd-margin')).toBeNull();
   expect(document.activeElement).toBe(host.querySelector('.rmd-review-document'));
+});
+
+const CANNOT_RESOLVE = "Only the pull request's author and people with write access can resolve conversations.";
+
+test('Resolve acts at once, shows an error inline, and refreshes after success', async () => {
+  const p = placement('first', [comment(0)]);
+  p.thread.viewerCanResolve = true;
+  const { actions, calls, refreshThreads } = commentActions(false, true);
+  showActions(p, actions);
+  expect(host.textContent).not.toContain(CANNOT_RESOLVE);
+  expect(actionButton('Unresolve')).toBeUndefined();
+  await clickAction('Resolve');
+  expect(host.querySelector('[data-review-card] [role="alert"]')?.textContent).toBe('GitHub is unavailable.');
+  expect(refreshThreads).not.toHaveBeenCalled();
+  await clickAction('Resolve');
+  expect(calls).toEqual(Array.from({ length: 2 }, () => ({ op: 'resolveThread', pr: actions.pr, vars: { threadId: 'first' } })));
+  expect(refreshThreads).toHaveBeenCalledOnce();
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+test('Unresolve shows progress, ignores a second press, refreshes and keeps focus while the card stays', async () => {
+  setPrefs('gh:7', { showResolved: true });
+  const p = placement('first', [comment(0)], true);
+  p.thread.viewerCanUnresolve = true;
+  const { actions, refreshThreads } = commentActions(false);
+  const calls: OpRequest[] = [];
+  let finish!: (result: OpResult<'unresolveThread'>) => void;
+  const gateway: Gateway = { call<N extends OpName>(request: OpRequest<N>): Promise<OpResult<N>> {
+    calls.push(request as OpRequest);
+    return new Promise<OpResult<N>>((resolve) => { finish = resolve as unknown as typeof finish; });
+  } };
+  act(() => root.render(<Review placements={[p]} userKey="gh:7" actions={{ ...actions, gateway }}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  const button = actionButton('Unresolve')!;
+  button.focus();
+  await clickAction('Unresolve');
+  expect(button.textContent).toBe('Unresolving…');
+  await clickAction('Unresolving…');
+  expect(calls).toEqual([{ op: 'unresolveThread', pr: actions.pr, vars: { threadId: 'first' } }]);
+  await act(async () => { finish({ ok: true, data: { isResolved: false } }); });
+  expect(refreshThreads).toHaveBeenCalledOnce();
+  const reopened = placement('first', [comment(0)]);
+  reopened.thread.viewerCanResolve = true;
+  act(() => root.render(<Review placements={[reopened]} userKey="gh:7" actions={{ ...actions, gateway }}>Document</Review>));
+  expect(button.textContent).toBe('Resolve');
+  expect(document.activeElement).toBe(button);
+});
+
+test('resolving a card that Show resolved hides moves focus to the next card', async () => {
+  const { actions } = commentActions(false);
+  const first = placement('first', [comment(0)]);
+  first.thread.viewerCanResolve = true;
+  const second = placement('second', [comment(1)]);
+  const render = (placements: Placement[]) => act(() => root.render(<Review placements={placements} actions={actions}>Document</Review>));
+  render([first, second]);
+  act(() => intersect(host.querySelector('[data-review-card="first"]')!, true));
+  flush();
+  const button = actionButton('Resolve')!;
+  button.focus();
+  await clickAction('Resolve');
+  expect(document.activeElement).toBe(button);
+  render([placement('first', [comment(0)], true), second]);
+  expect(host.querySelector('[data-review-card="first"]')).toBeNull();
+  expect(document.activeElement).toBe(host.querySelector('[data-review-card="second"] .rmd-thread-header'));
+});
+
+test('a viewer who cannot resolve sees why, once the card is drawn and only where commenting is allowed', () => {
+  const { actions } = commentActions(false);
+  const open = placement('first', [comment(0)]);
+  act(() => root.render(<Review placements={[open]} actions={actions}>Document</Review>));
+  expect(host.textContent).not.toContain(CANNOT_RESOLVE);
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  expect(host.textContent).toContain(CANNOT_RESOLVE);
+  expect(actionButton('Resolve')).toBeUndefined();
+  showActions(open);
+  expect(host.textContent).not.toContain(CANNOT_RESOLVE);
+
+  // A resolved thread the viewer may resolve but not unresolve also gets the note.
+  setPrefs('gh:8', { showResolved: true });
+  const resolved = placement('second', [comment(1)], true);
+  resolved.thread.viewerCanResolve = true;
+  act(() => root.render(<Review placements={[resolved]} userKey="gh:8" actions={actions}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  expect(host.textContent).toContain(CANNOT_RESOLVE);
+  expect(actionButton('Unresolve')).toBeUndefined();
 });
 
 test('permissions hide Reply independently from pending Edit and Delete', () => {

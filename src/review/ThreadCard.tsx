@@ -187,6 +187,50 @@ function ReplyComposer({ actions, threadId, close, focusHeader }: { actions: Com
     }} onDone={close} focusFallback={focusHeader} />;
 }
 
+const CANNOT_RESOLVE = "Only the pull request's author and people with write access can resolve conversations.";
+
+/** R192: Resolve and Unresolve act at once, outside the pending review. */
+function ResolveControl({ actions, thread, onResolved }: { actions: CommentActions; thread: Placement['thread']; onResolved(): void }) {
+  const { id, isResolved, viewerCanResolve, viewerCanUnresolve } = thread;
+  const [busy, setBusy] = useState<'resolve' | 'unresolve' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef(false);
+  const allowed = isResolved ? viewerCanUnresolve : viewerCanResolve;
+
+  async function toggle() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    const resolve = !isResolved;
+    setBusy(resolve ? 'resolve' : 'unresolve');
+    setError(null);
+    try {
+      const result = resolve
+        ? await actions.gateway.call({ op: 'resolveThread', pr: actions.pr, vars: { threadId: id } })
+        : await actions.gateway.call({ op: 'unresolveThread', pr: actions.pr, vars: { threadId: id } });
+      if (result.ok) {
+        if (resolve) onResolved();
+        actions.refreshThreads();
+      } else {
+        setError(result.error.message);
+      }
+    } catch {
+      setError(resolve ? 'Could not resolve this conversation. Try again.' : 'Could not unresolve this conversation. Try again.');
+    } finally {
+      inFlight.current = false;
+      setBusy(null);
+    }
+  }
+
+  if (!allowed && busy === null) return <p className="muted">{CANNOT_RESOLVE}</p>;
+  // One button whose label follows the state, so focus stays on it when the card stays in view.
+  return <>
+    <button type="button" className="rmd-thread-earlier" aria-disabled={busy !== null || undefined} onClick={() => void toggle()}>
+      {busy === 'resolve' ? 'Resolving…' : busy === 'unresolve' ? 'Unresolving…' : isResolved ? 'Unresolve' : 'Resolve'}
+    </button>
+    {error && <p role="alert">{error}</p>}
+  </>;
+}
+
 function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; first?: boolean }) {
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -283,6 +327,10 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
         }}>Reply</button>
         {replying && <ReplyComposer actions={actions} threadId={id} close={() => setReplying(false)} focusHeader={focusHeader} />}
       </>}
+      {ready && actions && <ResolveControl actions={actions} thread={placement.thread} onResolved={() => {
+        // Show resolved off hides the card: the Margin then moves focus on, as after a deleted draft.
+        if (header.current) onDraftDeleted?.(id, header.current);
+      }} />}
     </article>
   );
 });

@@ -80,6 +80,14 @@ export type FixturePr = {
   pendingReview: { id: string; commitOid: string } | null;
 };
 
+/** The comparison from a fixture PR's base to its original head, in GitHub's wire shape. */
+export function fixtureComparison(pr: FixturePr) {
+  return {
+    commits: [{ sha: HEAD_OID, author: { login: pr.author }, commit: { message: pr.title } }],
+    files: pr.files.map(({ filename, status }) => ({ filename, status })),
+  };
+}
+
 // ---------- files ----------
 
 /** CRLF on purpose: the repo must not normalise this away, so the line endings are spelled out. */
@@ -276,11 +284,33 @@ const COMMENTING = base({
   })],
 });
 
+// The submit spec's own PRs (the suite runs two workers against one mock, so no other spec opens these).
+export const SUBMIT_FILE = 'docs/review.md';
+export const SUBMIT_THREAD = 'PRRT_submit_docs';
+/** One Markdown file and one open thread: moved heads, discarding, resolving. */
+export const SUBMIT_PR = { owner: 'acme', repo: 'submit-docs', number: 1 };
+/** One Markdown file and src/app.ts: Approve has a file the reviewer has not reviewed here. */
+export const SUBMIT_APP_PR = { owner: 'acme', repo: 'submit-docs', number: 2 };
+/** The signed-in test user opened this one. */
+export const SUBMIT_AUTHOR_PR = { owner: 'acme', repo: 'submit-docs', number: 3 };
+
+const submitFile = (): FixtureFile => ({
+  filename: SUBMIT_FILE, status: 'modified', sha: '6'.repeat(40), additions: 1, deletions: 0,
+  content: ['# Release notes', '', 'The notes list every change.', '', 'Check the upgrade steps.', ''].join('\n'),
+  patch: ['@@ -2,3 +2,4 @@', ' ', '+The notes list every change.', ' ', ' Check the upgrade steps.'].join('\n'),
+});
+const submitThread = () => thread(SUBMIT_THREAD, SUBMIT_FILE, {
+  line: 3, originalLine: 3, comments: [comment({ body: 'Should the notes mention the upgrade?' })],
+});
+
 /** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
     MAIN,
     COMMENTING,
+    base({ ...SUBMIT_PR, title: 'Write the release notes', files: [submitFile()], threads: [submitThread()] }),
+    base({ ...SUBMIT_APP_PR, title: 'Notes and an app change', files: [submitFile(), appFile()] }),
+    base({ ...SUBMIT_AUTHOR_PR, title: 'My release notes', author: MOCK_VIEWER.login, viewerDidAuthor: true, files: [submitFile()] }),
     base({ ...IMAGE_PR, title: 'Review image loading', files: [
       imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
       imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),

@@ -96,6 +96,11 @@ export function createExecutor(o: ExecutorOptions): Executor {
         return graphql(Q.RMD_searchMentionable, { owner: pr.owner, repo: pr.repo, query: (v as OpVars['searchMentionable']).query }, token);
       case 'listPrFiles':
         return rest('listPrFiles', `/repos/${enc(pr.owner)}/${enc(pr.repo)}/pulls/${pr.number}/files?per_page=100&page=${(v as OpVars['listPrFiles']).page}`, token);
+      case 'compareHeads': {
+        const { fromOid } = v as OpVars['compareHeads'];
+        const { headOid } = needBound();
+        return rest('compareHeads', `/repos/${enc(pr.owner)}/${enc(pr.repo)}/compare/${enc(fromOid)}...${enc(headOid)}`, token);
+      }
       case 'getFileText': {
         const { ref, path } = v as OpVars['getFileText'];
         const b = needBound();
@@ -292,7 +297,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
     if (wantStream && !spec.stream) return { ok: false, error: gwError('invalid') };
     const token = await requireToken(req.pr);
     scopeKnownIds(req.pr, token);
-    const bound = spec.bind ? await bind(req.pr, token, req.op === 'submitReview') : null;
+    const bound = spec.bind ? await bind(req.pr, token, req.op === 'submitReview' || req.op === 'compareHeads') : null;
     if (!spec.own?.liveDraft) await checkOwnership(req, token);
     return { ok: true, req, token, up: prepare(req, bound, token) };
   }

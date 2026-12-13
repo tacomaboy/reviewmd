@@ -16,31 +16,34 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
     let started = false;
     let opening: Promise<void> | null = null;
     let ensuring: Promise<PendingReviewResult> | null = null;
+    let revision = 0;
     const listeners = new Set<() => void>();
+    const isCurrent = (at: number) => current && at === revision;
 
     function remember(next: PendingReview | null) {
       review = next;
       for (const notify of listeners) notify();
     }
 
-    async function ensure(viewedHead: string): Promise<PendingReviewResult> {
+    async function ensure(viewedHead: string, at: number): Promise<PendingReviewResult> {
       if (opening) await opening;
-      if (!current) return scopeEnded;
+      if (!isCurrent(at)) return scopeEnded;
       if (review) return { ok: true, data: { ...review, adopted: true } };
-      return ensuring ??= ensurePendingReview(gateway, pr, viewedHead, () => current).then((result) => {
-        if (current && result.ok) remember(result.data);
+      return ensuring ??= ensurePendingReview(gateway, pr, viewedHead, () => isCurrent(at)).then((result) => {
+        if (isCurrent(at) && result.ok) remember(result.data);
         return result;
-      }).finally(() => { ensuring = null; });
+      }).finally(() => { if (at === revision) ensuring = null; });
     }
 
     async function add(write: Parameters<AddToPendingReview>[0]): ReturnType<AddToPendingReview> {
       if (headOid === undefined) return { ok: false, error: { code: 'invalid', message: 'Open a file before adding a comment.' } };
-      const pending = await ensure(headOid);
+      const at = revision;
+      const pending = await ensure(headOid, at);
       if (!pending.ok) return pending;
-      if (!current) return scopeEnded;
+      if (!isCurrent(at)) return scopeEnded;
       const { reviewId: id, commitOid } = pending.data;
       const result = await write(id, commitOid !== headOid);
-      if (result.ok || !current) return result;
+      if (result.ok || !isCurrent(at)) return result;
 
       // The gateway's ownership check can report a missing or submitted review as forbidden.
       // Check the viewer's pending review before treating that error as stale.
@@ -50,25 +53,33 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
       } else if (result.error.code !== 'not_found') {
         return result;
       }
-      if (!current) return result;
+      if (!isCurrent(at)) return result;
       if (review?.reviewId === id) remember(null);
-      const replacement = await ensure(headOid);
-      if (!current) return result;
+      const replacement = await ensure(headOid, at);
+      if (!isCurrent(at)) return result;
       if (!replacement.ok) return replacement;
       const retried = await write(replacement.data.reviewId, replacement.data.commitOid !== headOid);
-      if (current && !retried.ok && retried.error.code === 'not_found' && review?.reviewId === replacement.data.reviewId) remember(null);
+      if (isCurrent(at) && !retried.ok && retried.error.code === 'not_found' && review?.reviewId === replacement.data.reviewId) remember(null);
       return retried;
     }
 
     return {
       add,
+      forget() {
+        if (!current) return;
+        revision++;
+        opening = null;
+        ensuring = null;
+        remember(null);
+      },
       start() {
         current = true;
         if (!started && headOid !== undefined) {
           started = true;
+          const at = revision;
           opening = gateway.call({ op: 'getPendingReview', pr, vars: {} }).then((result) => {
-            if (current && result.ok) remember(result.data);
-          }).catch(() => { /* Keep the pending state unknown when the read fails. */ }).finally(() => { opening = null; });
+            if (isCurrent(at) && result.ok) remember(result.data);
+          }).catch(() => { /* Keep the pending state unknown when the read fails. */ }).finally(() => { if (at === revision) opening = null; });
         }
         return () => { current = false; };
       },
@@ -86,5 +97,6 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
     hasPending: review === undefined ? undefined : review !== null,
     forceFile: review != null && review.commitOid !== headOid,
     add: scope.add,
+    forget: scope.forget,
   };
 }

@@ -4,7 +4,7 @@ export type PrRef = { owner: string; repo: string; number: number };
 
 export type OpName =
   | 'getViewer' | 'getPullRequest' | 'listPrFiles' | 'getFileText' | 'getImageBlob' | 'resolvePath'
-  | 'renderMarkdown' | 'listThreads' | 'pollPr' | 'getPendingReview' | 'createPendingReview'
+  | 'compareHeads' | 'renderMarkdown' | 'listThreads' | 'pollPr' | 'getPendingReview' | 'createPendingReview'
   | 'addDraftThread' | 'replyToThread' | 'updateDraft' | 'deleteDraft' | 'submitReview'
   | 'discardReview' | 'resolveThread' | 'unresolveThread' | 'searchMentionable' | 'getWriteAccess';
 
@@ -14,6 +14,7 @@ export interface OpVars {
   getViewer: NoVars;
   getPullRequest: NoVars;
   listPrFiles: { page: number };
+  compareHeads: { fromOid: string };
   getFileText: { ref: string; path: string }; // M1: ref must be the PR's head SHA
   getImageBlob: { sha: string };
   resolvePath: { path: string };
@@ -80,6 +81,11 @@ export interface OpData {
   getViewer: { login: string; id: number; avatarUrl: string };
   getPullRequest: PullRequestInfo;
   listPrFiles: { files: PrFile[]; nextPage: number | null };
+  compareHeads: {
+    status: 'ahead' | 'behind' | 'diverged' | 'identical'; totalCommits: number;
+    commits: { oid: string; author: string | null; headline: string }[];
+    files: { path: string; status: string }[]; filesTruncated: boolean;
+  };
   getFileText: { text: string; blobSha: string; size: number };
   getImageBlob: { base64: string; size: number };
   resolvePath: {

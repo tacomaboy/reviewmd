@@ -1,5 +1,5 @@
 // Test-only. Serves the mock GitHub on port 5199 for the end-to-end run, where the Worker's GitHub origins point at it.
-// Also answers /__health (for Playwright) and /__requests (what the mock has seen, for specs to assert on).
+// Answers /__health for Playwright and forwards /__requests and /__head to the test-only handler.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { MOCK_GITHUB_PORT } from './app.ts';
 import { createMockGitHub } from './handlers.ts';
@@ -20,11 +20,6 @@ async function toRequest(req: IncomingMessage): Promise<Request> {
 async function respond(req: IncomingMessage, out: ServerResponse): Promise<void> {
   const path = new URL(req.url ?? '/', 'http://x').pathname;
   if (path === '/__health') { out.writeHead(200, { 'content-type': 'text/plain' }).end('ok'); return; }
-  if (path === '/__requests') {
-    if (req.method === 'DELETE') mock.reset();
-    out.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(req.method === 'DELETE' ? [] : mock.requests));
-    return;
-  }
   const res = await mock.handle(await toRequest(req));
   const headers: Record<string, string | string[]> = {};
   res.headers.forEach((v, k) => { headers[k] = v; });

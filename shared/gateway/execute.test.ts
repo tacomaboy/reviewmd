@@ -158,6 +158,25 @@ describe('request shape', () => {
     expect(c.body).toBeUndefined();
   });
 
+  test('compareHeads uses the PR repo and a freshly bound head even when an older head was cached', async () => {
+    let headRefOid = OLD;
+    const path = `/repos/acme/docs/compare/${OLD}...${HEAD}`;
+    const { x, calls } = executor({
+      RMD_getPullRequest: () => gql(pullRequestData({ headRefOid, headRepository: { name: 'fork', owner: { login: 'contributor' } } })),
+      [`GET ${path}`]: () => json({ status: 'ahead', total_commits: 1, commits: [{ sha: HEAD, author: { login: 'alice' }, commit: { message: 'One more change' } }], files: [] }),
+    });
+    expect((await x.bindPr(PR)).headOid).toBe(OLD);
+    headRefOid = HEAD;
+    expect(await x.call(R('compareHeads', { fromOid: OLD }))).toEqual({
+      ok: true, data: { status: 'ahead', totalCommits: 1, commits: [{ oid: HEAD, author: 'alice', headline: 'One more change' }], files: [], filesTruncated: false },
+    });
+    expect(calls.map((c) => c.url)).toEqual([`${API}/graphql`, `${API}/graphql`, `${API}${path}`]);
+    expect(calls.at(-1)).toMatchObject({
+      method: 'GET', redirect: 'manual', body: undefined,
+      headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2026-03-10', 'user-agent': 'Review-MD/0.1.0' },
+    });
+  });
+
   test('upstream origin comes from the apiOrigin option', async () => {
     const { x, calls } = executor({ RMD_getViewer: () => gql({ viewer: { login: 'me', databaseId: 5, avatarUrl: 'u' } }) }, { apiOrigin: 'https://ghe.example.test/api/' });
     await x.call(R('getViewer', {}));

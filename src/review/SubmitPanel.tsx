@@ -1,0 +1,264 @@
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import type { Gateway, OpData, OpVars, PrFile, PrRef } from '../../shared/gateway/types';
+import { EXTERNAL_REL } from '../doc/links';
+import { canSubmit, unreviewedFiles, type FileOutcome } from './submit-rules';
+
+type ReviewEvent = OpVars['submitReview']['event'];
+
+export type SubmitReviewProps = {
+  gateway: Gateway;
+  pr: PrRef;
+  /** The head commit the page shows. */
+  headOid: string;
+  viewerDidAuthor: boolean;
+  files: PrFile[];
+  /** The file list may be missing files. */
+  incomplete: boolean;
+  /** What the page learned about each opened file (R188). */
+  outcomes: ReadonlyMap<string, FileOutcome>;
+  /** PENDING comments in the loaded threads. */
+  draftCount: number;
+  hasPending: boolean;
+  /** The adopted or known pending review, if any. */
+  reviewId: string | null;
+  forget(): void;
+  refreshThreads(): void;
+};
+
+const SUMMARY_LIMIT = 65_536;
+const LIST_LIMIT = 50;
+const HEAD_ROUNDS = 3;
+const ACK_REASON = 'Tick the box to approve the files you have not reviewed here.';
+const EVENTS: { value: ReviewEvent; label: string }[] = [
+  { value: 'COMMENT', label: 'Comment' }, { value: 'APPROVE', label: 'Approve' }, { value: 'REQUEST_CHANGES', label: 'Request changes' },
+];
+
+type Moved = { head: string; compare: OpData['compareHeads'] | null };
+
+const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
+const drafts = (n: number) => `${n} draft ${n === 1 ? 'comment' : 'comments'}`;
+
+function FirstPaths({ paths }: { paths: readonly string[] }) {
+  return <>
+    <ul>{paths.slice(0, LIST_LIMIT).map((path, i) => <li key={`${i}:${path}`}>{path}</li>)}</ul>
+    {paths.length > LIST_LIMIT && <p>and {paths.length - LIST_LIMIT} more</p>}
+  </>;
+}
+
+function NewCommits({ moved, prUrl, seen, onSeen }: { moved: Moved; prUrl: string; seen: boolean; onSeen(value: boolean): void }) {
+  const heading = useId();
+  const { compare } = moved;
+  return <section aria-labelledby={heading}>
+    <h3 id={heading}>New commits since you opened this pull request</h3>
+    {compare === null ? (
+      <p>Review-MD couldn't list the new commits. <a href={prUrl} target="_blank" rel={EXTERNAL_REL}>Open the pull request on GitHub</a> to see them.</p>
+    ) : <>
+      {compare.status === 'diverged' && <p>This pull request's history was rewritten since you opened it.</p>}
+      <ul>{compare.commits.map((c) => <li key={c.oid}>{c.author === null ? c.headline : `${c.headline} (${c.author})`}</li>)}</ul>
+      {compare.totalCommits > compare.commits.length && <p>and {compare.totalCommits - compare.commits.length} more</p>}
+      <p>Files changed:</p>
+      <FirstPaths paths={compare.files.map((f) => f.path)} />
+    </>}
+    <label><input type="checkbox" checked={seen} onChange={(event) => onSeen(event.currentTarget.checked)} /> I've seen these</label>
+  </section>;
+}
+
+/** R185, R189, R190: the header's Submit review button, its panel, and Discard review. */
+export function SubmitReview(p: SubmitReviewProps) {
+  const { gateway, pr, headOid, viewerDidAuthor, draftCount } = p;
+  const panelId = useId();
+  const headingId = useId();
+  const reasonId = useId();
+  const summaryId = useId();
+  const opener = useRef<HTMLButtonElement>(null);
+  const summaryField = useRef<HTMLTextAreaElement>(null);
+  const discardButton = useRef<HTMLButtonElement>(null);
+  const keepButton = useRef<HTMLButtonElement>(null);
+  const inFlight = useRef(false);
+  const [open, setOpen] = useState(false);
+  const [summary, setSummary] = useState('');
+  const [chosen, setChosen] = useState<ReviewEvent>('COMMENT');
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [moved, setMoved] = useState<Moved | null>(null);
+  const [seen, setSeen] = useState(false);
+  const [busy, setBusy] = useState<'submit' | 'discard' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+  const event: ReviewEvent = viewerDidAuthor ? 'COMMENT' : chosen;
+  const prUrl = `https://github.com/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}/pull/${pr.number}`;
+
+  // R194: O(files) once per opening or change of the file facts, never per keystroke.
+  const unreviewed = useMemo(() => open ? unreviewedFiles(p.files, p.outcomes) : [], [open, p.files, p.outcomes]);
+  // A moved head belongs to the head the page showed when it was found.
+  const movedNow = moved !== null && moved.head !== headOid ? moved : null;
+  const rules = canSubmit({
+    event, summary, draftCount, viewerDidAuthor, headMoved: movedNow !== null, newCommitsSeen: seen, unreviewed, acknowledged,
+  });
+  const check = rules.ok && event === 'APPROVE' && p.incomplete && !acknowledged ? { ok: false as const, reason: ACK_REASON } : rules;
+  const showAck = event === 'APPROVE' && (unreviewed.length > 0 || p.incomplete);
+
+  useEffect(() => { if (open) summaryField.current?.focus(); }, [open]);
+  useEffect(() => { if (confirming) keepButton.current?.focus(); }, [confirming]);
+
+  function close() {
+    setOpen(false);
+    setConfirming(false);
+    setError(null);
+    opener.current?.focus();
+  }
+
+  function finish(message: string) {
+    p.refreshThreads();
+    p.forget();
+    setSummary('');
+    setChosen('COMMENT');
+    setAcknowledged(false);
+    setMoved(null);
+    setSeen(false);
+    setAnnouncement(message);
+    close();
+  }
+
+  async function findReview(): Promise<{ ok: true; id: string | null } | { ok: false; message: string }> {
+    if (p.reviewId !== null) return { ok: true, id: p.reviewId };
+    const pending = await gateway.call({ op: 'getPendingReview', pr, vars: {} });
+    return pending.ok ? { ok: true, id: pending.data?.reviewId ?? null } : { ok: false, message: pending.error.message };
+  }
+
+  async function submit() {
+    if (inFlight.current || !check.ok) return;
+    inFlight.current = true;
+    setBusy('submit');
+    setError(null);
+    setAnnouncement('');
+    const body = summary.trim() === '' ? '' : summary;
+    let known = movedNow;
+    let seenNow = seen;
+    try {
+      for (let round = 0; ; round++) {
+        // 1. The head as it is now.
+        const fresh = await gateway.call({ op: 'getPullRequest', pr, vars: {} });
+        if (!fresh.ok) { setError(fresh.error.message); return; }
+        const head = fresh.data.headOid;
+        // 2. New commits since the page's head: shown, and Approve or Request changes waits for "I've seen these".
+        if (head === headOid) {
+          known = null;
+          setMoved(null);
+        } else if (known?.head !== head) {
+          const compare = await gateway.call({ op: 'compareHeads', pr, vars: { fromOid: headOid } }).catch(() => null);
+          known = { head, compare: compare?.ok ? compare.data : null };
+          seenNow = false;
+          setMoved(known);
+          setSeen(false);
+        }
+        if (event !== 'COMMENT' && known !== null && !seenNow) return;
+        // 3. The pending review, or a new one on the head just read.
+        const found = await findReview();
+        if (!found.ok) { setError(found.message); return; }
+        let reviewId = found.id;
+        if (reviewId === null) {
+          const created = await gateway.call({ op: 'createPendingReview', pr, vars: { commitOid: head } });
+          if (!created.ok) { setError(created.error.message); return; }
+          reviewId = created.data.reviewId;
+        }
+        // 4. Send, bound to that head.
+        const result = await gateway.call({ op: 'submitReview', pr, vars: { reviewId, event, body, expectedHeadOid: head } });
+        if (result.ok) {
+          finish('Your review was submitted.');
+          return;
+        }
+        if (result.error.code === 'head_moved' && round + 1 < HEAD_ROUNDS) continue;
+        // The review the page knew may have been sent or deleted elsewhere: read it afresh next time.
+        if (result.error.code === 'not_found' && p.reviewId === reviewId) p.forget();
+        setError(result.error.message);
+        return;
+      }
+    } catch {
+      setError('Could not submit your review. Try again.');
+    } finally {
+      inFlight.current = false;
+      setBusy(null);
+    }
+  }
+
+  async function discard() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy('discard');
+    setError(null);
+    setAnnouncement('');
+    try {
+      const found = await findReview();
+      if (!found.ok) { setError(found.message); return; }
+      if (found.id !== null) {
+        const result = await gateway.call({ op: 'discardReview', pr, vars: { reviewId: found.id } });
+        if (!result.ok) { setError(result.error.message); return; }
+      }
+      finish('Your pending review was discarded.');
+    } catch {
+      setError('Could not discard your pending review. Try again.');
+    } finally {
+      inFlight.current = false;
+      setBusy(null);
+    }
+  }
+
+  function keep() {
+    setConfirming(false);
+    setError(null);
+    discardButton.current?.focus();
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== 'Escape' || e.nativeEvent.isComposing || busy !== null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (confirming) keep();
+    else close();
+  }
+
+  return <div className="rmd-submit">
+    <button type="button" ref={opener} aria-expanded={open} aria-controls={open ? panelId : undefined}
+      onClick={() => (open ? close() : setOpen(true))}>
+      {draftCount > 0 ? `Submit review (${draftCount})` : 'Submit review'}
+    </button>
+    <div aria-live="polite" role="status">{announcement}</div>
+    {open && <div id={panelId} role="dialog" aria-labelledby={headingId} className="panel" onKeyDown={onKeyDown}>
+      <h2 id={headingId}>Submit review</h2>
+      {!viewerDidAuthor && <div role="radiogroup" aria-label="Kind of review">
+        {EVENTS.map(({ value, label }) => <label key={value}>
+          <input type="radio" name={`${panelId}-event`} value={value} checked={chosen === value} disabled={busy !== null}
+            onChange={() => setChosen(value)} /> {label}
+        </label>)}
+      </div>}
+      <label htmlFor={summaryId}>Summary</label>
+      <textarea id={summaryId} ref={summaryField} value={summary} maxLength={SUMMARY_LIMIT} readOnly={busy !== null}
+        onChange={(e) => { setSummary(e.currentTarget.value); }} />
+      {showAck && <div data-role="acknowledgement">
+        <label>
+          <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.currentTarget.checked)} />{' '}
+          {unreviewed.length > 0
+            ? `Approving also approves ${files(unreviewed.length)} you have not reviewed here.`
+            : 'This pull request has more files than Review-MD could list. Approving also approves them.'}
+        </label>
+        {unreviewed.length > 0 && <FirstPaths paths={unreviewed} />}
+        {unreviewed.length > 0 && p.incomplete && <p>This pull request has more files than Review-MD could list. Approving also approves them.</p>}
+      </div>}
+      {movedNow && <NewCommits moved={movedNow} prUrl={prUrl} seen={seen} onSeen={setSeen} />}
+      {error && <p role="alert">{error}</p>}
+      <button type="button" disabled={busy !== null || !check.ok} aria-describedby={check.ok ? undefined : reasonId}
+        onClick={() => void submit()}>{busy === 'submit' ? 'Submitting…' : 'Submit review'}</button>
+      {!check.ok && <p id={reasonId}>{check.reason}</p>}
+      {p.hasPending && <div>
+        <button type="button" ref={discardButton} aria-expanded={confirming} disabled={busy !== null}
+          onClick={() => { setError(null); setConfirming(true); }}>Discard review</button>
+        {confirming && <div>
+          <p>Discard your pending review? Its {drafts(draftCount)} will be deleted.</p>
+          <button type="button" disabled={busy !== null} onClick={() => void discard()}>{busy === 'discard' ? 'Discarding…' : 'Discard'}</button>
+          <button type="button" ref={keepButton} disabled={busy !== null} onClick={keep}>Keep</button>
+        </div>}
+      </div>}
+    </div>}
+  </div>;
+}

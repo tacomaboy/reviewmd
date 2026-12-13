@@ -78,6 +78,7 @@ const TABLE: Record<OpName, { good: unknown[]; bad: unknown[] }> = {
   getPendingReview: { good: [{}], bad: [{ x: 1 }] },
   getWriteAccess: { good: [{}], bad: [{ x: 1 }] },
   listPrFiles: { good: [{ page: 1 }, { page: 30 }], bad: [{}, { page: 0 }, { page: 31 }, { page: 1.5 }, { page: '1' }, { page: 1, x: 1 }] },
+  compareHeads: { good: [{ fromOid: SHA }, { fromOid: SHA.toUpperCase() }], bad: [{}, { fromOid: 'main' }, { fromOid: SHA.slice(1) }, { fromOid: SHA, toOid: SHA }] },
   getFileText: {
     good: [{ ref: SHA, path: 'a.md' }],
     bad: [{ ref: SHA }, { path: 'a.md' }, { ref: 'main', path: 'a.md' }, { ref: SHA.slice(1), path: 'a.md' }, { ref: SHA, path: 'a.md', x: 1 }, { ref: 5, path: 'a.md' }],
@@ -170,7 +171,11 @@ describe('per-op vars validation', () => {
 describe('CATALOG flags', () => {
   const WRITES = ['createPendingReview', 'addDraftThread', 'replyToThread', 'updateDraft', 'deleteDraft', 'submitReview', 'discardReview', 'resolveThread', 'unresolveThread'];
   const STREAM = ['getFileText', 'getImageBlob', 'listPrFiles', 'listThreads', 'pollPr', 'renderMarkdown', 'searchMentionable'];
-  const BIND = ['getFileText', 'resolvePath', 'createPendingReview', 'addDraftThread', 'submitReview'];
+  const BIND = ['compareHeads', 'getFileText', 'resolvePath', 'createPendingReview', 'addDraftThread', 'submitReview'];
+
+  test('compareHeads is bound, read-only REST and returns decoded data', () => {
+    expect(CATALOG.compareHeads).toMatchObject({ bind: true, write: false, gql: false, stream: false });
+  });
 
   test('write flags', () => {
     for (const op of Object.keys(CATALOG) as OpName[]) expect(CATALOG[op].write, op).toBe(WRITES.includes(op));

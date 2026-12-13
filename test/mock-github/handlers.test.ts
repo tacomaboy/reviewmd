@@ -7,7 +7,7 @@ import { WriteLimiter } from '../../shared/gateway/limiter.ts';
 import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
-import { FIXTURE_COUNTS, HEAD_OID, MAIN_PR } from './fixtures.ts';
+import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, MAIN_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
 import { createMockGitHub } from './handlers.ts';
 
 const API = 'https://api.github.com';
@@ -45,6 +45,81 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect(await call('resolvePath', { path: 'docs/spec.md' })).toMatchObject({ ok: true, data: { kind: 'file' } });
     expect(await call('resolvePath', { path: 'docs/nope.md' })).toMatchObject({ ok: true, data: { kind: 'missing' } });
     expect(await call('getImageBlob', { sha: '9'.repeat(40) })).toMatchObject({ ok: true });
+  });
+
+  test('compares the fixture base and head, or returns an empty comparison for identical heads', async () => {
+    const { call, mock } = setup();
+    expect(await call('compareHeads', { fromOid: BASE_OID })).toMatchObject({
+      ok: true, data: { status: 'ahead', totalCommits: 1, commits: [{ oid: HEAD_OID, author: 'writer-a' }], files: expect.arrayContaining([{ path: 'src/app.ts', status: 'modified' }]) },
+    });
+    expect(await call('compareHeads', { fromOid: HEAD_OID })).toEqual({
+      ok: true, data: { status: 'identical', totalCommits: 0, commits: [], files: [], filesTruncated: false },
+    });
+    expect(mock.requests.at(-1)).toEqual({ method: 'GET', path: `/repos/acme/docs/compare/${HEAD_OID}...${HEAD_OID}`, op: 'compareHeads', status: 200 });
+  });
+
+  test('POST /__head moves a fixture and supplies its comparison, and DELETE /__requests restores all heads', async () => {
+    const { call, mock } = setup();
+    const nextHead = 'd'.repeat(40);
+    const otherPr = { ...MAIN_PR, number: 2 };
+    const otherHead = 'e'.repeat(40);
+    const moveHead = (pr: PrRef, headOid: string) => mock.handle(new Request(`${API}/__head`, {
+      method: 'POST', body: JSON.stringify({
+        ...pr, headOid, commits: [{ sha: headOid, commit: { message: 'Update guide', author: { name: 'Fixture writer' } }, author: null }],
+        files: [{ filename: 'docs/guide.md', status: 'modified' }],
+      }),
+    }));
+    expect((await moveHead(MAIN_PR, nextHead)).ok).toBe(true);
+    expect(await call('getPullRequest', {})).toMatchObject({ ok: true, data: { headOid: nextHead } });
+    expect(await call('pollPr', {})).toMatchObject({ ok: true, data: { headOid: nextHead } });
+    expect(await call('compareHeads', { fromOid: HEAD_OID })).toEqual({
+      ok: true, data: {
+        status: 'ahead', totalCommits: 1, commits: [{ oid: nextHead, author: 'Fixture writer', headline: 'Update guide' }],
+        files: [{ path: 'docs/guide.md', status: 'modified' }], filesTruncated: false,
+      },
+    });
+    expect((await moveHead(otherPr, otherHead)).ok).toBe(true);
+    expect(await call('getPullRequest', {}, otherPr)).toMatchObject({ ok: true, data: { headOid: otherHead } });
+    // DELETE /__head puts one PR back and keeps the request log, which other specs read.
+    const logged = mock.requests.length;
+    const restore = await mock.handle(new Request(`${API}/__head`, { method: 'DELETE', body: JSON.stringify(otherPr) }));
+    expect(restore.ok).toBe(true);
+    expect(mock.requests.length).toBeGreaterThanOrEqual(logged);
+    expect(await call('getPullRequest', {}, otherPr)).toMatchObject({ ok: true, data: { headOid: HEAD_OID } });
+    expect(await call('getPullRequest', {})).toMatchObject({ ok: true, data: { headOid: nextHead } });
+    expect((await mock.handle(new Request(`${API}/__head`, { method: 'DELETE', body: '{}' }))).status).toBe(400);
+    expect((await mock.handle(new Request(`${API}/__head`, {
+      method: 'DELETE', body: JSON.stringify({ owner: 'nobody', repo: 'nothing', number: 1 }),
+    }))).status).toBe(404);
+    expect((await moveHead(otherPr, otherHead)).ok).toBe(true);
+    const reset = await mock.handle(new Request(`${API}/__requests`, { method: 'DELETE' }));
+    expect(await reset.json()).toEqual([]);
+    expect(mock.requests).toEqual([]);
+    expect(await call('getPullRequest', {})).toMatchObject({ ok: true, data: { headOid: HEAD_OID } });
+    expect(await call('getPullRequest', {}, otherPr)).toMatchObject({ ok: true, data: { headOid: HEAD_OID } });
+    expect(await call('compareHeads', { fromOid: nextHead })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+  });
+
+  test('the submit spec PRs are separate: one thread, an unreviewed source file, and a PR the viewer opened', async () => {
+    const { call } = setup();
+    const paths = async (pr: PrRef) => {
+      const files = await call('listPrFiles', { page: 1 }, pr);
+      if (!files.ok) throw new Error('files');
+      return files.data.files.map((f) => f.path);
+    };
+    expect(await paths(SUBMIT_PR)).toEqual([SUBMIT_FILE]);
+    expect(await paths(SUBMIT_APP_PR)).toEqual([SUBMIT_FILE, 'src/app.ts']);
+    expect(await paths(SUBMIT_AUTHOR_PR)).toEqual([SUBMIT_FILE]);
+    expect(await call('getPullRequest', {}, SUBMIT_PR)).toMatchObject({ ok: true, data: { viewerDidAuthor: false, headOid: HEAD_OID } });
+    expect(await call('getPullRequest', {}, SUBMIT_AUTHOR_PR)).toMatchObject({ ok: true, data: { viewerDidAuthor: true } });
+    for (const pr of [SUBMIT_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR]) {
+      expect(await call('getPendingReview', {}, pr)).toMatchObject({ ok: true, data: null });
+    }
+    const threads = await call('listThreads', { after: null }, SUBMIT_PR);
+    if (!threads.ok) throw new Error('threads');
+    expect(threads.data.threads.map((t) => [t.id, t.isResolved, t.viewerCanResolve])).toEqual([[SUBMIT_THREAD, false, true]]);
+    expect(await call('resolveThread', { threadId: SUBMIT_THREAD }, SUBMIT_PR)).toMatchObject({ ok: true });
+    expect(await call('unresolveThread', { threadId: SUBMIT_THREAD }, SUBMIT_PR)).toMatchObject({ ok: true });
   });
 
   test('file text keeps CRLF in docs/guide.md, and is LF in spec.md', async () => {

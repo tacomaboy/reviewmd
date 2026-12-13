@@ -244,6 +244,30 @@ const DECODERS: { [N in OpName]: Decoder<N> } = {
     const next = nextPageFromLink(res.headers);
     return { files, nextPage: next !== null && next <= 30 ? next : null };
   },
+  compareHeads: (b) => {
+    const data = rec(b);
+    const status = str(data['status']);
+    if (status !== 'ahead' && status !== 'behind' && status !== 'diverged' && status !== 'identical') throw new ShapeError('status');
+    const files = data['files'] === undefined ? [] : arr(data['files']);
+    return {
+      status, totalCommits: num(data['total_commits']),
+      // GitHub returns commits in chronological order.
+      commits: arr(data['commits']).slice(-50).map((x) => {
+        const c = rec(x);
+        const commit = rec(c['commit']);
+        return {
+          oid: str(c['sha']), author: login(c['author']) ?? strOrNull(field(commit['author'], 'name')),
+          headline: /^[^\r\n]{0,200}/u.exec(str(commit['message']))![0],
+        };
+      }),
+      files: files.slice(0, 300).map((x) => {
+        const f = rec(x);
+        return { path: str(f['filename']), status: str(f['status']) };
+      }),
+      // GitHub sends at most 300 files and does not report the full file count.
+      filesTruncated: files.length >= 300,
+    };
+  },
   getFileText: (b) => {
     if (Array.isArray(b)) fail('invalid');
     const f = rec(b);

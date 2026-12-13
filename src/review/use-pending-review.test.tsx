@@ -71,6 +71,32 @@ test('loads an existing empty pending review once before any add and marks a dif
   expect(calls.map(({ op }) => op)).toEqual(['getPendingReview']);
 });
 
+test('forget clears the pending review and the next add creates one on the viewed head', async () => {
+  const { calls, render, state } = setup([{ reviewId: 'old', commitOid: 'b'.repeat(40), draftCount: 1 }, null]);
+  await render();
+  expect(state()).toMatchObject({ reviewId: 'old', hasPending: true, forceFile: true });
+  act(() => { state().forget(); });
+  expect(state()).toMatchObject({ reviewId: null, hasPending: false, forceFile: false });
+  const write = vi.fn(async (_id: string, _forceFile: boolean) => saved);
+  await act(async () => { expect(await state().add(write)).toEqual(saved); });
+  expect(calls.at(-1)).toEqual({ op: 'createPendingReview', pr, vars: { commitOid: head } });
+  expect(write.mock.calls).toEqual([['created', false]]);
+  expect(state().reviewId).toBe('created');
+});
+
+test('forget ignores an opening read that returns an already cleared review', async () => {
+  let finish!: (review: OpData['getPendingReview']) => void;
+  const reading = new Promise<OpData['getPendingReview']>((resolve) => { finish = resolve; });
+  const { render, state } = setup([reading]);
+  await render();
+  expect(state().hasPending).toBeUndefined();
+  await act(async () => {
+    state().forget();
+    finish({ reviewId: 'old', commitOid: head, draftCount: 1 });
+  });
+  expect(state()).toMatchObject({ reviewId: null, hasPending: false });
+});
+
 test('forgets a missing review, ensures a new one and retries the add once', async () => {
   const { calls, render, state } = setup(['old', null]);
   await render();

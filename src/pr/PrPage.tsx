@@ -1,8 +1,11 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
 import type { DocumentViewProps } from '../doc/DocumentView';
+import type { FileOutcome } from '../review/submit-rules';
+import { SubmitReview } from '../review/SubmitPanel';
+import type { ReviewThread } from '../review/threads';
 import { usePendingReview } from '../review/use-pending-review';
 import type { UserKey } from '../storage/prefs';
 import { FileList } from './FileList';
@@ -153,9 +156,10 @@ function LazyDocumentView(props: DocumentViewProps) {
   );
 }
 
-function OpenFile({ gateway, pr, file, data, userKey, commenting }: {
+function OpenFile({ gateway, pr, file, data, userKey, commenting, onOutcome }: {
   gateway: Gateway; pr: PrRef; file: string; data: PrData; userKey?: UserKey | null;
   commenting?: Omit<NonNullable<DocumentViewProps['commenting']>, 'blobSha' | 'patch'>;
+  onOutcome: NonNullable<DocumentViewProps['onOutcome']>;
 }) {
   const opened = markdownFiles(data.files).openable.find((f) => f.path === file);
   return (
@@ -164,7 +168,7 @@ function OpenFile({ gateway, pr, file, data, userKey, commenting }: {
         <>
           <h2>{file}</h2>
           {/* ci-lazy-e2e #2: keyed by file, so a failure panel never outlives a switch to another file. */}
-          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} threads={data.threads} userKey={userKey}
+          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} threads={data.threads} userKey={userKey} onOutcome={onOutcome}
             commenting={commenting && { ...commenting, blobSha: opened.blobSha, patch: opened.patch }} />
         </>
       ) : (
@@ -175,13 +179,38 @@ function OpenFile({ gateway, pr, file, data, userKey, commenting }: {
   );
 }
 
+const NO_OUTCOMES: ReadonlyMap<string, FileOutcome> = new Map();
+
+/** Draft comments in the loaded threads: the N of "Submit review (N)". */
+function countPending(threads: ReviewThread[] | null): number {
+  let n = 0;
+  for (const t of threads ?? []) for (const c of t.comments) if (c.state === 'PENDING') n++;
+  return n;
+}
+
 export function PrPage(p: PrPageProps) {
   const { pr, gateway, onLoaded } = p;
   // Only what changes who can read the PR reloads it: the keys locking or unlocking, or a key for this owner coming or going.
   const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
   const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}`;
   const { load, reload, refreshThreads } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker');
-  const { hasPending, forceFile, add } = usePendingReview(gateway, pr, load.status === 'ready' ? load.data.info.headOid : undefined, p.userKey);
+  const headOid = load.status === 'ready' ? load.data.info.headOid : undefined;
+  const { reviewId, hasPending, forceFile, add, forget } = usePendingReview(gateway, pr, headOid, p.userKey);
+  // R188: what each opened file turned out to be, for this PR at this head, in memory only.
+  const prKey = `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
+  const [outcomes, setOutcomes] = useState<{ key: string; map: ReadonlyMap<string, FileOutcome> }>(() => ({ key: '', map: NO_OUTCOMES }));
+  const reportOutcome = useCallback(({ path, headOid: at, outcome }: { path: string; headOid: string; outcome: FileOutcome }) => {
+    // Only the head the page shows: a late report about another head must not replace this head's facts.
+    if (at !== headOid) return;
+    const key = `${prKey}@${at}`;
+    setOutcomes((previous) => {
+      const base = previous.key === key ? previous.map : NO_OUTCOMES;
+      return base.get(path) === outcome ? previous : { key, map: new Map(base).set(path, outcome) };
+    });
+  }, [prKey, headOid]);
+  const fileOutcomes = headOid !== undefined && outcomes.key === `${prKey}@${headOid}` ? outcomes.map : NO_OUTCOMES;
+  const loadedThreads = load.status === 'ready' ? load.data.threads : null;
+  const draftCount = useMemo(() => countPending(loadedThreads), [loadedThreads]);
   // While the load is in error, ANY vault event may be the fix (a replaced key for the same owner), so it reloads once per event.
   // While loaded, ordinary events do not reload: only the quiet key above (locking, or a key for this owner coming or going) does, and the hook handles that itself.
   const seenVault = useRef(p.vault);
@@ -216,18 +245,21 @@ export function PrPage(p: PrPageProps) {
   const { data } = load;
   const tokenKind: TokenKind | null = p.mode === 'vault' ? (p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.kind ?? null) : null;
   const states = prStates(data.info, data.access, { mode: p.mode, tokenKind });
+  const pending = hasPending ?? draftCount > 0;
   return (
     <section className="pr">
       <h1>{data.info.title}</h1>
       <p className="muted">
         {title}{data.info.author ? ` · by ${data.info.author}` : ''}{data.info.isDraft ? ' · Draft' : ''}
       </p>
+      {states.canComment ? <SubmitReview gateway={gateway} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
+        files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={draftCount} hasPending={pending}
+        reviewId={reviewId} forget={forget} refreshThreads={refreshThreads} /> : null}
       {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
       <StateBanner reasons={states.reasons} />
       {p.file !== undefined ? (
-        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} commenting={states.canComment ? {
-          add, forceFile, refreshThreads, participants: data.info.participants,
-          hasPending: hasPending ?? (data.threads?.some((t) => t.comments.some((c) => c.state === 'PENDING')) ?? false),
+        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} onOutcome={reportOutcome} commenting={states.canComment ? {
+          add, forceFile, refreshThreads, participants: data.info.participants, hasPending: pending,
         } : undefined} />
       ) : (
         <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />

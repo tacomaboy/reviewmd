@@ -45,4 +45,6 @@ Installs run with `ignore-scripts=true` (see `.npmrc`). No package needs an inst
 
 ## Host your own copy
 
+The app and vault must be same-site. Use one domain and its `vault.` subdomain, two Workers on the same account's `workers.dev` subdomain, or two ports on `localhost`. Avoid sharing the account's `workers.dev` subdomain with Workers you do not trust.
+
 Coming in a later task.

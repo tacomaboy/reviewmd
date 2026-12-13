@@ -46,6 +46,7 @@ export const CATALOG: Record<OpName, OpSpec> = {
   getViewer: op({}),
   getPullRequest: op({}),
   listPrFiles: op({ gql: false, stream: true, fields: { page: { k: 'int', min: 1, max: 30 } } }),
+  compareHeads: op({ gql: false, bind: true, fields: { fromOid: sha } }),
   getFileText: op({ gql: false, stream: true, bind: true, fields: { ref: sha, path: { k: 'path' } } }),
   getImageBlob: op({ gql: false, stream: true, fields: { sha } }),
   resolvePath: op({ bind: true, fields: { path: { k: 'path' } } }),

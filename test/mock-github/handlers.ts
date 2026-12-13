@@ -2,7 +2,7 @@
 // operation name AND the exact stored query text. Anything else is a 404, so a request outside the catalog fails loudly.
 // Never imported by src/, worker/, vault/ or shared/, and never part of a build.
 import * as Q from '../../shared/gateway/queries.ts';
-import { BASE_OID, CAMO_IMAGE, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_PR, IMAGE_SHA, INSTALLED_OWNERS, MAPPED_IMAGE, fixtureImageBlobs, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
+import { BASE_OID, CAMO_IMAGE, escapeHtml, HEAD_OID, IMAGE_BASE64, IMAGE_PR, IMAGE_SHA, INSTALLED_OWNERS, MAPPED_IMAGE, fixtureComparison, fixtureImageBlobs, fixturePrs, type FixtureComment, type FixtureFile, type FixturePr, type FixtureThread } from './fixtures.ts';
 import { MOCK_APP, MOCK_VIEWER } from './app.ts';
 
 export type RecordedRequest = { method: string; path: string; op: string | null; status: number };
@@ -17,6 +17,7 @@ export type MockGitHub = {
 const PAGE_SIZE = 100;
 const THREAD_PAGE = 50;
 const NOT_FOUND_MESSAGE = 'Not Found';
+const COMPARE_PATH = /^\/repos\/([^/]+)\/([^/]+)\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/i;
 
 // GraphQL: operation name -> the one query text the app sends for it.
 const QUERIES = new Map<string, string>();
@@ -48,6 +49,7 @@ const toBase64 = (text: string) => {
 
 type Rec = Record<string, unknown>;
 const isRec = (x: unknown): x is Rec => typeof x === 'object' && x !== null && !Array.isArray(x);
+type HeadMove = { fromOid: string; headOid: string; commits: unknown[]; files: unknown[] };
 type GqlResult = { data?: unknown; errors?: Array<{ type: string; message: string }> };
 const gqlNotFound = (what: string): GqlResult => ({ data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: `Could not resolve to a ${what}.` }] });
 const gqlUnprocessable = (message: string): GqlResult => ({ data: null, errors: [{ type: 'UNPROCESSABLE', message }] });
@@ -55,6 +57,7 @@ const gqlUnprocessable = (message: string): GqlResult => ({ data: null, errors: 
 export function createMockGitHub(): MockGitHub {
   const prs: FixturePr[] = fixturePrs();
   const requests: RecordedRequest[] = [];
+  const movedHeads = new Map<FixturePr, HeadMove>();
   const codes = new Map<string, { challenge: string; redirectUri: string }>();
   const refreshTokens = new Set<string>();
   const revoked = new Set<string>();
@@ -275,12 +278,14 @@ export function createMockGitHub(): MockGitHub {
   }
 
   const prId = (p: FixturePr) => `PR_${p.owner}_${p.repo}_${p.number}`;
-  const headOf = (_p: FixturePr) => HEAD_OID;
+  const headOf = (p: FixturePr) => movedHeads.get(p)?.headOid ?? HEAD_OID;
   const baseOf = (_p: FixturePr) => BASE_OID;
 
   // ---------- REST ----------
 
   const link = (url: URL, page: number) => { const u = new URL(url); u.searchParams.set('page', String(page)); return `<${u.toString()}>; rel="next"`; };
+  const comparison = (status: 'ahead' | 'identical', commits: unknown[], files: unknown[]) =>
+    json(200, { status, total_commits: commits.length, commits, files });
 
   async function handleRest(req: Request, url: URL, token: string): Promise<Response | null> {
     const path = url.pathname;
@@ -301,6 +306,21 @@ export function createMockGitHub(): MockGitHub {
         additions: f.additions, deletions: f.deletions, changes: f.additions + f.deletions, ...(f.patch !== undefined ? { patch: f.patch } : {}),
       }));
       return json(200, body, page * per < p.files.length ? { link: link(url, page + 1) } : {});
+    }
+    m = COMPARE_PATH.exec(path);
+    if (method === 'GET' && m) {
+      const [, owner, repo, from, to] = m.map((part) => part.toLowerCase());
+      for (const p of prs) {
+        if (p.owner.toLowerCase() !== owner || p.repo.toLowerCase() !== repo || headOf(p) !== to || !visible(p, token)) continue;
+        if (from === to) return comparison('identical', [], []);
+        const move = movedHeads.get(p);
+        if (move && from === move.fromOid) return comparison('ahead', move.commits, move.files);
+        if (from === baseOf(p) && to === HEAD_OID) {
+          const { commits, files } = fixtureComparison(p);
+          return comparison('ahead', commits, files);
+        }
+      }
+      return notFound();
     }
     m = /^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/.exec(path);
     if (method === 'GET' && m) {
@@ -430,15 +450,54 @@ export function createMockGitHub(): MockGitHub {
 
   const REST_OPS: Array<[RegExp, string]> = [
     [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/files$/, 'listPrFiles'],
+    [COMPARE_PATH, 'compareHeads'],
     [/^\/repos\/[^/]+\/[^/]+\/contents\/.+$/, 'getFileText'],
     [/^\/repos\/[^/]+\/[^/]+\/git\/blobs\/[0-9a-f]{40}$/i, 'getImageBlob'],
   ];
 
+  function reset() {
+    requests.length = 0;
+    movedHeads.clear();
+  }
+
+  async function moveHead(req: Request): Promise<Response> {
+    const move: unknown = await req.json().catch(() => null);
+    const invalid = () => json(400, { message: 'That head change was not valid.' });
+    if (!isRec(move)) return invalid();
+    const { owner, repo, number, headOid, commits, files } = move;
+    if (typeof owner !== 'string' || typeof repo !== 'string' || !Number.isSafeInteger(number)
+      || typeof headOid !== 'string' || !/^[0-9a-f]{40}$/i.test(headOid) || !Array.isArray(commits) || !Array.isArray(files)) return invalid();
+    const pr = findPr(owner, repo, number);
+    if (!pr) return notFound();
+    movedHeads.set(pr, { fromOid: headOf(pr), headOid: headOid.toLowerCase(), commits, files });
+    return json(200, { ok: true });
+  }
+
+  /** Puts one fixture PR back on its own head, leaving the request log alone (other specs read it). */
+  async function restoreHead(req: Request): Promise<Response> {
+    const target: unknown = await req.json().catch(() => null);
+    if (!isRec(target)) return json(400, { message: 'That head change was not valid.' });
+    const { owner, repo, number } = target;
+    if (typeof owner !== "string" || typeof repo !== "string" || !Number.isSafeInteger(number)) {
+      return json(400, { message: 'That head change was not valid.' });
+    }
+    const pr = findPr(owner, repo, number);
+    if (!pr) return notFound();
+    movedHeads.delete(pr);
+    return json(200, { ok: true });
+  }
+
   return {
     requests,
-    reset() { requests.length = 0; },
+    reset,
     async handle(req: Request): Promise<Response> {
       const url = new URL(req.url);
+      if (url.pathname === '/__requests') {
+        if (req.method === 'DELETE') reset();
+        return json(200, requests);
+      }
+      if (url.pathname === '/__head' && req.method === 'POST') return moveHead(req);
+      if (url.pathname === '/__head' && req.method === 'DELETE') return restoreHead(req);
       const note: { op: string | null } = { op: null };
       let res: Response;
       try {

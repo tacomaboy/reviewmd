@@ -10,7 +10,7 @@ import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
 import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
 import { sourceInput } from './source-state';
-import { createReviewEditor, type ReviewEditor } from './renderer/editor';
+import { createReviewEditor, DocumentTooComplex, type ReviewEditor } from './renderer/editor';
 import * as sourcemap from './sourcemap';
 import { guarded } from './test-support/inprocess-worker';
 
@@ -556,6 +556,33 @@ describe('DocumentView', () => {
     const { gw } = gateway({ ok: false, error: { code: 'invalid', message: 'x' } });
     await show(gw, { guard: okGuard(), createEditor: vi.fn() });
     expect(host.querySelector('a')?.getAttribute('href')).toBe(GITHUB);
+  });
+
+  test('R188: reports the opened file as ok, coarse or too_large, with its path and head', async () => {
+    const fine = (t: string): GuardResult => {
+      const r = okResult(t) as Extract<GuardResult, { status: 'ok' }>;
+      return { ...r, doc: { ...r.doc, map: { coarse: false, blocks: [] } } as unknown as GuardedText };
+    };
+    const plain = { info: sourceInput('x'), syntax: false } as unknown as GuardedSource;
+    const cases: [string, DocumentViewProps['deps'], OpResult<'getFileText'>, string][] = [
+      ['ok', { guard: async (t) => fine(t), createEditor: async () => fakeEditor() }, fileOk('# hi\n'), 'ok'],
+      ['coarse', { guard: okGuard(), createEditor: async () => fakeEditor() }, fileOk('# hi\n'), 'coarse'],
+      ['guard too_large', { guard: async () => ({ status: 'too_large' }), createEditor: vi.fn() }, fileOk('x'), 'too_large'],
+      ['guard timeout', { guard: async () => ({ status: 'timeout', source: plain }), createEditor: vi.fn() }, fileOk('x'), 'too_large'],
+      ['GitHub refused', { guard: okGuard(), createEditor: vi.fn() }, { ok: false, error: { code: 'invalid', message: 'x' } }, 'too_large'],
+      ['too complex to draw', { guard: async (t) => fine(t), createEditor: async () => { throw new DocumentTooComplex(); } }, fileOk('# hi\n'), 'too_large'],
+    ];
+    for (const [, deps, file, outcome] of cases) {
+      const onOutcome = vi.fn();
+      await show(gateway(file).gw, deps, { onOutcome });
+      expect(onOutcome).toHaveBeenLastCalledWith({ path: 'docs/spec.md', headOid: OID, outcome });
+      await act(async () => root.unmount());
+      root = createRoot(host);
+    }
+    // Nothing is reported while the file cannot be read at all.
+    const onOutcome = vi.fn();
+    await show(gateway({ ok: false, error: { code: 'upstream', message: 'x' } }).gw, { guard: okGuard(), createEditor: vi.fn() }, { onOutcome });
+    expect(onOutcome).not.toHaveBeenCalled();
   });
 
   test('Rendered | Source toggle: Source shows the file text read-only, Rendered brings the document back', async () => {
