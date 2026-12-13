@@ -104,23 +104,37 @@ export function buildSourceMap(info: SourceInfo, root: MdastRoot, doc: PmNode): 
 }
 
 function deepestForLine(blocks: BlockRange[], line: number): BlockRange | null {
-  for (const b of blocks) {
-    if (line >= b.startLine && line <= b.endLine) {
-      return (b.children && deepestForLine(b.children, line)) || b;
-    }
-  }
-  return null;
+  const b = blocks[firstAtLeast(blocks, line, (b) => b.endLine)];
+  return b && b.startLine <= line ? (b.children && deepestForLine(b.children, line)) || b : null;
 }
 
-function nextBlockAfter(blocks: BlockRange[], line: number): BlockRange | null {
-  for (const b of blocks) if (b.startLine > line) return b;
-  return null;
+function firstAtLeast<T>(items: readonly T[], value: number, key: (item: T) => number): number {
+  let lo = 0;
+  let hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (key(items[mid]) < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const codeStarts = new WeakMap<PmNode, number[]>();
+function codeLineStarts(node: PmNode): number[] {
+  let starts = codeStarts.get(node);
+  if (!starts) {
+    const text = node.textContent;
+    starts = [0];
+    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+    codeStarts.set(node, starts);
+  }
+  return starts;
 }
 
 // Where a code block's first text line sits relative to the block's first source line: a fenced block spends a line on
 // its opening fence, an indented one does not. -1 when the block's span does not fit either shape.
 function codeLineOffset(block: BlockRange, node: PmNode): number {
-  const lines = node.textContent.split('\n').length;
+  const lines = codeLineStarts(node).length;
   const span = block.endLine - block.startLine + 1;
   return span === lines + 2 ? 1 : span === lines ? 0 : -1;
 }
@@ -130,29 +144,26 @@ function codeLineOffset(block: BlockRange, node: PmNode): number {
  * A blank line between blocks maps to the start of the next block (people comment on blank lines on GitHub, and the
  * comment must land somewhere visible); a blank line after the last block maps to that block's end.
  */
-export function lineToPos(map: SourceMap, doc: PmNode, line: number): number | null {
+export function lineToPos(map: SourceMap, doc: PmNode, line: number, insideClosingFence = false): number | null {
   if (map.coarse || !Number.isInteger(line) || line < 1 || line > map.info.lineCount) return null;
   const block = deepestForLine(map.blocks, line);
   if (!block) {
-    const next = nextBlockAfter(map.blocks, line);
+    const next = map.blocks[firstAtLeast(map.blocks, line + 1, (b) => b.startLine)];
     if (next) return next.pmPos;
     const last = map.blocks[map.blocks.length - 1];
     return last ? last.pmPos + last.pmSize : null;
   }
   if (line === block.startLine) return block.pmPos;
-  const node = doc.nodeAt(block.pmPos);
+  const node = indexDocument(doc).nodes.get(block.pmPos);
   if (!node || !node.isTextblock) return block.pmPos;
   const start = block.pmPos + 1;
   const spanLines = block.endLine - block.startLine + 1;
   if (node.type.spec.code) {
-    const lines = node.textContent.split('\n');
+    const starts = codeLineStarts(node);
     const offsetLine = codeLineOffset(block, node);
     const idx = line - block.startLine - offsetLine;
-    if (offsetLine >= 0 && idx >= 0 && idx < lines.length) {
-      let pos = start;
-      for (let i = 0; i < idx; i++) pos += lines[i].length + 1;
-      return pos;
-    }
+    if (offsetLine >= 0 && idx >= 0 && idx < starts.length) return start + starts[idx];
+    if (insideClosingFence && offsetLine === 1 && idx === starts.length) return start + node.content.size;
     return block.pmPos;
   }
   // Prose: approximate by the share of lines passed.
@@ -174,21 +185,6 @@ export function posToLine(map: SourceMap, pos: number): number | null {
   return found ? found.startLine : null;
 }
 
-/** A match in the editor and the source line it sits on. */
-type Candidate = { from: number; to: number; line: number; score: number };
-
-function commonSuffix(a: string, b: string): number {
-  let n = 0;
-  while (n < a.length && n < b.length && a[a.length - 1 - n] === b[b.length - 1 - n]) n++;
-  return n;
-}
-
-function commonPrefix(a: string, b: string): number {
-  let n = 0;
-  while (n < a.length && n < b.length && a[n] === b[n]) n++;
-  return n;
-}
-
 // Inline atoms (images, hard breaks) become one placeholder character so text offsets equal editor offsets.
 const ATOM = '\uFFFC';
 const leafText = (node: PmNode) => (node.type.name === 'hardbreak' ? '\n' : ATOM);
@@ -200,8 +196,8 @@ const isWhitespace = (c: string) => c === ' ' || c === '\n' || c === '\r' || c =
  * order (markup characters in the source are skipped, a line break in the source stands for a space). Returns null when
  * the two cannot be lined up, for example because an entity became a different character.
  */
-function alignToSource(source: string, from: number, text: string): { offsets: number[]; next: number } | null {
-  const offsets: number[] = new Array(text.length);
+function alignToSource(source: string, from: number, to: number, text: string): { offsets: Uint32Array; next: number } | null {
+  const offsets = new Uint32Array(text.length);
   let ptr = from;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -210,8 +206,8 @@ function alignToSource(source: string, from: number, text: string): { offsets: n
       continue;
     }
     let j = ptr;
-    while (j < source.length && !(source[j] === ch || (isWhitespace(ch) && isWhitespace(source[j])))) j++;
-    if (j >= source.length) return null;
+    while (j < to && !(source[j] === ch || (isWhitespace(ch) && isWhitespace(source[j])))) j++;
+    if (j >= to) return null;
     offsets[i] = j;
     ptr = j + 1;
   }
@@ -237,58 +233,108 @@ function boundariesOk(text: string, at: number, end: number): boolean {
 }
 
 function scoreOf(text: string, at: number, end: number, q: AnchorQuote): number {
-  return commonSuffix(text.slice(0, at), q.prefix) + commonPrefix(text.slice(end), q.suffix);
+  let before = 0;
+  let after = 0;
+  while (before < Math.min(at, q.prefix.length) && text[at - 1 - before] === q.prefix[q.prefix.length - 1 - before]) before++;
+  while (after < Math.min(text.length - end, q.suffix.length) && text[end + after] === q.suffix[after]) after++;
+  return before + after;
 }
 
-function matchesIn(text: string, q: AnchorQuote, visit: (at: number, end: number) => void) {
-  let at = text.indexOf(q.exact);
-  while (at !== -1) {
-    const end = at + q.exact.length;
-    if (boundariesOk(text, at, end)) visit(at, end);
-    at = text.indexOf(q.exact, at + 1);
-  }
-}
-
-function collectAll(doc: PmNode, q: AnchorQuote): Candidate[] {
-  const out: Candidate[] = [];
-  doc.nodesBetween(0, doc.content.size, (node, pos) => {
-    if (!node.isTextblock) return true;
-    const text = node.textBetween(0, node.content.size, undefined, leafText);
-    matchesIn(text, q, (at, end) => out.push({ from: pos + 1 + at, to: pos + 1 + end, line: 0, score: scoreOf(text, at, end, q) }));
-    return false;
-  });
-  return out;
-}
-
-/** Matches inside one mapped block, each with its own source line (not the block's). */
-function collectInBlock(doc: PmNode, map: SourceMap, block: BlockRange, q: AnchorQuote, out: Candidate[]) {
-  const { info } = map;
-  const lead = doc.nodeAt(block.pmPos);
-  const rowLike = lead?.type.name === 'table_row' || lead?.type.name === 'table_header_row';
-  const source = info.text.slice(0, block.to);
-  let ptr = block.from;
-  doc.nodesBetween(block.pmPos, block.pmPos + block.pmSize, (node, pos) => {
-    if (!node.isTextblock) return true;
-    const text = node.textBetween(0, node.content.size, undefined, leafText);
-    const aligned = node.type.spec.code || rowLike ? null : alignToSource(source, ptr, text);
-    if (aligned) ptr = aligned.next;
-    matchesIn(text, q, (at, end) => {
-      let line: number;
-      if (node.type.spec.code && codeLineOffset(block, node) >= 0) {
-        line = block.startLine + codeLineOffset(block, node) + text.slice(0, at).split('\n').length - 1;
-      } else if (rowLike) {
-        line = block.startLine;
-      } else if (aligned) {
-        line = lineOfOffset(info, aligned.offsets[at]);
-      } else {
-        // Could not line the text up with the source: spread the block's lines over its text.
-        const share = node.content.size === 0 ? 0 : at / node.content.size;
-        line = block.startLine + Math.floor(share * (block.endLine - block.startLine + 1));
-      }
-      out.push({ from: pos + 1 + at, to: pos + 1 + end, line: Math.min(Math.max(line, block.startLine), block.endLine), score: scoreOf(text, at, end, q) });
+type TextBlock = { pos: number; node: PmNode; text?: string };
+const documents = new WeakMap<PmNode, { nodes: Map<number, PmNode>; blocks: TextBlock[] }>();
+function indexDocument(doc: PmNode) {
+  let index = documents.get(doc);
+  if (!index) {
+    const nodes = new Map<number, PmNode>();
+    const blocks: TextBlock[] = [];
+    doc.descendants((node, pos) => {
+      nodes.set(pos, node);
+      if (node.isTextblock) blocks.push({ node, pos });
+      return !node.isTextblock;
     });
-    return false;
-  });
+    index = { nodes, blocks };
+    documents.set(doc, index);
+  }
+  return index;
+}
+
+/** Put a widget or scroll target inside the line's textblock when it starts at a block boundary. */
+export function lineAnchorPos(doc: PmNode, pos: number): number {
+  const { blocks, nodes } = indexDocument(doc);
+  const node = nodes.get(pos);
+  if (!node) return pos;
+  const first = blocks[firstAtLeast(blocks, pos, (block) => block.pos)];
+  return first && first.pos < pos + node.nodeSize ? first.pos + 1 : pos;
+}
+
+const leavesByMap = new WeakMap<SourceMap, BlockRange[]>();
+type QuoteRange = { from: number; to: number };
+type QuoteMatch = QuoteRange & { source?: QuoteRange };
+export type QuoteBudget = { chars: number; candidates: number };
+
+// Knuth–Morris–Pratt keeps overlapping matches linear, including long runs of the same character.
+function failureTable(exact: string): Uint32Array {
+  const table = new Uint32Array(exact.length);
+  for (let i = 1, matched = 0; i < exact.length; i++) {
+    while (matched && exact[i] !== exact[matched]) matched = table[matched - 1];
+    if (exact[i] === exact[matched]) matched++;
+    table[i] = matched;
+  }
+  return table;
+}
+
+function scanMatches(text: string, exact: string, table: Uint32Array, visit: (at: number, end: number) => boolean, from = 0, to = text.length): boolean {
+  if (exact.length === 1) {
+    if (from === 0 && to === text.length) {
+      for (let at = text.indexOf(exact); at !== -1; at = text.indexOf(exact, at + 1)) {
+        if (boundariesOk(text, at, at + 1) && !visit(at, at + 1)) return false;
+      }
+    } else {
+      for (let at = from; at < to; at++) {
+        if (text[at] === exact && boundariesOk(text, at, at + 1) && !visit(at, at + 1)) return false;
+      }
+    }
+  } else {
+    for (let i = from, matched = 0; i < to; i++) {
+      while (matched && text[i] !== exact[matched]) matched = table[matched - 1];
+      if (text[i] === exact[matched]) matched++;
+      if (matched === exact.length) {
+        const at = i + 1 - matched;
+        if (boundariesOk(text, at, i + 1) && !visit(at, i + 1)) return false;
+        matched = table[matched - 1];
+      }
+    }
+  }
+  return true;
+}
+
+/** A literal quote in the Source view, used when there is no rendered-to-source match. */
+export function locateSourceQuote(info: SourceInfo, line: number, q: AnchorQuote, budget: QuoteBudget): QuoteRange | null {
+  if (!q.exact || budget.candidates <= 0 || budget.chars <= 0) return null;
+  const from = info.lineStarts[Math.max(0, line - QUOTE_WINDOW - 1)] ?? 0;
+  const to = info.lineStarts[line + QUOTE_WINDOW] ?? info.text.length;
+  const length = to - from;
+  if (budget.chars < length) { budget.chars = 0; return null; }
+  budget.chars -= length;
+  let best: QuoteRange | null = null;
+  let nearest = Infinity;
+  let score = -1;
+  let remaining = 1000;
+  let tied = false;
+  const complete = scanMatches(info.text, q.exact, failureTable(q.exact), (at, end) => {
+    if (--remaining < 0 || budget.candidates === 0) return false;
+    budget.candidates--;
+    const delta = Math.abs(lineOfOffset(info, at) - line);
+    const context = scoreOf(info.text, at, end, q);
+    if (delta < nearest || (delta === nearest && context > score)) {
+      nearest = delta;
+      score = context;
+      best = { from: at, to: end };
+      tied = false;
+    } else if (delta === nearest && score === context) tied = true;
+    return true;
+  }, from, to);
+  return complete && !tied ? best : null;
 }
 
 /**
@@ -296,26 +342,91 @@ function collectInBlock(doc: PmNode, map: SourceMap, block: BlockRange, q: Ancho
  * is actually on), with the prefix and suffix choosing between repeats. Returns null rather than guessing, including
  * when the best matches tie.
  */
-export function locateQuote(doc: PmNode, map: SourceMap, line: number, q: AnchorQuote): { from: number; to: number } | null {
-  if (!q.exact) return null;
-  let all: Candidate[];
-  if (map.coarse) {
-    all = collectAll(doc, q);
-  } else {
-    all = [];
-    for (const b of leafRanges(map.blocks)) {
-      const gap = line < b.startLine ? b.startLine - line : line > b.endLine ? line - b.endLine : 0;
-      if (gap > QUOTE_WINDOW) continue;
-      collectInBlock(doc, map, b, q, all);
+export function locateQuote(doc: PmNode, map: SourceMap, line: number, q: AnchorQuote, budget?: QuoteBudget): QuoteRange | null {
+  const match = locateQuoteMatch(doc, map, line, q, budget);
+  return match && { from: match.from, to: match.to };
+}
+
+/** Also returns the corresponding Markdown offsets when the rendered characters can be aligned to them. */
+export function locateQuoteMatch(doc: PmNode, map: SourceMap, line: number, q: AnchorQuote, budget?: QuoteBudget): QuoteMatch | null {
+  if (!q.exact || (budget && (budget.chars <= 0 || budget.candidates <= 0))) return null;
+  const { nodes, blocks } = indexDocument(doc);
+  const { info } = map;
+  const table = failureTable(q.exact);
+  let remaining = 1000;
+  let best: QuoteMatch | null = null;
+  let distance = Infinity;
+  let score = -1;
+  let tied = false;
+
+  // Charge for a whole textblock before extracting or scanning it. This also bounds failed searches.
+  const charge = (size: number) => {
+    if (!budget) return true;
+    const allowed = budget.chars >= size;
+    budget.chars = Math.max(0, budget.chars - size);
+    return allowed;
+  };
+  const scan = (start: number, end: number, block?: BlockRange): boolean => {
+    const lead = nodes.get(start);
+    const rowLike = lead?.type.name === 'table_row' || lead?.type.name === 'table_header_row';
+    let ptr = block?.from ?? 0;
+    // A failed alignment may have read to the end. Bound all alignment attempts in that block together.
+    let sourceWork = block ? block.to - block.from : 0;
+    for (let i = firstAtLeast(blocks, start, (b) => b.pos); i < blocks.length && blocks[i].pos < end; i++) {
+      const entry = blocks[i];
+      const { pos, node } = entry;
+      if (!charge(Math.max(1, node.content.size))) return false;
+      const text = entry.text ??= node.textBetween(0, node.content.size, undefined, leafText);
+      const codeOffset = block && node.type.spec.code ? codeLineOffset(block, node) : -1;
+      let aligned: ReturnType<typeof alignToSource> = null;
+      if (block && !rowLike && sourceWork > 0) {
+        if (codeOffset === 1) ptr = info.lineStarts[block.startLine] ?? ptr;
+        if (!charge(sourceWork)) return false;
+        aligned = alignToSource(info.text, ptr, block.to, text);
+        sourceWork = aligned ? block.to - aligned.next : 0;
+        if (aligned) ptr = aligned.next;
+      }
+      let codeLine = 0;
+      const starts = codeOffset >= 0 ? codeLineStarts(node) : [];
+      if (!scanMatches(text, q.exact, table, (at, matchEnd) => {
+        if (--remaining < 0 || (budget && budget.candidates === 0)) return false;
+        if (budget) budget.candidates--;
+        let delta = 0;
+        if (block) {
+          let foundLine = block.startLine;
+          if (codeOffset >= 0) {
+            while (codeLine + 1 < starts.length && starts[codeLine + 1] <= at) codeLine++;
+            foundLine += codeOffset + codeLine;
+          } else if (!rowLike) {
+            foundLine = aligned ? lineOfOffset(info, aligned.offsets[at]) :
+              block.startLine + Math.floor(at / node.content.size * (block.endLine - block.startLine + 1));
+          }
+          delta = Math.abs(Math.min(foundLine, block.endLine) - line);
+        }
+        if (delta > QUOTE_WINDOW || delta > distance) return true;
+        const context = scoreOf(text, at, matchEnd, q);
+        if (delta < distance || context > score) {
+          distance = delta;
+          score = context;
+          tied = false;
+          best = { from: pos + 1 + at, to: pos + 1 + matchEnd };
+          if (aligned) best.source = { from: aligned.offsets[at], to: aligned.offsets[matchEnd - 1] + 1 };
+        } else if (context === score) tied = true;
+        return true;
+      })) return false;
     }
-    all = all.filter((c) => Math.abs(c.line - line) <= QUOTE_WINDOW);
+    return true;
+  };
+
+  if (map.coarse) {
+    if (!scan(0, doc.content.size)) return null;
+  } else {
+    let leaves = leavesByMap.get(map);
+    if (!leaves) { leaves = leafRanges(map.blocks); leavesByMap.set(map, leaves); }
+    for (let i = firstAtLeast(leaves, line - QUOTE_WINDOW, (b) => b.endLine); i < leaves.length && leaves[i].startLine <= line + QUOTE_WINDOW; i++) {
+      const b = leaves[i];
+      if (!scan(b.pmPos, b.pmPos + b.pmSize, b)) return null;
+    }
   }
-  if (all.length === 0) return null;
-  // Coarse maps know no lines, so they rank by score alone.
-  const distance = (c: Candidate) => (map.coarse ? 0 : Math.abs(c.line - line));
-  const nearest = Math.min(...all.map(distance));
-  const tier = all.filter((c) => distance(c) === nearest);
-  const best = Math.max(...tier.map((c) => c.score));
-  const top = tier.filter((c) => c.score === best);
-  return top.length === 1 ? { from: top[0].from, to: top[0].to } : null;
+  return tied ? null : best;
 }

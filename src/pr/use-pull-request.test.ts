@@ -81,6 +81,7 @@ describe('loadPullRequest', () => {
     expect(pages).toEqual([1, 2, 3]);
     expect(r.data.files.map((x) => x.path)).toEqual(['docs/p1.md', 'docs/p2.md', 'docs/p3.md']);
     expect(afters).toEqual([null, 'CUR1']);
+    expect(r.data.threads).toEqual([thread('t1', 'docs/p1.md', 1), thread('t2', 'docs/p1.md', 1)]);
     expect(r.data.counts).toEqual({ 'docs/p1.md': 2 });
     expect(r.data.incomplete).toBe(false);
   });
@@ -115,6 +116,7 @@ describe('loadPullRequest', () => {
     const r = await loadPullRequest(gw, PR);
     if (r.status !== 'ready') throw new Error('not ready');
     expect(r.data.counts).toBeNull();
+    expect(r.data.threads).toBeNull();
     expect(r.data.files).toHaveLength(1);
   });
 
@@ -126,6 +128,7 @@ describe('loadPullRequest', () => {
     const r = await loadPullRequest(gw, PR);
     if (r.status !== 'ready') throw new Error('not ready');
     expect(r.data.counts).toBeNull();
+    expect(r.data.threads).toBeNull();
   });
 
   test('getPullRequest failing is an error carrying the gateway error, and nothing else is asked', async () => {

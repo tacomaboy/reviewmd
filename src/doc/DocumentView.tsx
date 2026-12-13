@@ -1,13 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Gateway, PrRef } from '../../shared/gateway/types';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { Gateway, PrRef, Thread } from '../../shared/gateway/types';
 import { MermaidFrames } from '../mermaid/frame-manager';
+import { drawRenderedReview, drawSourceHighlights, renderedReview, sourceReview } from '../review/earmarks';
+import { Margin, useShowResolved, type ReviewGeometry } from '../review/Margin';
+import { placeThreads } from '../review/threads';
+import type { UserKey } from '../storage/prefs';
 import './doc.css';
 import { MAX_AUTO_DIAGRAMS } from './guard-protocol';
 import { EXTERNAL_REL, githubFileUrl } from './links';
 import { guardParse, plainSource, type GuardedSource, type GuardedText } from './parse-guard';
 import { putAway } from './put-away';
 import { createReviewEditor, DocumentTooComplex, type MermaidRenderer, type ReviewEditor } from './renderer/editor';
-import { SourceView } from './SourceView';
+import { sourceDocument } from './source-state';
+import { SourceView, type SourceEditor, type SourceReview } from './SourceView';
 
 export type DocumentViewProps = {
   gateway: Gateway;
@@ -15,6 +20,8 @@ export type DocumentViewProps = {
   /** The PR's head commit: the file is read at exactly this commit. */
   headOid: string;
   path: string;
+  threads: Thread[] | null;
+  userKey?: UserKey | null;
   /** Overrides the sandboxed diagram renderer in tests. */
   mermaid?: MermaidRenderer;
   /** For tests. */
@@ -46,11 +53,17 @@ function useAppTheme(): 'light' | 'dark' {
   return theme;
 }
 
-export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: DocumentViewProps) {
+const scrollToText = (top: number) => window.scrollBy({ top: top - window.innerHeight / 3 });
+
+export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mermaid, deps }: DocumentViewProps) {
   const [phase, setPhase] = useState<Phase>({ s: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [mode, setMode] = useState<'rendered' | 'source'>('rendered');
   const [drawFailed, setDrawFailed] = useState(false);
+  const [showResolved, setShowResolved] = useShowResolved(userKey);
+  const [selected, setSelected] = useState<{ source: GuardedSource | null; id: string } | null>(null);
+  const [rendered, setRendered] = useState<{ guarded: GuardedText; editor: ReviewEditor } | null>(null);
+  const [sourceEditor, setSourceEditor] = useState<SourceEditor | null>(null);
   const theme = useAppTheme();
   // The editor is built with the theme of the moment; later changes are CSS only, never a rebuild (R96).
   const themeNow = useRef(theme);
@@ -59,6 +72,7 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   const guard = deps?.guard ?? guardParse;
   const createEditor = deps?.createEditor ?? createReviewEditor;
   const gitHubUrl = githubFileUrl({ owner: pr.owner, repo: pr.repo, headOid, path });
+  const prUrl = `https://github.com/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}/pull/${pr.number}`;
 
   // Load the file at the head commit, then check it parses in time, before anything touches it on this thread.
   useEffect(() => {
@@ -104,12 +118,16 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     if (doc === null || !el) return;
     let live = true;
     let editor: ReviewEditor | null = null;
+    setRendered(null);
     setDrawFailed(false);
     // Task 17: the editor's image loader fetches through the same gateway (by content hash, or through GitHub's image proxy).
     const images = { gateway, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } };
     const frames = new MermaidFrames({ sandboxUrl: '/sandbox/mermaid', maxDiagrams: MAX_AUTO_DIAGRAMS, timeoutMs: 10_000 });
     createEditor(el, { doc, theme: themeNow.current, mermaid: mermaid ?? frames, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
-      (e) => { if (live) editor = e; else e.destroy(); },
+      (e) => {
+        if (live) { editor = e; setRendered({ guarded: doc, editor: e }); }
+        else e.destroy();
+      },
       (e: unknown) => {
         if (!live) return;
         // R116: the page's own count says this document is over the limits: the same notice, with the source on offer.
@@ -120,6 +138,46 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
     return () => { live = false; frames.disposeAll(); editor?.destroy(); el.replaceChildren(); };
     // `source` belongs to the same guard answer as `doc`
   }, [doc, mermaid, createEditor, gateway, pr.owner, pr.repo, pr.number, headOid, path]);
+
+  const shownNoticeSource = phase.s === 'blocked' && phase.why === 'complicated' && phase.source === noticeSource ? noticeSource : null;
+  const reviewSource = source ?? shownNoticeSource;
+  const mountedSource = source !== null && (mode === 'source' || sourceFor === source) ? source : shownNoticeSource;
+  const lineCount = reviewSource?.info.lineCount;
+  const placements = useMemo(() => threads === null ? null : lineCount === undefined ? [] : placeThreads(threads, { path, lineCount }), [threads, path, lineCount]);
+  const active = selected !== null && selected.source === reviewSource ? selected.id : null;
+  const select = useCallback((id: string) => setSelected((previous) => (
+    previous?.source === reviewSource && previous.id === id ? previous : { source: reviewSource, id }
+  )), [reviewSource]);
+  const editor = rendered?.guarded === doc ? rendered.editor : null;
+  const cm = sourceEditor?.source === reviewSource ? sourceEditor : null;
+  const renderedMarks = useMemo(() => editor && placements?.length ? renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved }) : null, [editor, placements, showResolved]);
+  const sourceReviewInfo = placements?.length ? mountedSource?.info : undefined;
+  const sourceDoc = useMemo(() => sourceReviewInfo ? sourceDocument(sourceReviewInfo) : null, [sourceReviewInfo]);
+  const quotes = renderedMarks?.quotes;
+  const sourceMarks = useMemo(() => sourceReviewInfo && sourceDoc && placements ? sourceReview(placements, showResolved, sourceDoc, sourceReviewInfo, quotes) : null, [sourceReviewInfo, sourceDoc, placements, quotes, showResolved]);
+  const review = useMemo<SourceReview | null>(() => sourceMarks ? {
+    markers: sourceMarks.markers, decorations: drawSourceHighlights(sourceMarks.highlights, active),
+  } : null, [sourceMarks, active]);
+  useLayoutEffect(() => {
+    if (editor) editor.setDecorations(drawRenderedReview(editor.doc, renderedMarks, active));
+  }, [editor, renderedMarks, active]);
+  useLayoutEffect(() => {
+    cm?.setReview(review);
+  }, [cm, review]);
+  const showingSource = mode === 'source' || phase.s === 'blocked';
+  const geometry = useMemo<ReviewGeometry | undefined>(() => {
+    if (showingSource && cm) return { host: cm.host, top: cm.lineTop, scrollTo: (pos) => scrollToText(cm.lineTop(pos)) };
+    if (!showingSource && editor && renderedMarks) return {
+      host: editor.view.dom,
+      top: (pos) => editor.view.coordsAtPos(pos).top,
+      scrollTo: (pos) => scrollToText(editor.view.coordsAtPos(pos).top),
+    };
+  }, [showingSource, cm, editor, renderedMarks]);
+  const margin = (content: ReactNode, toolbar?: ReactNode) => (
+    <Margin placements={placements} prUrl={prUrl} showResolved={showResolved} onShowResolved={setShowResolved}
+      active={active} onActive={select} anchors={showingSource ? sourceMarks?.anchors : renderedMarks?.anchors}
+      geometry={geometry} toolbar={toolbar}>{content}</Margin>
+  );
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
@@ -142,30 +200,30 @@ export function DocumentView({ gateway, pr, headOid, path, mermaid, deps }: Docu
   }
   if (phase.s === 'blocked') {
     const plain = phase.why === 'complicated' ? phase.source : null;
-    const shown = plain !== null && noticeSource === plain;
     return (
       <>
         <div className="panel" role="alert" data-role="doc-notice">
           <p>{phase.why === 'too_large' ? 'This file is too large to show here.' : 'This file is too complicated to show here. You can still read it as plain text.'}</p>
           <p className="doc-notice-actions">
             {phase.why === 'complicated' && phase.again ? <button type="button" onClick={retry}>Try again</button> : null}
-            {plain !== null && !shown ? <button type="button" onClick={() => setNoticeSource(plain)}>Show the source</button> : null}
+            {plain !== null && shownNoticeSource === null ? <button type="button" onClick={() => setNoticeSource(plain)}>Show the source</button> : null}
             <a href={gitHubUrl} target="_blank" rel={EXTERNAL_REL}>Open it on GitHub</a>
           </p>
         </div>
-        {plain !== null && shown ? <div className="doc" data-theme={theme}><SourceView source={plain} theme={theme} /></div> : null}
+        {shownNoticeSource !== null ? <div className="doc" data-theme={theme}>{margin(<SourceView source={shownNoticeSource} theme={theme} review={review} onEditor={setSourceEditor} />)}</div> : null}
       </>
     );
   }
   return (
     <div className="doc" data-theme={theme}>
-      <div className="doc-toolbar" role="group" aria-label="How to show this file">
+      {margin(<>
+        {drawFailed ? <p role="alert">Review-MD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
+        <div data-role="doc-body" ref={body} {...putAway(mode !== 'rendered')} />
+        {mountedSource !== null ? <SourceView source={mountedSource} theme={theme} review={review} hidden={mode !== 'source'} onEditor={setSourceEditor} /> : null}
+      </>, <div className="doc-toolbar" role="group" aria-label="How to show this file">
         <button type="button" aria-pressed={mode === 'rendered'} onClick={() => setMode('rendered')}>Rendered</button>
         <button type="button" aria-pressed={mode === 'source'} onClick={() => setMode('source')}>Source</button>
-      </div>
-      {drawFailed ? <p role="alert">Review-MD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
-      <div data-role="doc-body" ref={body} {...putAway(mode !== 'rendered')} />
-      {ready !== null && (mode === 'source' || sourceFor === ready.source) ? <SourceView source={ready.source} theme={theme} hidden={mode !== 'source'} /> : null}
+      </div>)}
     </div>
   );
 }

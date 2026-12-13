@@ -3,6 +3,7 @@ import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
 import type { DocumentViewProps } from '../doc/DocumentView';
+import type { UserKey } from '../storage/prefs';
 import { FileList } from './FileList';
 import { InstallBanner, InstallLinks } from './InstallBanner';
 import { StateBanner } from './StateBanner';
@@ -11,6 +12,7 @@ import { usePullRequest, type PrData } from './use-pull-request';
 
 export type PrPageProps = {
   gateway: Gateway;
+  userKey?: UserKey | null;
   mode: 'worker' | 'vault';
   pr: PrRef;
   /** The file named in the address, if any. Only used if it is one of the PR's openable Markdown files. */
@@ -150,7 +152,7 @@ function LazyDocumentView(props: DocumentViewProps) {
   );
 }
 
-function OpenFile({ gateway, pr, file, data }: { gateway: Gateway; pr: PrRef; file: string; data: PrData }) {
+function OpenFile({ gateway, pr, file, data, userKey }: { gateway: Gateway; pr: PrRef; file: string; data: PrData; userKey?: UserKey | null }) {
   const ok = markdownFiles(data.files).openable.some((f) => f.path === file);
   return (
     <section data-role="open-file">
@@ -158,7 +160,7 @@ function OpenFile({ gateway, pr, file, data }: { gateway: Gateway; pr: PrRef; fi
         <>
           <h2>{file}</h2>
           {/* ci-lazy-e2e #2: keyed by file, so a failure panel never outlives a switch to another file. */}
-          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} />
+          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} threads={data.threads} userKey={userKey} />
         </>
       ) : (
         <p>{file} isn't one of this pull request's Markdown files.</p>
@@ -217,7 +219,7 @@ export function PrPage(p: PrPageProps) {
       {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
       <StateBanner reasons={states.reasons} />
       {p.file !== undefined ? (
-        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} />
+        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} />
       ) : (
         <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />
       )}

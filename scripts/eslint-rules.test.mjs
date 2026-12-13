@@ -75,6 +75,11 @@ describe('no HTML-string sinks under src/doc/', () => {
   });
 });
 
+test.each([SINKS.dangerouslySetInnerHTML, SINKS['innerHTML assignment']])('HTML sinks are prohibited in src/review (%s)', async (code) => {
+  expect(await messages(code, 'src/review/nested/card.tsx')).toEqual(expect.arrayContaining([expect.stringMatching(/^no-restricted-syntax:/)]));
+  expect(await messages(code, 'src/review/nested/card.test.tsx')).not.toEqual(expect.arrayContaining([expect.stringMatching(/^no-restricted-syntax:/)]));
+});
+
 // R128: Trusted Types policies are made in one module. The inert-parse policy's createHTML hands back its input, so
 // nothing outside src/doc/trusted.ts may make a policy or call createHTML.
 describe('Trusted Types policies are made only in src/doc/trusted.ts (R128)', () => {

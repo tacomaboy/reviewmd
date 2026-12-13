@@ -120,6 +120,7 @@ export function App() {
         {route.kind === 'pr' && gw.gateway && gw.mode && (gw.mode === 'worker' || vaultSignedIn) ? (
           <PrPage
             gateway={gw.gateway}
+            userKey={userKey}
             mode={gw.mode}
             pr={route.pr}
             file={route.file}

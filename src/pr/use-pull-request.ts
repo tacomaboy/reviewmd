@@ -13,6 +13,7 @@ export type PrData = {
   files: PrFile[];
   /** The file list may be missing files (the page cap was hit, or a later page failed). */
   incomplete: boolean;
+  threads: Thread[] | null;
   /** Comments per path (every thread on the path, resolved or not). Null when the threads could not all be read. */
   counts: Record<string, number> | null;
 };
@@ -35,15 +36,15 @@ async function readFiles(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<
   return { files, incomplete: true };
 }
 
-async function readCounts(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<Record<string, number> | null> {
-  const counts: Record<string, number> = Object.create(null) as Record<string, number>;
+async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<Thread[] | null> {
+  const threads: Thread[] = [];
   let after: string | null = null;
   for (let i = 0; i < MAX_THREAD_PAGES; i++) {
     if (signal?.aborted) return null;
     const r: OpResult<'listThreads'> = await gw.call({ op: 'listThreads', pr, vars: { after } });
     if (!r.ok) return null;
-    for (const t of r.data.threads as Thread[]) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
-    if (!r.data.hasNextPage) return counts;
+    for (const thread of r.data.threads) threads.push(thread);
+    if (!r.data.hasNextPage) return threads;
     if (r.data.endCursor === null || r.data.endCursor === after) return null;
     after = r.data.endCursor;
   }
@@ -66,16 +67,18 @@ export async function loadPullRequest(gw: Gateway, pr: PrRef, signal?: AbortSign
     }
     return { status: 'error', error: first.error };
   }
-  const [access, files, counts] = await Promise.all([
+  const [access, files, threads] = await Promise.all([
     gw.call({ op: 'getWriteAccess', pr, vars: {} }),
     readFiles(gw, pr, signal),
-    readCounts(gw, pr, signal),
+    readThreads(gw, pr, signal),
   ]);
   if (signal?.aborted) return { status: 'cancelled' };
   if ('code' in files) return { status: 'error', error: files };
+  const counts: Record<string, number> | null = threads === null ? null : Object.create(null) as Record<string, number>;
+  if (threads && counts) for (const t of threads) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
   return {
     status: 'ready',
-    data: { info: first.data, access: access.ok ? access.data : null, files: files.files, incomplete: files.incomplete, counts },
+    data: { info: first.data, access: access.ok ? access.data : null, files: files.files, incomplete: files.incomplete, counts, threads },
   };
 }
 

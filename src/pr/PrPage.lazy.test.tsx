@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import type { Gateway, OpName, OpRequest, OpResult, PrRef, PullRequestInfo, WriteAccess } from '../../shared/gateway/types';
+import type { Gateway, OpName, OpRequest, OpResult, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
 
 // R93: the document view (Milkdown, CodeMirror, DOMPurify) is its own chunk, loaded only when a file is opened.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -35,7 +35,7 @@ async function show(file?: string) {
   await act(async () => { root.render(<PrPage gateway={gw} mode="worker" pr={PR} file={file} vault={null} appSlug={null} onOpenKeys={() => {}} />); });
   await settle();
 }
-const okModule = () => ({ DocumentView: (p: { path: string }) => <p data-role="dv">document view for {p.path}</p> });
+const okModule = () => ({ DocumentView: (p: { path: string; threads: Thread[] | null }) => <p data-role="dv" data-threads={p.threads?.length}>document view for {p.path}</p> });
 
 describe('PrPage loads the document view on demand (R93)', () => {
   test('the file list does not load it; opening a file does', async () => {
@@ -48,6 +48,7 @@ describe('PrPage loads the document view on demand (R93)', () => {
     await show('docs/guide.md');
     expect(loaded).toHaveBeenCalledOnce();
     expect(host.querySelector('[data-role="dv"]')?.textContent).toBe('document view for docs/guide.md');
+    expect(host.querySelector('[data-role="dv"]')?.getAttribute('data-threads')).toBe('0');
   });
 
   test('N9: a chunk that fails to load offers "Reload the page" (a newer deploy may have removed it), not Try again', async () => {

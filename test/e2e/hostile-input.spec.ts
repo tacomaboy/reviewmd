@@ -287,6 +287,24 @@ let page: Page;
 let served: Served;
 let seen: Seen;
 let current = '';
+// R120's exactness tests compare what Chromium draws with the Worker's weight of the document. Review threads on the file add
+// earmarks and highlights that the weight does not count (Task 20), so those tests open the file with no threads.
+let noThreads = false;
+
+/**
+ * Runs `fn` with the PR loaded afresh with no review threads. The file and list addresses differ only in their hash, so the
+ * app keeps the PR's data between them: a full load (from a blank page) is what makes it ask for the threads again.
+ */
+async function withoutThreads(fn: () => Promise<void>): Promise<void> {
+  noThreads = true;
+  await page.goto('about:blank');
+  try {
+    await fn();
+  } finally {
+    noThreads = false;
+    await page.goto('about:blank');
+  }
+}
 let theBrowser: Browser;
 const results: Array<{ input: string; phase: string; longTaskMs: number; loafMs: number; heartbeatMs: number; shown: string }> = [];
 
@@ -298,6 +316,13 @@ test.beforeAll(async ({ browser }) => {
   page = await context.newPage();
   served = await serveBuilt(context);
   await serveFileText(context, () => current);
+  await context.route(`${E2E_APP_ORIGIN}/api/gh/op`, async (route) => {
+    let op: unknown;
+    try { op = (JSON.parse(route.request().postData() ?? '{}') as { op?: unknown }).op; } catch { op = null; }
+    if (!noThreads || op !== 'listThreads') { await route.fallback(); return; }
+    const body = { data: { repository: { pullRequest: { reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [] } } } } };
+    await route.fulfill({ status: 200, headers: { 'content-type': 'application/json', 'X-RMD-Raw': '1' }, body: JSON.stringify(body) });
+  });
   seen = await watch(page);
   await watchWorkerWeight(page);
   // Records every long task and every long animation frame (R108d: style, layout and paint included) from the very start
@@ -737,7 +762,7 @@ test('R121 (source #3): 1,400 paragraphs of inline Markdown: Source has syntax, 
   await showSource(name, 'Source');
   const host = page.locator('[data-role="source-view"]');
   await expect(host).toHaveAttribute('data-syntax', 'markdown');
-  const tokens = () => host.evaluate((h) => h.shadowRoot!.querySelectorAll('.cm-line span').length);
+  const tokens = () => host.evaluate((h) => h.shadowRoot!.querySelectorAll('.cm-line span:not(.rmd-hl)').length);
   expect(await tokens()).toBeGreaterThan(20);
   await resetLongest();
   // The Source view grows to its full height, so the page is what scrolls.
@@ -771,7 +796,7 @@ for (const name of ['60 lines of 797 empty links (239 KB)', '76 lines of 649 lin
     const host = page.locator('[data-role="source-view"]');
     const times = [await showSource(name, 'Source 1')];
     await expect(host).toHaveAttribute('data-syntax', 'plain');
-    expect(await host.evaluate((h) => h.shadowRoot!.querySelectorAll('.cm-line span').length)).toBe(0);
+    expect(await host.evaluate((h) => h.shadowRoot!.querySelectorAll('.cm-line span:not(.rmd-hl)').length)).toBe(0);
     for (const n of [2, 3]) {
       times.push(await showRendered(name, `Rendered ${n - 1}`));
       times.push(await showSource(name, `Source ${n}`));
@@ -791,7 +816,7 @@ for (const name of ['at the Source token cap: 250 lines of 32 empty links', 'at 
       const host = page.locator('[data-role="source-view"]');
       const times = [await showSource(name, 'Source 1', SOURCE_LIMIT_MS)];
       await expect(host).toHaveAttribute('data-syntax', 'markdown');
-      const drawn = await host.evaluate((h) => ({ lines: h.shadowRoot!.querySelectorAll('.cm-line').length, tokens: h.shadowRoot!.querySelectorAll('.cm-line span').length }));
+      const drawn = await host.evaluate((h) => ({ lines: h.shadowRoot!.querySelectorAll('.cm-line').length, tokens: h.shadowRoot!.querySelectorAll('.cm-line span:not(.rmd-hl)').length }));
       expect(drawn.tokens).toBeGreaterThan(15_000);
       for (const n of [2, 3]) {
         times.push(await showRendered(name, `Rendered ${n - 1}`, SOURCE_LIMIT_MS));
@@ -1197,24 +1222,28 @@ for (const [name, weight, over] of [
   ['at budget: 9,999 marked inline HTML tags', 49_999, 'over budget: 10,000 marked inline HTML tags'],
 ] as const) {
   test(`R120: ${name}: Chromium draws exactly the ${weight} nodes the Worker counted; one more is the notice`, async () => {
-    expect(await open(name, AT_BUDGET_LIMIT_MS)).toBe('document');
-    const drawn = await drawnNodes();
-    expect(drawn).toBeLessThanOrEqual(50_000);
-    expect(drawn).toBe(weight);
-    expect(await open(over)).toBe('notice');
-    await nothingBlocked();
+    await withoutThreads(async () => {
+      expect(await open(name, AT_BUDGET_LIMIT_MS)).toBe('document');
+      const drawn = await drawnNodes();
+      expect(drawn).toBeLessThanOrEqual(50_000);
+      expect(drawn).toBe(weight);
+      expect(await open(over)).toBe('notice');
+      await nothingBlocked();
+    });
   });
 }
 
 test('R120: an image document draws exactly the 50,000 nodes the Worker counted', async () => {
-  expect(await open('at budget: an image and 24,997 empty headings', AT_BUDGET_LIMIT_MS)).toBe('document');
-  await expect(page.locator('[data-role="doc-body"] [data-node="image"]')).toHaveText('Image not shown: Image');
-  expect(await drawnNodes()).toBe(50_000);
-  const workerWeight = () => page.evaluate(() => (window as unknown as { __workerWeight: number | null }).__workerWeight);
-  expect(await workerWeight()).toBe(50_000);
-  expect(await open('over budget: an image and 24,998 empty headings')).toBe('notice');
-  expect(await workerWeight()).toBe(50_002);
-  await nothingBlocked();
+  await withoutThreads(async () => {
+    expect(await open('at budget: an image and 24,997 empty headings', AT_BUDGET_LIMIT_MS)).toBe('document');
+    await expect(page.locator('[data-role="doc-body"] [data-node="image"]')).toHaveText('Image not shown: Image');
+    expect(await drawnNodes()).toBe(50_000);
+    const workerWeight = () => page.evaluate(() => (window as unknown as { __workerWeight: number | null }).__workerWeight);
+    expect(await workerWeight()).toBe(50_000);
+    expect(await open('over budget: an image and 24,998 empty headings')).toBe('notice');
+    expect(await workerWeight()).toBe(50_002);
+    await nothingBlocked();
+  });
 });
 
 // R120: depth is counted in drawn DOM levels, capped at 80 (the e2e browser crashes near 190). At the cap it draws; past it, the notice.

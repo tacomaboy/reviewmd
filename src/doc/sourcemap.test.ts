@@ -220,6 +220,51 @@ describe('locateQuote', () => {
   const text = 'Alpha beta gamma.\n\nsecond paragraph with a repeated word beta here.\n\nthird paragraph\nwrapped over lines with beta again.\n\n' + 'filler\n\n'.repeat(12) + 'far paragraph with unique-far-word.\n';
   const q = (exact: string, prefix = '', suffix = ''): { exact: string; prefix: string; suffix: string } => ({ exact, prefix, suffix });
 
+  test('shares and exhausts the character and candidate budgets', () => {
+    const { doc, map } = build('a thing\n');
+    const chars = { chars: 3, candidates: 10 };
+    expect(locateQuote(doc, map, 1, q('thing'), chars)).toBeNull();
+    expect(chars.chars).toBe(0);
+    const candidates = { chars: 100, candidates: 1 };
+    expect(locateQuote(doc, map, 1, q('thing'), candidates)).toEqual({ from: 3, to: 8 });
+    expect(candidates.candidates).toBe(0);
+    expect(locateQuote(doc, map, 1, q('thing'), candidates)).toBeNull();
+  });
+
+  test('refuses more than 1,000 candidates even when context uniquely identifies one', () => {
+    for (const count of [1000, 1001]) {
+      const { doc, map } = build(`a${'x'.repeat(count)}!\n`);
+      expect(locateQuote(doc, map, 1, q('x', 'a'))).toEqual(count === 1000 ? { from: 2, to: 3 } : null);
+    }
+  });
+
+  test.each(['paragraph', 'code block'])('quote search in a %s takes less than six times as long on four times the text', (kind) => {
+    const code = kind === 'code block';
+    const inputs = [20_000, 80_000].map((length) => {
+      const row = `${'x'.repeat(98)}a${code ? '\n' : ' '}`;
+      const body = row.repeat(length / row.length - 1) + 'x'.repeat(98) + 'a!';
+      const input = build(code ? `\`\`\`\n${body}\n\`\`\`\n` : body);
+      return { ...input, line: code ? input.info.lineCount - 1 : 1 };
+    });
+    const needle = q('a', '', '!');
+    for (const { doc, map, line } of inputs) {
+      for (let i = 0; i < 3; i++) {
+        const match = locateQuote(doc, map, line, needle);
+        expect(match).toEqual({ from: doc.content.size - 3, to: doc.content.size - 2 });
+      }
+    }
+    const timings = inputs.map(({ doc, map, line }) => {
+      return Math.min(...Array.from({ length: 3 }, () => {
+        const start = performance.now();
+        for (let i = 0; i < 15; i++) locateQuote(doc, map, line, needle);
+        return (performance.now() - start) / 15;
+      }));
+    });
+    const ratio = timings[1] / timings[0];
+    console.log(`R137 ${kind} linearity (20k / 80k): ${timings.map((n) => n.toFixed(3)).join(' / ')} ms (${ratio.toFixed(2)}x)`);
+    expect(ratio).toBeLessThan(6);
+  });
+
   test('finds the quote on its own line, using prefix/suffix as tie-breakers', () => {
     const { map, doc } = build(text);
     const r = locateQuote(doc, map, 3, q('beta', 'repeated word ', ' here'))!;

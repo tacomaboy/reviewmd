@@ -77,9 +77,9 @@ export default tseslint.config(
     rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...TRUSTED_TYPES] },
   },
   {
-    // No HTML-string sinks in src/doc (SINKS above). Test files may use them to inspect or to attack the renderer.
-    files: ['src/doc/**/*.{ts,tsx}'],
-    ignores: ['src/doc/**/*.test.{ts,tsx}'],
+    // No HTML-string sinks in the document or review renderers. Tests may inspect or exercise the sinks.
+    files: ['src/{doc,review}/**/*.{ts,tsx}'],
+    ignores: ['src/{doc,review}/**/*.test.{ts,tsx}'],
     rules: {
       'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS, ...TRUSTED_TYPES],
     },

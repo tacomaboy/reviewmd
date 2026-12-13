@@ -1,14 +1,16 @@
 // @vitest-environment happy-dom
+import { EditorView } from '@codemirror/view';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import type { Gateway, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
+import type { Gateway, OpName, OpRequest, OpResult, PrRef, Thread } from '../../shared/gateway/types';
 import { MermaidFrames } from '../mermaid/frame-manager';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
 import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
 import { sourceInput } from './source-state';
 import type { createReviewEditor, ReviewEditor } from './renderer/editor';
+import { guarded } from './test-support/inprocess-worker';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,11 +44,18 @@ function fakeEditor(): ReviewEditor & { destroyed: boolean } {
 }
 
 async function show(gw: Gateway, deps: DocumentViewProps['deps'], more: Partial<DocumentViewProps> = {}) {
-  await act(async () => { root.render(<DocumentView gateway={gw} pr={PR} headOid={OID} path="docs/spec.md" deps={deps} {...more} />); });
+  await act(async () => { root.render(<DocumentView gateway={gw} pr={PR} headOid={OID} path="docs/spec.md" threads={[]} deps={deps} {...more} />); });
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 }
 
 describe('DocumentView', () => {
+  test('unavailable threads leave the document open with a link to the pull request', async () => {
+    const createEditor = vi.fn(async () => fakeEditor());
+    await show(gateway(fileOk('# hi\n')).gw, { guard: okGuard(), createEditor }, { threads: null });
+    expect(createEditor).toHaveBeenCalledOnce();
+    expect(host.textContent).toContain("Review-MD couldn't read this pull request's comments.");
+    expect(host.querySelector('a[href="https://github.com/acme/docs/pull/1"]')).not.toBeNull();
+  });
   test('loads the file at the head commit, guards the parse, then builds the editor with the app theme', async () => {
     const { gw, calls } = gateway(fileOk('# hi\n'));
     const guard = okGuard();
@@ -123,6 +132,32 @@ describe('DocumentView', () => {
     expect([sv!.classList.contains('rmd-view-off'), sv!.hasAttribute('inert'), sv!.hasAttribute('hidden')]).toEqual([false, false, false]);
     await act(async () => { btn('Rendered').click(); });
     expect([body.classList.contains('rmd-view-off'), body.hasAttribute('inert'), body.getAttribute('aria-hidden'), body.hasAttribute('hidden')]).toEqual([false, false, null, false]);
+  });
+
+  test('first Source open with threads dispatches no transaction, then selecting a thread dispatches once', async () => {
+    const threads: Thread[] = [1, 2].map((line) => ({
+      id: `t${line}`, path: 'docs/spec.md', subjectType: 'LINE', line, startLine: null, originalLine: line,
+      diffSide: 'RIGHT', startDiffSide: null, isResolved: false, isOutdated: false,
+      viewerCanResolve: false, viewerCanUnresolve: false, viewerCanReply: false, comments: [],
+    }));
+    await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: guarded }, { threads });
+    const update = vi.spyOn(EditorView.prototype, 'update');
+    const transactions = () => update.mock.calls.flatMap(([trs]) => trs);
+    try {
+      const source = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Source')!;
+      await act(async () => { source.click(); });
+      const shadow = host.querySelector('[data-role="source-view"]')?.shadowRoot;
+      expect(shadow?.querySelectorAll('.cm-earmark-gutter .rmd-earmark')).toHaveLength(2);
+      expect(shadow?.querySelector('.rmd-hl[data-thread="t2"]')?.textContent).toBe('line two');
+      expect(transactions()).toHaveLength(0);
+
+      const card = host.querySelector<HTMLButtonElement>('[data-review-card="t2"] button')!;
+      await act(async () => { card.click(); });
+      expect(transactions()).toHaveLength(1);
+      expect(shadow?.querySelector('.rmd-hl-active[data-thread="t2"]')).not.toBeNull();
+    } finally {
+      update.mockRestore();
+    }
   });
 
   test('the Worker could not be loaded (load_failed): the "couldn\'t load" message with Try again, which runs the guard again', async () => {

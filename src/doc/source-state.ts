@@ -2,10 +2,16 @@
 // build it through `sourceState`, so the Worker clears exactly the text CodeMirror will parse, split into lines exactly as
 // CodeMirror splits them (R105).
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { EditorState, type Extension } from '@codemirror/state';
-import { EditorView, gutter, lineNumbers } from '@codemirror/view';
+import { EditorState, RangeSet, StateEffect, StateField, Text, type Extension } from '@codemirror/state';
+import { EditorView, gutter, lineNumbers, type GutterMarker } from '@codemirror/view';
 import { analyzeSource, type SourceInfo } from './source';
 import { sourceMarkdown } from './source-language';
+
+export const setSourceMarkers = StateEffect.define<RangeSet<GutterMarker>>();
+const sourceMarkers = StateField.define<RangeSet<GutterMarker>>({
+  create: () => RangeSet.empty,
+  update: (markers, tr) => tr.effects.find((effect) => effect.is(setSourceMarkers))?.value ?? markers.map(tr.changes),
+});
 
 /**
  * R112: the exact input the Source view holds for a file's text, made the same way on both sides: the page builds its
@@ -19,8 +25,16 @@ export function sourceInput(raw: string): SourceInfo {
 export type SourceStateOptions = {
   /** Markdown syntax (the Lezer parser) only when the parse Worker finished it in time on this state (R105); otherwise plain text. */
   syntax?: boolean;
+  markers?: RangeSet<GutterMarker>;
   extra?: Extension[];
 };
+
+const sourceLineSeparator = (info: SourceInfo) => info.eol === 'crlf' ? '\r\n' : info.eol === 'mixed' ? undefined : '\n';
+
+/** The document shared by Source state and review positions, including GitHub's single line for CR-only files. */
+export function sourceDocument(info: SourceInfo): Text {
+  return Text.of(info.text.split(sourceLineSeparator(info) ?? /\r\n?|\n/));
+}
 
 /**
  * The state behind Source view. The line separator is the file's own, so CodeMirror's lines are GitHub's lines.
@@ -29,12 +43,13 @@ export type SourceStateOptions = {
  * same with or without syntax.
  */
 export function sourceState(info: SourceInfo, o: SourceStateOptions = {}): EditorState {
+  const { markers } = o;
   const extensions: Extension[] = [
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
     ...(o.syntax === true ? [sourceMarkdown(), syntaxHighlighting(defaultHighlightStyle)] : []),
-    // Earmarks (comment markers) get their own gutter, left of the line numbers; later tasks add markers to it.
-    gutter({ class: 'cm-earmark-gutter' }),
+    markers === undefined ? sourceMarkers : sourceMarkers.init(() => markers),
+    gutter({ class: 'cm-earmark-gutter', markers: (view) => view.state.field(sourceMarkers) }),
     lineNumbers(),
     EditorView.theme({
       '&': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '0.875rem' },
@@ -43,7 +58,7 @@ export function sourceState(info: SourceInfo, o: SourceStateOptions = {}): Edito
     }),
     ...(o.extra ?? []),
   ];
-  if (info.eol === 'crlf') extensions.push(EditorState.lineSeparator.of('\r\n'));
-  else if (info.eol === 'lf' || info.eol === 'cr') extensions.push(EditorState.lineSeparator.of('\n'));
-  return EditorState.create({ doc: info.text, extensions });
+  const separator = sourceLineSeparator(info);
+  if (separator !== undefined) extensions.push(EditorState.lineSeparator.of(separator));
+  return EditorState.create({ doc: sourceDocument(info), extensions });
 }

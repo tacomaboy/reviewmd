@@ -1,9 +1,12 @@
 // @vitest-environment happy-dom
 import { language, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
-import { describe, expect, test } from 'vitest';
+import { RangeSet } from '@codemirror/state';
+import { Decoration, EditorView, GutterMarker } from '@codemirror/view';
+import { describe, expect, test, vi } from 'vitest';
+import { makeEarmark } from '../review/earmarks';
 import type { GuardedSource } from './parse-guard';
 import { analyzeSource } from './source';
-import { sourceInput, sourceState } from './source-state';
+import { sourceDocument, sourceInput, sourceState } from './source-state';
 import { createSourceEditor } from './SourceView';
 
 /** The guard's Source input for `text` (tests stand in for the guard, so they may make one). */
@@ -50,6 +53,15 @@ describe('SourceView state', () => {
     expect(s.doc.line(2).text).toBe('two');
   });
 
+  test.each(['\n', '\r\n', '\r'])('the shared document preserves Source positions for %j line endings', (eol) => {
+    const info = sourceInput(`one${eol}two${eol}three${eol}`);
+    const doc = sourceDocument(info);
+    const stateDoc = sourceState(info).doc;
+    expect(doc.length).toBe(stateDoc.length);
+    expect(doc.lines).toBe(stateDoc.lines);
+    expect(doc.toJSON()).toEqual(stateDoc.toJSON());
+  });
+
   test('Markdown syntax only when the Worker cleared it (R96); plain text otherwise, with the same lines and gutters', () => {
     const info = analyzeSource('# a\n\n[](x)\n');
     const plain = sourceState(info);
@@ -64,6 +76,30 @@ describe('SourceView state', () => {
 
 // R105: a cleared Source view finishes its syntax tree once, when it is created, so scrolling never starts a parse again.
 describe('createSourceEditor', () => {
+  test('draws the initial earmark and highlight without dispatching, and skips the same review', () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const marker = new class extends GutterMarker {
+      toDOM() { return makeEarmark('filled', 1, 'thread'); }
+    }();
+    const review = {
+      markers: RangeSet.of(marker.range(0)),
+      decorations: Decoration.set([Decoration.mark({ class: 'rmd-hl' }).range(0, 4)]),
+    };
+    const dispatch = vi.spyOn(EditorView.prototype, 'dispatch');
+    const editor = createSourceEditor(host, source('line\n', false), { theme: 'light', review });
+    try {
+      expect(host.shadowRoot?.querySelector('.cm-earmark-gutter .rmd-earmark')?.getAttribute('aria-label')).toBe('1 comment');
+      expect(host.shadowRoot?.querySelector('.rmd-hl')?.textContent).toBe('line');
+      editor.setReview(review);
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      editor.view.destroy();
+      host.remove();
+      dispatch.mockRestore();
+    }
+  });
+
   test('with syntax, the tree covers the whole document as soon as the view exists', () => {
     const text = '# a\n\n' + 'para [x](y) *z*\n\n'.repeat(2_000);
     const host = document.createElement('div');
