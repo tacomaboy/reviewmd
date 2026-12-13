@@ -49,7 +49,7 @@ export const CATALOG: Record<OpName, OpSpec> = {
   compareHeads: op({ gql: false, bind: true, fields: { fromOid: sha } }),
   getFileText: op({ gql: false, stream: true, bind: true, fields: { ref: sha, path: { k: 'path' } } }),
   getImageBlob: op({ gql: false, stream: true, fields: { sha } }),
-  resolvePath: op({ bind: true, fields: { path: { k: 'path' } } }),
+  resolvePath: op({ bind: true, fields: { ref: sha, path: { k: 'path' } } }),
   renderMarkdown: op({ gql: false, stream: true, fields: { text: body(1) } }),
   listThreads: op({ stream: true, fields: { after: { k: 'cursor' } } }),
   pollPr: op({ stream: true }),

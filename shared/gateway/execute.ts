@@ -111,8 +111,10 @@ export function createExecutor(o: ExecutorOptions): Executor {
       case 'getImageBlob':
         return rest('getImageBlob', `/repos/${enc(pr.owner)}/${enc(pr.repo)}/git/blobs/${enc((v as OpVars['getImageBlob']).sha)}`, token);
       case 'resolvePath': {
-        const { path } = v as OpVars['resolvePath'];
+        const { ref, path } = v as OpVars['resolvePath'];
         const b = needBound();
+        // Only the PR's head is read. A page still showing an older commit gets placeholders, never images from a newer one.
+        if (ref.toLowerCase() !== b.headOid.toLowerCase()) fail('forbidden');
         const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
         return graphql(Q.RMD_resolvePath, { owner: b.headRepo.owner, repo: b.headRepo.repo, expression: `${b.headOid}:${parent}` }, token);
       }

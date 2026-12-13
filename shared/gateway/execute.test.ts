@@ -269,6 +269,20 @@ describe('PR binding', () => {
     expect(calls.filter((c) => c.query === Q.RMD_getPullRequest)).toHaveLength(4);
   });
 
+  test('F-40 holds for image lookups too: a page that just moved to the new head reads its images there', async () => {
+    let headRefOid = OLD;
+    const entries = [{ name: 'a.png', mode: 33188, type: 'blob', oid: 'o1', object: { byteSize: 5 } }];
+    const { x, calls } = executor({
+      RMD_getPullRequest: () => gql(pullRequestData({ headRefOid })),
+      RMD_resolvePath: () => gql({ repository: { object: { entries } } }),
+    });
+    expect((await x.bindPr(PR)).headOid).toBe(OLD);
+    headRefOid = HEAD;
+    expect(await x.call(R('resolvePath', { ref: HEAD, path: 'a.png' }))).toEqual({ ok: true, data: { kind: 'file', blobSha: 'o1', size: 5 } });
+    expect(calls.at(-1)!.variables).toMatchObject({ expression: `${HEAD}:` });
+    expect(calls.filter((c) => c.query === Q.RMD_getPullRequest)).toHaveLength(2);
+  });
+
   test('ledger 173: an expired binding is dropped, and each account keeps its own', async () => {
     let t = NOW;
     let tok = 'one';
@@ -848,7 +862,7 @@ describe('op behaviour', () => {
       { name: 'mod', mode: 57344, type: 'commit', oid: 'o4', object: null },
     ];
     const { x, calls } = executor({ ...PR_ROUTE, RMD_resolvePath: () => gql({ repository: { object: { entries } } }) });
-    const rp = (path: string) => x.call(R('resolvePath', { path }));
+    const rp = (path: string) => x.call(R('resolvePath', { ref: HEAD, path }));
     expect(await rp('docs/a.md')).toEqual({ ok: true, data: { kind: 'file', blobSha: 'o1', size: 12 } });
     expect(calls.at(-1)!.variables).toMatchObject({ expression: `${HEAD}:docs` });
     expect(await rp('docs/sub')).toEqual({ ok: true, data: { kind: 'dir', blobSha: null, size: null } });
@@ -858,7 +872,12 @@ describe('op behaviour', () => {
     await rp('top.md');
     expect(calls.at(-1)!.variables).toMatchObject({ expression: `${HEAD}:` });
     const gone = executor({ ...PR_ROUTE, RMD_resolvePath: () => gql({ repository: { object: null } }) });
-    expect(await gone.x.call(R('resolvePath', { path: 'nodir/a.md' }))).toEqual({ ok: true, data: { kind: 'missing', blobSha: null, size: null } });
+    expect(await gone.x.call(R('resolvePath', { ref: HEAD, path: 'nodir/a.md' }))).toEqual({ ok: true, data: { kind: 'missing', blobSha: null, size: null } });
+    // The page names the commit it shows; only the PR's head is read, so a page left on an older commit is refused.
+    const sent = calls.filter((c) => c.query === Q.RMD_resolvePath).length;
+    expect(err(await x.call(R('resolvePath', { ref: OLD, path: 'docs/a.md' }))).code).toBe('forbidden');
+    expect(calls.filter((c) => c.query === Q.RMD_resolvePath)).toHaveLength(sent); // refused before anything went to GitHub
+    expect(await x.call(R('resolvePath', { ref: HEAD.toUpperCase(), path: 'docs/a.md' }))).toMatchObject({ ok: true, data: { kind: 'file' } });
   });
 
   test('getPendingReview returns the viewer’s pending review or null', async () => {

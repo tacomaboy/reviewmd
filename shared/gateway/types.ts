@@ -17,7 +17,7 @@ export interface OpVars {
   compareHeads: { fromOid: string };
   getFileText: { ref: string; path: string }; // M1: ref must be the PR's head SHA
   getImageBlob: { sha: string };
-  resolvePath: { path: string };
+  resolvePath: { ref: string; path: string }; // ref: the commit the page shows, which must be the PR's head
   renderMarkdown: { text: string };
   listThreads: { after: string | null };
   pollPr: NoVars;

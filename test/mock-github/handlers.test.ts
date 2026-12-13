@@ -42,8 +42,8 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect(await call('pollPr', {})).toMatchObject({ ok: true, data: { headOid: HEAD_OID } });
     expect(await call('searchMentionable', { query: 'rev' })).toMatchObject({ ok: true, data: { users: [{ login: 'reviewer-a' }] } });
     expect(await call('renderMarkdown', { text: '<b>x</b>' })).toMatchObject({ ok: true, data: { html: expect.stringContaining('&lt;b&gt;') } });
-    expect(await call('resolvePath', { path: 'docs/spec.md' })).toMatchObject({ ok: true, data: { kind: 'file' } });
-    expect(await call('resolvePath', { path: 'docs/nope.md' })).toMatchObject({ ok: true, data: { kind: 'missing' } });
+    expect(await call('resolvePath', { ref: HEAD_OID, path: 'docs/spec.md' })).toMatchObject({ ok: true, data: { kind: 'file' } });
+    expect(await call('resolvePath', { ref: HEAD_OID, path: 'docs/nope.md' })).toMatchObject({ ok: true, data: { kind: 'missing' } });
     expect(await call('getImageBlob', { sha: '9'.repeat(40) })).toMatchObject({ ok: true });
   });
 

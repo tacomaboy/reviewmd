@@ -59,13 +59,13 @@ describe('paths', () => {
     'getFileText rejects path %j',
     (path) => {
       expect(req('getFileText', { ref: SHA, path }).ok).toBe(false);
-      expect(req('resolvePath', { path }).ok).toBe(false);
+      expect(req('resolvePath', { ref: SHA, path }).ok).toBe(false);
     },
   );
 
   test('accepts ordinary and unusual-but-legal paths', () => {
     for (const path of ['README.md', 'docs/dir with space/Ünï.md', 'a..b/c.md', '.github/x.md']) {
-      expect(req('resolvePath', { path }).ok).toBe(true);
+      expect(req('resolvePath', { ref: SHA, path }).ok).toBe(true);
     }
   });
 });
@@ -84,7 +84,10 @@ const TABLE: Record<OpName, { good: unknown[]; bad: unknown[] }> = {
     bad: [{ ref: SHA }, { path: 'a.md' }, { ref: 'main', path: 'a.md' }, { ref: SHA.slice(1), path: 'a.md' }, { ref: SHA, path: 'a.md', x: 1 }, { ref: 5, path: 'a.md' }],
   },
   getImageBlob: { good: [{ sha: SHA }], bad: [{}, { sha: 'zz' }, { sha: SHA + 'a' }, { sha: SHA, x: 1 }] },
-  resolvePath: { good: [{ path: 'a/b.png' }], bad: [{}, { path: '../a' }, { path: 'a', x: 1 }] },
+  resolvePath: {
+    good: [{ ref: SHA, path: 'a/b.png' }],
+    bad: [{}, { path: 'a/b.png' }, { ref: 'main', path: 'a/b.png' }, { ref: SHA.slice(1), path: 'a/b.png' }, { ref: SHA, path: '../a' }, { ref: SHA, path: 'a', x: 1 }],
+  },
   renderMarkdown: {
     good: [{ text: '![x](https://example.com/a.png)' }, { text: 'a'.repeat(65_536) }],
     bad: [{}, { text: '' }, { text: 'a'.repeat(65_537) }, { text: 5 }, { text: 'a', mode: 'markdown' }],

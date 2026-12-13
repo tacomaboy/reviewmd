@@ -424,7 +424,7 @@ export class ImageLoader implements ImageSlots {
 
   private async fromRepo(path: string): Promise<ImageResult> {
     const placeholder: ImageResult = { kind: 'placeholder', href: githubFileUrl({ ...this.ctx, path }) };
-    const r = await this.limited(() => this.gw.call({ op: 'resolvePath', pr: this.pr, vars: { path } }));
+    const r = await this.limited(() => this.gw.call({ op: 'resolvePath', pr: this.pr, vars: { ref: this.ctx.headOid, path } }));
     if (this.destroyed || r === null || !r.ok) return placeholder;
     const d = r.data;
     // Folders, submodules and symlinks (never followed) are placeholders; so is a file too big to fetch.

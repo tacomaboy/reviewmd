@@ -40,7 +40,7 @@ const text = (s: string) => new TextEncoder().encode(s);
 
 // ---------- a fake gateway ----------
 type Tree = Record<string, { kind?: 'file' | 'dir' | 'submodule' | 'symlink'; sha?: string; size?: number; bytes?: Uint8Array }>;
-function fakeGateway(tree: Tree, opts: { render?: (text: string) => OpResult<'renderMarkdown'>; hold?: boolean } = {}) {
+function fakeGateway(tree: Tree, opts: { render?: (text: string) => OpResult<'renderMarkdown'>; hold?: boolean; head?: string } = {}) {
   const calls: OpRequest[] = [];
   let inFlight = 0;
   let maxInFlight = 0;
@@ -56,6 +56,8 @@ function fakeGateway(tree: Tree, opts: { render?: (text: string) => OpResult<'re
         if (opts.hold) await new Promise<void>((r) => held.push(r));
         else await Promise.resolve();
         if (req.op === 'resolvePath') {
+          // Like the gateway: only the PR's current head is read.
+          if ((req.vars as { ref: string }).ref !== (opts.head ?? HEAD)) return { ok: false, error: { code: 'forbidden', message: 'x' } } as never;
           const e = tree[(req.vars as { path: string }).path];
           const data = !e ? { kind: 'missing', blobSha: null, size: null } : { kind: e.kind ?? 'file', blobSha: e.sha ?? null, size: e.size ?? e.bytes?.length ?? 0 };
           return { ok: true, data } as never;
@@ -399,6 +401,20 @@ describe('ImageLoader', () => {
     expect(g.calls.filter((c) => c.op === 'getImageBlob')).toHaveLength(1);
     expect(g.calls.every((c) => c.pr === PR)).toBe(true);
     loader.destroy();
+  });
+
+  test('repository images are looked up in the commit the document shows; after a push they are placeholders, not newer images', async () => {
+    const g = fakeGateway({ 'docs/a.png': { sha: sha(7), bytes: png(4, 4) } });
+    const loader = new ImageLoader(g.gw, PR, HEAD, DOC);
+    expect((await loader.load('a.png')).kind).toBe('blob');
+    expect(g.calls.filter((c) => c.op === 'resolvePath').map((c) => c.vars)).toEqual([{ ref: HEAD, path: 'docs/a.png' }]);
+    loader.destroy();
+    // The author pushed after this document opened: the gateway refuses the older commit, and nothing newer is shown.
+    const pushed = fakeGateway({ 'docs/a.png': { sha: sha(8), bytes: png(4, 4) } }, { head: 'b'.repeat(40) });
+    const old = new ImageLoader(pushed.gw, PR, HEAD, DOC);
+    expect(await old.load('a.png')).toEqual({ kind: 'placeholder', href: blobUrl('docs/a.png') });
+    expect(pushed.calls.some((c) => c.op === 'getImageBlob')).toBe(false);
+    old.destroy();
   });
 
   test('a file over 10 MB is never fetched; directories, submodules, symlinks and missing files are placeholders linking to GitHub', async () => {
