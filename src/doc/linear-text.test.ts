@@ -44,10 +44,11 @@ const SHAPES: Array<[string, string]> = [
 // passes this test and is still slow.
 describe('R122: merging the text tokens of one long paragraph costs the parser linear work', () => {
   // Quadratic work moves four times as much for twice the lines (measured before the fix: 3.9 to 4.0 times).
+  // 30 s: this counts work, not time, and the stray `]` shape's other (accepted) parser cost took 9.5 s in a loaded full run.
   test.each(SHAPES)('%s: twice the lines, about twice the entries moved by splices (not four times)', (_name, line) => {
     const at = (n: number) => movedBySplices(() => parseMdast(lines(line, n)));
     expect(at(4000) / at(2000)).toBeLessThan(2.5);
-  });
+  }, 30_000);
 
   // R128: strings (titles, addresses, fence info, the text on a `$$` line) merge their tokens the same way. A run of
   // `& ` alone is one token run and could never show it; a failed `&` next to a real reference makes one run each.
