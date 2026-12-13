@@ -83,9 +83,49 @@ describe('R110: clearing raw HTML in the Worker', () => {
     expect(await cleared('<div>'.repeat(60) + 'x' + '</div>'.repeat(60))).toEqual([true]);
   });
 
+  // F-10 (R120): a block element inside an inline one makes Chromium build anonymous boxes around it. Measured in the e2e
+  // browser (chrome-headless-shell 159): <span><div> pairs crash the tab at 30 on a bare page (six levels a pair, where
+  // nested divs render 180 deep) and at 28 in a document; any inline wrapper (q, sup, sub, abbr, mark, small, kbd,
+  // picture, rt, time, var) and any block (blockquote, figure, pre, h1, summary) did the same; <span><details> at 24.
+  const inInline = (outer: string, inner: string, n: number, open = '', close = '') =>
+    '<div>' + `<${outer}><${inner}>${open}`.repeat(n) + 'x' + `${close}</${inner}></${outer}>`.repeat(n) + '</div>';
+  test('F-10: 28 <span><div> pairs (698 bytes in the review; they crashed the e2e browser) are not cleared', async () => {
+    const block = inInline('span', 'div', 28);
+    expect(new TextEncoder().encode('# T\n\n' + block + '\n\nAfter.\n').length).toBe(698);
+    expect(await cleared(block)).toEqual([false]);
+  });
+
+  test('F-10: a block inside an inline element counts five levels: 12 pairs are cleared, 13 are not', async () => {
+    // the chip, the preview's three levels, the div, then six a pair (one the span, five the div): 12 fit under 80
+    expect(await cleared(inInline('span', 'div', 12))).toEqual([true]);
+    expect(await cleared(inInline('span', 'div', 13))).toEqual([false]);
+    // an open details in an inline element is seven a pair: 10 fit, 11 do not (24 crashed)
+    expect(await cleared(inInline('span', 'details open', 10, '<summary>s</summary>').replaceAll('</details open>', '</details>'))).toEqual([true]);
+    expect(await cleared(inInline('span', 'details open', 11, '<summary>s</summary>').replaceAll('</details open>', '</details>'))).toEqual([false]);
+    expect(await cleared(inInline('span', 'details open', 24, '<summary>s</summary>').replaceAll('</details open>', '</details>'))).toEqual([false]);
+  });
+
+  test.each(['q', 'sup', 'sub', 'abbr', 'mark', 'small', 'kbd', 'picture', 'rt', 'time', 'var', 'b', 'em', 'font', 'x-custom'])('F-10: 28 <%s><div> pairs are not cleared', async (outer) => {
+    expect(await cleared(inInline(outer, 'div', 28))).toEqual([false]);
+  });
+
+  test.each(['blockquote', 'figure', 'pre', 'h1', 'summary', 'ul', 'section', 'article'])('F-10: 28 <span><%s> pairs are not cleared', async (inner) => {
+    expect(await cleared(inInline('span', inner, 28))).toEqual([false]);
+  });
+
+  test('F-10: blocks inside blocks, list items and table cells still count one level each', async () => {
+    expect(await cleared('<div>'.repeat(60) + 'x' + '</div>'.repeat(60))).toEqual([true]);
+    expect(await cleared('<ul>' + '<li><ul>'.repeat(30) + '<li>x' + '</ul></li>'.repeat(30) + '</ul>')).toEqual([true]);
+    expect(await cleared('<table><tr><td>'.repeat(10) + '<p>x</p>' + '</td></tr></table>'.repeat(10))).toEqual([true]);
+    expect(await cleared('<details open><summary><h2>Title</h2></summary>'.repeat(20) + 'x' + '</details>'.repeat(20))).toEqual([true]);
+  });
+
   test('ordinary README HTML is still cleared', async () => {
     expect(await cleared('<p align="center">\n  <img src="docs/logo.png" alt="Logo" width="120">\n</p>')).toEqual([true]);
     expect(await cleared('<details>\n<summary>More</summary>\n\nBody.\n\n</details>'.split('\n\n')[0]!)).toEqual([true]);
+    // F-10: a block or two inside a link or emphasis, as READMEs write them
+    expect(await cleared('<div align="center">\n  <a href="https://example.com"><div><h1>Tool</h1><p>Fast.</p></div></a>\n  <b><p>Bold note</p></b>\n</div>')).toEqual([true]);
+    expect(await cleared('<p align="center"><a href="https://example.com"><img src="logo.png" alt="Logo"></a></p>')).toEqual([true]);
   });
 
   test('image and picture wrappers fit only with their weight and depth reserved', async () => {

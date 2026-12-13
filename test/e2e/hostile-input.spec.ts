@@ -258,6 +258,9 @@ const INPUTS = {
   // R128: hardening
   '42 nested <ruby> with annotations (1 KB)': () => '# Names\n\n<div>' + times('<ruby>', 42) + 'x' + times('<rt>r</rt></ruby>', 42) + '</div>\n\nAfter.\n',
   '14 nested <ruby> with annotations': () => '# Names\n\n<div>' + times('<ruby>', 14) + 'x' + times('<rt>r</rt></ruby>', 14) + '</div>\n\nAfter.\n',
+  // F-10: block-in-inline nesting
+  '28 nested <span><div> pairs (698 bytes)': () => '# T\n\n<div>' + times('<span><div>', 28) + 'x' + times('</div></span>', 28) + '</div>\n\nAfter.\n',
+  '12 nested <span><div> pairs': () => '# T\n\n<div>' + times('<span><div>', 12) + 'x' + times('</div></span>', 12) + '</div>\n\nAfter.\n',
   '1,900 nested <noscript> at the start of a block': () => '# Notes\n\n<noscript>\n' + times('<noscript>', 1900) + '<b>ZQ-NS</b>\n\nAfter.\n',
   'a 128 KiB fence info of stray & and references': () => '```x ' + times('& &amp; ', 16_382) + '\ncode\n```\n',
   'a 128 KiB $$ line of stray & and references': () => '$$ ' + times('& &amp; ', 16_382) + '\nx\n$$\n',
@@ -1406,6 +1409,22 @@ test('R128: 42 nested <ruby> are shown as their source (this crashed the tab); 1
   await expect(page.locator('[data-role="doc-body"]')).toContainText('After.');
   expect(await open('14 nested <ruby> with annotations')).toBe('document');
   await expect(page.locator('[data-role="html-preview"] ruby')).toHaveCount(14);
+  expect(await drawnDepth()).toBeLessThanOrEqual(80);
+  await nothingBlocked();
+});
+
+// F-10 (R120): 28 <span><div> pairs, 698 bytes, crashed the e2e browser's tab (30 do on a bare page, where nested divs
+// render 180 deep): a block inside an inline element costs Chromium six levels a pair. Such a block counts four more
+// layout levels, so this one is not previewed; 12 pairs are.
+test('F-10: 28 nested <span><div> pairs are shown as their source (this crashed the tab); 12 are previewed', async () => {
+  expect(Buffer.byteLength(INPUTS['28 nested <span><div> pairs (698 bytes)'](), 'utf8')).toBe(698);
+  expect(await open('28 nested <span><div> pairs (698 bytes)')).toBe('document');
+  const chip = page.locator('[data-node="html_block"]');
+  await expect(chip).toContainText('Too complex to preview');
+  await expect(page.locator('[data-role="html-preview"]')).toHaveCount(0);
+  await expect(page.locator('[data-role="doc-body"]')).toContainText('After.');
+  expect(await open('12 nested <span><div> pairs')).toBe('document');
+  await expect(page.locator('[data-role="html-preview"] span > div')).toHaveCount(12);
   expect(await drawnDepth()).toBeLessThanOrEqual(80);
   await nothingBlocked();
 });

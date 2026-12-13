@@ -289,10 +289,27 @@ const HTML_CHUNK = 1024;
  * so each of their elements is one level or less); inline elements over 440; open details 91, and 73 inside 40 list
  * levels (2 each); ruby with an annotation 44, and 29 inside 60 divs (4.2 each). Counted so, MAX_DOC_DEPTH keeps the
  * same margin for these as for the rest. A closed details can be opened, so it counts as open.
+ *
+ * F-10: a block inside an inline element (or inside anything not known to lay out as a block) costs Chromium anonymous
+ * boxes around it: <span><div> pairs crash the e2e browser's tab at 30 on a bare page, six levels a pair, and at 28 in
+ * a document; every inline wrapper tried (q, sup, sub, abbr, mark, small, kbd, picture, rt, time, var) and every block
+ * tried inside a span (blockquote, figure, pre, h1, summary) did the same, and <span><details> pairs crashed at 24. So
+ * such a block counts BLOCK_IN_INLINE more levels: a span and its div are six, and at most 12 pairs are cleared (2.3
+ * times under the crash); a span and its open details are seven, at most 10 (2.4 times under).
  */
 const LAYOUT_LEVELS: Readonly<Record<string, number>> = { ruby: 5, details: 2 };
+const BLOCK_IN_INLINE = 4;
+/** Elements that lay out as blocks (or list items, or tables) by default. */
+const BLOCK = new Set([
+  'address', 'article', 'aside', 'blockquote', 'caption', 'center', 'dd', 'details', 'dialog', 'dir', 'div', 'dl', 'dt',
+  'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr',
+  'legend', 'li', 'listing', 'main', 'menu', 'nav', 'ol', 'p', 'plaintext', 'pre', 'search', 'section', 'summary',
+  'table', 'ul', 'xmp',
+]);
+/** Parents a block sits in without anonymous boxes: blocks, table parts, and the document itself. */
+const BLOCK_CONTEXT = new Set([...BLOCK, 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'colgroup', '#document', '#document-fragment', 'html', 'head', 'body']);
 const oneLevel = () => 1;
-const layoutLevels = (name: string) => LAYOUT_LEVELS[name] ?? 1;
+const layoutLevels = (name: string, parent: string) => (LAYOUT_LEVELS[name] ?? 1) + (BLOCK.has(name) && !BLOCK_CONTEXT.has(parent) ? BLOCK_IN_INLINE : 0);
 
 /** The deepest element below `node`, with levels based on each element and its parent. Omit `skip` and what it holds. */
 function deepestElement(node: P5['parentNode'], depth: number, levels: (name: string, parent: string) => number, skip: P5['node'] | null): number {
@@ -387,7 +404,7 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
       parser.tokenizer.write('', true);
       depth = deepestElement(parser.document, 0, oneLevel, marker);
       layout = deepestElement(parser.document, 0, (name, parent) => {
-        const levels = layoutLevels(name);
+        const levels = layoutLevels(name, parent);
         if (!hasPreviewImageWrapper(name, parent)) return levels;
         wrappers++;
         return levels + 1;
@@ -408,7 +425,7 @@ export type HtmlOptions = { budget?: number; now?: () => number };
  * characters, none of the select family, and parse5 (the HTML standard's tree builder) built it within the limits, the document's parse5 time so far is within 300 ms, and its
  * preview fits what is left of the drawn-element budget (R111) and, where the block sits, the depth cap (R120: the
  * chip's level, the preview box, and the preview's own levels down to its text; R128: counted in layout levels, so a
- * ruby is five and a details two). `weight` is what the previews add.
+ * ruby is five, a details two, and F-10: a block inside an inline element four more). `weight` is what the previews add.
  */
 export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: boolean[]; weight: number } {
   const now = o.now ?? (() => performance.now());
