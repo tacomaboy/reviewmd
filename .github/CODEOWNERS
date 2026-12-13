@@ -1,7 +1,23 @@
-# The renderer, CSP, auth, gateway and vault code needs the owner's review.
+# The renderer, CSP, auth, gateway and vault code needs the owner's review (spec 9.1, item 14).
+# scripts/codeowners.test.mjs checks that each of these paths is covered.
 shared/ @tacomaboy
 worker/ @tacomaboy
 vault/ @tacomaboy
 sandbox/ @tacomaboy
 src/doc/ @tacomaboy
-public/_headers.template @tacomaboy
+# The app's side of the gateway (the vault frame's attributes, the Worker client) and of sign-in.
+src/gateway/ @tacomaboy
+src/auth/ @tacomaboy
+# The Mermaid frames' sandbox attribute, and comment HTML put into the page.
+src/mermaid/ @tacomaboy
+src/review/ @tacomaboy
+# Headers, the deploy and its checks, the build of the sandbox script.
+scripts/ @tacomaboy
+/public/_headers.template @tacomaboy
+/wrangler.jsonc @tacomaboy
+/vault/wrangler.jsonc @tacomaboy
+# Supply chain: install settings, pinned versions, CI, Dependabot and this file.
+/.npmrc @tacomaboy
+/package.json @tacomaboy
+/package-lock.json @tacomaboy
+/.github/ @tacomaboy
