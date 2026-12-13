@@ -970,6 +970,24 @@ describe('DocumentView', () => {
       expect(createEditor).toHaveBeenCalledTimes(1);
     });
 
+    // F-52 (R270): over the draw budget alone, the file is too long to show, not too complicated.
+    test('F-52: a file refused for the draw budget is called too long, with the source on offer and no Try again', async () => {
+      await show(gateway(fileOk('# Data\n\n| a |\n| - |\n| 1 |\n')).gw, { guard: vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'too_complex', source: plain(t), long: true })), createEditor: vi.fn() });
+      const notice = host.querySelector('[data-role="doc-notice"]')!.textContent!;
+      expect(notice).toContain('This file is too long to show here. You can still read it as plain text.');
+      expect(notice).not.toContain('too complicated');
+      expect(btn('Try again')).toBeUndefined();
+      await act(async () => { btn('Show the source')!.click(); });
+      expect(sv()!.getAttribute('data-syntax')).toBe('plain');
+      expect(gitHubLink()).not.toBeNull();
+    });
+
+    test('F-52: refused for depth or attribute text (long: false), or by the page\'s own count, it is still too complicated', async () => {
+      await show(gateway(fileOk('x')).gw, { guard: vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'too_complex', source: plain(t), long: false })), createEditor: vi.fn() });
+      expect(host.querySelector('[data-role="doc-notice"]')!.textContent).toContain('too complicated');
+      expect(host.querySelector('[data-role="doc-notice"]')!.textContent).not.toContain('too long');
+    });
+
     test('too_complex and failed do not offer Try again (the answer would be the same)', async () => {
       await show(gateway(fileOk('x')).gw, { guard: vi.fn(async (t: string): Promise<GuardResult> => ({ status: 'too_complex', source: plain(t) })), createEditor: vi.fn() });
       expect(btn('Try again')).toBeUndefined();

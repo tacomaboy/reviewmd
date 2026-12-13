@@ -19,8 +19,9 @@
 //                                                        last one with more: false. `weight` = what each adds.
 //
 // Timers on the page: load 15,000 ms until 'ready'; parse 2,000 ms + 2 ms per KiB of the file from 'ready' until 'parsed'
-// (R122); answers 2,000 ms from 'parsed'. A category that has not arrived by then takes its conservative default (no
-// previews, plain Source view; highlighting keeps the blocks that did arrive). A malformed payload takes that default too.
+// (R122), plus time per KiB for each line that starts a container, up to 20 s (F-51); answers 2,000 ms from 'parsed'.
+// A category that has not arrived by then takes its conservative default (no previews, plain Source view; highlighting
+// keeps the blocks that did arrive). A malformed payload takes that default too.
 
 export const MAX_DOC_BYTES = 1_048_576;
 export const LOAD_TIMEOUT_MS = 15_000;
@@ -28,15 +29,73 @@ export const LOAD_TIMEOUT_MS = 15_000;
 export const PARSE_TIMEOUT_MS = 2000;
 export const PARSE_TIMEOUT_PER_KIB_MS = 2;
 /**
- * R122: how long the Worker may take to parse a file of `bytes` bytes: 2,000 ms plus 2 ms per KiB (4,048 ms at 1 MiB).
- * The parse runs off the main thread, so a longer limit costs only waiting; a fixed one refused large ordinary files at random.
+ * F-51: micromark's parse costs about one more pass over the document for every container (list, block quote, footnote
+ * definition) it closes: each restart of its flow moves every later event once (recorded for the upstream report with
+ * linear-text.ts's notes). Measured on the development machine, 0.6-6 µs per closed container per KiB, depending on how
+ * many tokens a KiB holds (4,500 two-item lists between paragraphs, 120 KiB: 2,505 ms in the review, against a 2,240 ms
+ * timer). So each line that starts a container (containerLines) adds this much per KiB of the file: twice the densest
+ * measured, and the lines counted are more than the containers closed.
  */
-export const parseTimeoutMs = (bytes: number): number => PARSE_TIMEOUT_MS + Math.ceil((Math.max(0, bytes) / 1024) * PARSE_TIMEOUT_PER_KIB_MS);
+export const PARSE_TIMEOUT_PER_CONTAINER_KIB_MS = 0.012;
+/**
+ * F-51: the parse timer never runs past this. 8,000 lists between paragraphs (984 KiB, 48,001 drawn nodes) took 5.5 s
+ * on the development machine, and 9.4 s with paragraphs dense with tokens.
+ */
+export const PARSE_TIMEOUT_MAX_MS = 20_000;
+/**
+ * R122: how long the Worker may take to parse a file of `bytes` bytes: 2,000 ms plus 2 ms per KiB (4,048 ms at 1 MiB).
+ * The parse runs off the main thread, so a longer limit costs only waiting; a fixed one refused large ordinary files at
+ * random. F-51: plus PARSE_TIMEOUT_PER_CONTAINER_KIB_MS per KiB for each of the file's `containers` lines
+ * (containerLines), up to PARSE_TIMEOUT_MAX_MS in all.
+ */
+export const parseTimeoutMs = (bytes: number, containers = 0): number => {
+  const kib = Math.max(0, bytes) / 1024;
+  return Math.min(PARSE_TIMEOUT_MAX_MS, PARSE_TIMEOUT_MS + Math.ceil(kib * PARSE_TIMEOUT_PER_KIB_MS + Math.max(0, containers) * kib * PARSE_TIMEOUT_PER_CONTAINER_KIB_MS));
+};
+
+/**
+ * F-51: how many lines of `text` start a container once their indentation is skipped: `>`, a bullet (`-`, `*`, `+`)
+ * or an ordered marker (one to nine digits, then `.` or `)`) followed by a space, a tab or the line's end, or `[^`.
+ * Wider than Markdown on purpose (an indented code line or a marker a paragraph absorbs counts too): counting more only
+ * gives a slow parse longer. Lines end at \n, \r\n or \r, as Markdown's do. One pass, on the page, before the parse.
+ */
+export function containerLines(text: string): number {
+  const n = text.length;
+  const endsMarker = (j: number) => {
+    const c = text.charCodeAt(j);
+    return j >= n || c === 32 || c === 9 || c === 10 || c === 13;
+  };
+  let count = 0;
+  let i = 0;
+  while (i < n) {
+    while (i < n && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i++;
+    const c = text.charCodeAt(i);
+    if (c === 62 /* > */) count++;
+    else if ((c === 45 /* - */ || c === 42 /* * */ || c === 43 /* + */) && endsMarker(i + 1)) count++;
+    else if (c === 91 /* [ */ && text.charCodeAt(i + 1) === 94 /* ^ */) count++;
+    else if (c >= 48 && c <= 57) {
+      let j = i;
+      while (j < n && j - i < 10 && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
+      const d = text.charCodeAt(j);
+      if (j - i <= 9 && (d === 46 /* . */ || d === 41 /* ) */) && endsMarker(j + 1)) count++;
+    }
+    // On to the next line.
+    while (i < n) {
+      const d = text.charCodeAt(i++);
+      if (d === 10) break;
+      if (d === 13) {
+        if (text.charCodeAt(i) === 10) i++;
+        break;
+      }
+    }
+  }
+  return count;
+}
 export const EXTRAS_TIMEOUT_MS = 2000;
 
 /**
  * R111: a document whose drawing would take more than this many DOM elements and text nodes (each node view counted as
- * what it really draws, highlight spans and previews included) is "too complicated".
+ * what it really draws, highlight spans and previews included) is not drawn. F-52: the notice says it is too long to show.
  */
 export const DRAW_BUDGET = 50_000;
 /** Per document, before the reader has to ask for another diagram. Shared by the renderer and the draw budget. */

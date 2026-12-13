@@ -2,7 +2,7 @@
 // and the parse timer is sized to the input.
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  checkDocJson, checkDocMap, DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, parseTimeoutMs, readWorkerMessage, SOURCE_NESTING_WORK, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES,
+  checkDocJson, checkDocMap, containerLines, DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, PARSE_TIMEOUT_MAX_MS, PARSE_TIMEOUT_PER_CONTAINER_KIB_MS, parseTimeoutMs, readWorkerMessage, SOURCE_NESTING_WORK, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES,
   SOURCE_WINDOW_TOKENS, type DocJson, type WorkerMessage,
 } from './guard-protocol';
 import { answerText, densestWindow, longestRun, nestingWork, planHighlight, sourceAnswer, sourceTokenWindow } from './guard-work';
@@ -362,6 +362,53 @@ describe('R122: the parse timer is sized to the input', () => {
     expect(parseTimeoutMs(512 * 1024)).toBe(3024);
     expect(parseTimeoutMs(1024 * 1024)).toBe(4048);
     expect(EXTRAS_TIMEOUT_MS).toBe(2000);
+  });
+
+  // F-51: micromark's work grows with the number of containers it closes times the length of the document (each
+  // restart of its flow moves every later event once), so 4,500 two-item lists took 2,505 ms against a 2,240 ms timer.
+  const lists = (n: number) => Array.from({ length: n }, (_, i) => `Entry ${i}\n\n- item a\n- item b\n\n`).join('');
+  test('F-51: lines that start a list item, a block quote or a footnote definition are counted, in one pass', () => {
+    expect(containerLines('- a\n* b\n+ c\n1. d\n22) e\n> f\n>g\n[^x]: h\n  - i\n\t* j\n-\n1.\n')).toBe(12);
+    expect(containerLines('text\n-not a list\n1.5 times\n**bold**\n+1\n#5\n\n    code\n')).toBe(0);
+    expect(containerLines('a\r- b\r\n> c')).toBe(2);
+    expect(containerLines('')).toBe(0);
+    const big = '- a\n'.repeat(262_144);
+    const t0 = performance.now();
+    expect(containerLines(big)).toBe(262_144);
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
+
+  test('F-51: the timer adds time for each such line, per KiB, up to 20 s; without them it is what R122 set', () => {
+    expect(parseTimeoutMs(1024 * 1024, 0)).toBe(4048);
+    expect(parseTimeoutMs(10 * 1024, 100)).toBe(2020 + Math.ceil(100 * 10 * PARSE_TIMEOUT_PER_CONTAINER_KIB_MS));
+    expect(parseTimeoutMs(1024 * 1024, 262_144)).toBe(PARSE_TIMEOUT_MAX_MS);
+    expect(PARSE_TIMEOUT_MAX_MS).toBe(20_000);
+    // The review's file: at least five times the 2,505 ms it took
+    const md = lists(4_500);
+    expect(parseTimeoutMs(new TextEncoder().encode(md).length, containerLines(md))).toBeGreaterThan(5 * 2_505);
+  });
+
+  test('F-51: 4,500 two-item lists (120 KiB) that take the Worker 2,600 ms are drawn, not timed out', async () => {
+    vi.useFakeTimers();
+    const md = lists(4_500);
+    const info = sourceInput(md);
+    const parsed = { type: 'parsed', ok: true, weight: 3, depth: 2, chars: 0, doc: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x' }] }] }, map: { coarse: true, blocks: [] } };
+    let say: (data: unknown) => void = () => {};
+    const worker: GuardWorker = {
+      onmessage: null, onerror: null, terminate: () => {},
+      postMessage: (m) => {
+        const seed = (m as { seed: number }).seed;
+        say = (data) => worker.onmessage?.({ data });
+        queueMicrotask(() => say({ type: 'ready' }));
+        setTimeout(() => {
+          for (const data of [parsed, { type: 'html', cleared: [], weight: 0 }, { type: 'source', syntax: true, length: info.text.length, hash: fnv1a(info.text, seed) }, { type: 'highlight', plan: null, weight: 0, more: false }]) say(data);
+        }, 2_600);
+      },
+    };
+    const results: GuardResult[] = [];
+    void guardParse(md, { createWorker: () => worker }).then((r) => { results.push(r); });
+    await vi.advanceTimersByTimeAsync(2_700);
+    expect(results.map((r) => r.status)).toEqual(['ok']);
   });
 
   test('a 512 KiB file is given 3,024 ms to parse; the timeout answer carries a plain Source input (R114); the request carries a seed', async () => {

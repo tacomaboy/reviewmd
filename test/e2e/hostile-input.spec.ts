@@ -583,13 +583,14 @@ for (const name of [
   });
 }
 
-// R101/R111: heading ids are attributes; documents over 50,000 drawn elements get the "too complicated" notice.
+// R101/R111: heading ids are attributes; documents over 50,000 drawn elements get the notice. F-52 (R270): it says the
+// file is too long to show, since the draw budget is a limit on length.
 for (const [name, want] of [
   ['24,000 "# a" headings', 'document'], ['40,000 "#" headings', 'notice'], ['48,000 "# a" headings', 'notice'], ['80,000 "#" headings', 'notice'], ['120,000 "#" headings', 'notice'],
 ] as const) {
   test(`R101/R111: ${name} → ${want}`, async () => {
     expect(await open(name)).toBe(want);
-    if (want === 'notice') await expect(page.locator('[data-role="doc-notice"]')).toContainText('too complicated');
+    if (want === 'notice') await expect(page.locator('[data-role="doc-notice"]')).toContainText('This file is too long to show here.');
     await nothingBlocked();
   });
 }
@@ -619,14 +620,16 @@ for (const name of ['over budget: 7,143 math chips', 'over budget: 5,567 Mermaid
   });
 }
 
-// node-budget #2, #4, protocol #0: chips weigh what they draw, and nesting is capped, so these are the notice.
-for (const name of [
-  '49,999 <br> blocks', '20,000 <!A> blocks', '40,000 math blocks', '49,999 math blocks', '59,999 empty fences', '40,000 Mermaid fences', 'a 16,665-column one-row table',
-  '100 nested lists', '200 nested quotes',
+// node-budget #2, #4, protocol #0: chips weigh what they draw, and nesting is capped, so these are the notice. F-52 (R270):
+// over the drawn-element budget it says the file is too long to show; nested too deep, too complicated.
+for (const [name, words] of [
+  ['49,999 <br> blocks', 'too long'], ['20,000 <!A> blocks', 'too long'], ['40,000 math blocks', 'too long'], ['49,999 math blocks', 'too long'],
+  ['59,999 empty fences', 'too long'], ['40,000 Mermaid fences', 'too long'], ['a 16,665-column one-row table', 'too long'],
+  ['100 nested lists', 'too complicated'], ['200 nested quotes', 'too complicated'],
 ] as const) {
   test(`R111: ${name} → notice`, async () => {
     expect(await open(name)).toBe('notice');
-    await expect(page.locator('[data-role="doc-notice"]')).toContainText('too complicated');
+    await expect(page.locator('[data-role="doc-notice"]')).toContainText(`This file is ${words} to show here.`);
     await nothingBlocked();
   });
 }
@@ -869,7 +872,8 @@ test('R114: a 750 KB changelog shows the notice; "Show the source" opens a reada
   const name = 'a 750 KB changelog';
   expect(await open(name)).toBe('notice');
   const notice = page.locator('[data-role="doc-notice"]');
-  await expect(notice).toContainText('too complicated');
+  // F-52 (R270): over the drawn-element budget (52,393), so too long to show, not too complicated
+  await expect(notice).toContainText('This file is too long to show here.');
   await expect(notice.getByRole('link', { name: 'Open it on GitHub' })).toBeVisible();
   await expect(notice.getByRole('button', { name: 'Try again' })).toHaveCount(0);
   await resetLongest();

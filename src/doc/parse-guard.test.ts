@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_DOC_DEPTH, type DocJson, type HighlightPlan } from './guard-protocol';
+import { DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_ATTR_CHARS, MAX_DOC_DEPTH, type DocJson, type HighlightPlan } from './guard-protocol';
 import { guardParse, MAX_DOC_BYTES, PARSE_TIMEOUT_MS, type GuardResult, type GuardWorker } from './parse-guard';
 import { sourceInput } from './source-state';
 
@@ -292,6 +292,15 @@ describe('R111: the drawn-element budget and depth decide too_complex', () => {
       expect(w.terminated).toBe(true);
     }
     expect((await after({ ...PARSED, weight: DRAW_BUDGET, depth: MAX_DOC_DEPTH })).r.status).toBe('ok');
+  });
+
+  // F-52 (R270): the draw budget is a limit on length, so a file refused for it alone is said to be too long.
+  test('F-52: a refusal for the draw budget alone says long; one for depth or attribute text, with or without it, does not', async () => {
+    const long = (r: GuardResult) => (r.status === 'too_complex' ? r.long : 'not refused');
+    expect(long((await after({ ...PARSED, weight: DRAW_BUDGET + 1 })).r)).toBe(true);
+    expect(long((await after({ ...PARSED, depth: MAX_DOC_DEPTH + 1 })).r)).toBe(false);
+    expect(long((await after({ ...PARSED, weight: DRAW_BUDGET + 1, depth: MAX_DOC_DEPTH + 1 })).r)).toBe(false);
+    expect(long((await after({ ...PARSED, weight: DRAW_BUDGET + 1, chars: MAX_ATTR_CHARS + 1 })).r)).toBe(false);
   });
 
   test('a parsed without a usable weight or depth is ignored (the parse timer decides)', async () => {

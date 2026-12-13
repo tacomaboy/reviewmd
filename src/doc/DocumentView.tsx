@@ -53,7 +53,8 @@ type Phase =
   | { s: 'stale' }
   | { s: 'blocked'; why: 'too_large' }
   // R114: a file that cannot be drawn is still readable as plain text. R122: a parse that ran out of time may be tried again.
-  | { s: 'blocked'; why: 'complicated'; source: GuardedSource; again: boolean; blobSha: string }
+  // F-52: `long` when the file was refused only for the drawn-element budget (it is too long to show, not too complicated).
+  | { s: 'blocked'; why: 'complicated'; source: GuardedSource; again: boolean; blobSha: string; long: boolean }
   // N6: which file (and commit) the guarded text belongs to, so a switch never builds one file's text with another's links.
   | { s: 'ready'; path: string; headOid: string; doc: GuardedText; source: GuardedSource; blobSha: string };
 
@@ -130,7 +131,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
         report('too_large');
       } else if ('source' in r) {
         // Refused by the guard, so only the plain text is shown: not reviewed as drawn.
-        setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout', blobSha: res.data.blobSha });
+        setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout', blobSha: res.data.blobSha, long: r.status === 'too_complex' && r.long === true });
         report('too_large');
       }
     })();
@@ -171,7 +172,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
         if (!live) return;
         // R116: the page's own count says this document is over the limits: the same notice, with the source on offer.
         if (e instanceof DocumentTooComplex && source !== null) {
-          setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false, blobSha: readyBlob });
+          setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false, blobSha: readyBlob, long: false });
           reportOutcome.current?.({ path, headOid, outcome: 'too_large' });
         } else {
           // R200: Review-MD did not show this document drawn, so it was not reviewed here, whatever the guard said.
@@ -287,7 +288,9 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
     return (
       <>
         <div className="panel" role="alert" data-role="doc-notice">
-          <p>{phase.why === 'too_large' ? 'This file is too large to show here.' : 'This file is too complicated to show here. You can still read it as plain text.'}</p>
+          <p>{phase.why === 'too_large' ? 'This file is too large to show here.'
+            : phase.long ? 'This file is too long to show here. You can still read it as plain text.'
+              : 'This file is too complicated to show here. You can still read it as plain text.'}</p>
           <p className="doc-notice-actions">
             {phase.why === 'complicated' && phase.again ? <button type="button" onClick={retry}>Try again</button> : null}
             {plain !== null && shownNoticeSource === null ? <button type="button" onClick={() => setNoticeSource(plain)}>Show the source</button> : null}

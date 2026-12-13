@@ -5,7 +5,7 @@
 import workerUrl from './parse-worker.ts?worker&url';
 import { workerScriptUrl } from './trusted';
 import {
-  DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_ATTR_CHARS, MAX_DOC_BYTES, MAX_DOC_DEPTH, PARSE_TIMEOUT_MS, parseTimeoutMs, readWorkerMessage,
+  containerLines, DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, LOAD_TIMEOUT_MS, MAX_ATTR_CHARS, MAX_DOC_BYTES, MAX_DOC_DEPTH, PARSE_TIMEOUT_MS, parseTimeoutMs, readWorkerMessage,
   type DocJson, type DocMap, type GuardRequest, type HighlightPlan,
 } from './guard-protocol';
 import type { SourceInfo } from './source';
@@ -42,11 +42,13 @@ export const plainSource = (source: GuardedSource): GuardedSource => ({ info: so
 
 /**
  * R114: a file that cannot be drawn ('too_complex', 'timeout', 'failed') still comes with its Source input, as plain text
- * (no Markdown syntax), so it stays readable here. Not 'too_large': over 1 MiB only GitHub shows it.
+ * (no Markdown syntax), so it stays readable here. Not 'too_large': over 1 MiB only GitHub shows it. F-52 (R270):
+ * 'too_complex' says `long` when the drawn-element budget was the only limit passed, so the file is too long to show.
  */
 export type GuardResult =
   | { status: 'ok'; doc: GuardedText; source: GuardedSource }
-  | { status: 'timeout' | 'failed' | 'too_complex'; source: GuardedSource }
+  | { status: 'timeout' | 'failed'; source: GuardedSource }
+  | { status: 'too_complex'; source: GuardedSource; long?: boolean }
   | { status: 'too_large' | 'load_failed' | 'script_failed' | 'aborted' };
 
 /** The part of a Worker this module uses (so tests can stand in for one). */
@@ -73,12 +75,13 @@ const byteLength = (s: string) => new TextEncoder().encode(s).length;
 
 /**
  * 'too_large' above 1,048,576 bytes (checked before any parsing). Otherwise the Worker loads (15 s, else 'load_failed';
- * its script failing to load or start is 'script_failed'), parses (2 s plus 2 ms per KiB of the file from 'ready', else
- * 'timeout', R122; a parser that throws or would drop content, or a malformed document, is 'failed'; more than 50,000
- * drawn elements, 80 DOM levels or 4 MiB of attribute text is 'too_complex'), then answers each category (R104, R121)
- * within 2 s of 'parsed': whatever has not arrived by then takes its conservative default (no previews, a plain Source
- * view, and only the highlighting that did arrive), and the document still renders. The Worker is terminated on every
- * path, aborting included, and anything it says out of turn, in the wrong shape, twice, or late is ignored.
+ * its script failing to load or start is 'script_failed'), parses (2 s plus 2 ms per KiB of the file from 'ready', and
+ * F-51: more for each line that starts a container, up to 20 s; else 'timeout', R122; a parser that throws or would
+ * drop content, or a malformed document, is 'failed'; more than 50,000 drawn elements, 80 DOM levels or 4 MiB of
+ * attribute text is 'too_complex'), then answers each category (R104, R121) within 2 s of 'parsed': whatever has not
+ * arrived by then takes its conservative default (no previews, a plain Source view, and only the highlighting that did
+ * arrive), and the document still renders. The Worker is terminated on every path, aborting included, and anything it
+ * says out of turn, in the wrong shape, twice, or late is ignored.
  */
 export function guardParse(text: string, opts: GuardOptions = {}): Promise<GuardResult> {
   // A string's length in UTF-16 units is at most its length in bytes, so a longer one is too large without being
@@ -141,11 +144,15 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
       if (m === null) return;
       if (stage === 'loading' && m.type === 'ready') {
         stage = 'parsing';
-        arm(parseTimeoutMs(bytes), () => finish({ status: 'timeout', source: plain() }));
+        // F-51: sized by the file's container lines too (one linear pass), as the parse grows with them.
+        arm(parseTimeoutMs(bytes, containerLines(text)), () => finish({ status: 'timeout', source: plain() }));
       } else if (stage === 'parsing' && m.type === 'parsed') {
         if (!m.ok) { finish({ status: 'failed', source: plain() }); return; }
         // R111/R116/R120: drawing it would take more than the page can draw in time.
-        if (m.weight > DRAW_BUDGET || m.depth > MAX_DOC_DEPTH || m.chars > MAX_ATTR_CHARS) { finish({ status: 'too_complex', source: plain() }); return; }
+        if (m.weight > DRAW_BUDGET || m.depth > MAX_DOC_DEPTH || m.chars > MAX_ATTR_CHARS) {
+          finish({ status: 'too_complex', source: plain(), long: m.depth <= MAX_DOC_DEPTH && m.chars <= MAX_ATTR_CHARS });
+          return;
+        }
         if (m.doc === null || m.map === null) { finish({ status: 'failed', source: plain() }); return; }
         parsed = { weight: m.weight, doc: m.doc, map: m.map };
         stage = 'answers';
