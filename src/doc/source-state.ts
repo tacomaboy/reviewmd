@@ -4,7 +4,7 @@
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { EditorSelection, EditorState, RangeSet, StateEffect, StateField, Text, type Extension, type SelectionRange } from '@codemirror/state';
 import { drawSelection, EditorView, gutter, keymap, lineNumbers, type GutterMarker } from '@codemirror/view';
-import { analyzeSource, type SourceInfo } from './source';
+import { analyzeSource, hasLoneCr, lineOfOffset, type SourceInfo } from './source';
 import { sourceMarkdown } from './source-language';
 
 export const setSourceMarkers = StateEffect.define<RangeSet<GutterMarker>>();
@@ -102,13 +102,35 @@ export function sourceOffset(info: SourceInfo): (pos: number) => number {
 }
 
 /**
+ * F-49: the gutter's number for each Source line, as GitHub numbers it, for a mixed file that holds a bare CR. CodeMirror
+ * ends a line at a bare CR there (and the parse Worker counts lines the same way, R112), but GitHub does not: the line
+ * after one shows no number, like a wrapped line, and every other line shows GitHub's. Undefined for every other file,
+ * whose lines are GitHub's already.
+ */
+export function githubLineNumbers(info: SourceInfo): ((line: number, state: EditorState) => string) | undefined {
+  if (info.eol !== 'mixed' || !hasLoneCr(info.text)) return undefined;
+  const { text } = info;
+  let toOffset: ((pos: number) => number) | undefined;
+  return (line, state) => {
+    // CodeMirror also asks for a number past the last line (a run of nines) to size the gutter.
+    if (line > state.doc.lines) return String(line);
+    toOffset ??= sourceOffset(info);
+    const offset = toOffset(state.doc.line(line).from);
+    if (text[offset - 1] === '\r') return '';
+    // The empty line after a final line break, which GitHub does not show, is numbered as in any other file.
+    return String(offset < text.length ? lineOfOffset(info, offset) : info.lineCount + 1);
+  };
+}
+
+/**
  * The state behind Source view. LF and CRLF use the file's own separator.
  * A CR-only file has no \n, so it is one line on GitHub: it uses \n here, which keeps the \r characters in that line.
- * Mixed files use CodeMirror's default splitting. Everything is read-only. Line numbers, gutters and wrapping are the
- * same with or without syntax.
+ * Mixed files use CodeMirror's default splitting, and their gutter shows GitHub's numbers (githubLineNumbers).
+ * Everything is read-only. Line numbers, gutters and wrapping are the same with or without syntax.
  */
 export function sourceState(info: SourceInfo, o: SourceStateOptions = {}): EditorState {
   const { markers, onGutterClick } = o;
+  const numbers = githubLineNumbers(info);
   const extensions: Extension[] = [
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
@@ -120,7 +142,7 @@ export function sourceState(info: SourceInfo, o: SourceStateOptions = {}): Edito
         click: (_view, line, event) => event instanceof MouseEvent && onGutterClick(line.from, event),
       },
     }),
-    lineNumbers(),
+    lineNumbers(numbers ? { formatNumber: numbers } : {}),
     EditorView.theme({
       '&': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '0.875rem' },
       '.cm-content': { fontFamily: 'inherit' },

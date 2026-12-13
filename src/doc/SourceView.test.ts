@@ -133,6 +133,30 @@ describe('createSourceEditor', () => {
     }
   });
 
+  test('F-49: in a mixed file with a bare CR the gutter shows GitHub\'s line numbers', () => {
+    // GitHub's lines: 1 "one", 2 "two\rstill two" (a bare CR does not end a line there), 3 "three\r", 4 "four", 5 "five".
+    const text = 'one\ntwo\rstill two\nthree\r\nfour\nfive\n';
+    const numbers = (t: string) => {
+      const host = document.createElement('div');
+      document.body.append(host);
+      const { view } = createSourceEditor(host, source(t, false), { theme: 'light' });
+      try {
+        const gutter = host.shadowRoot!.querySelector('.cm-lineNumbers')!;
+        // the first element is CodeMirror's hidden spacer, which sizes the gutter for the widest number
+        return [...gutter.querySelectorAll('.cm-gutterElement')].slice(1).map((e) => e.textContent);
+      } finally {
+        view.destroy();
+        host.remove();
+      }
+    };
+    // CodeMirror still ends a line at the bare CR (the parse Worker counts lines the same way, R112); that line has no
+    // number of its own, like a wrapped line, and every other line has GitHub's. The empty line after the last line
+    // break is numbered as in any other file.
+    expect(numbers(text)).toEqual(['1', '2', '', '3', '4', '5', '6']);
+    expect(numbers('a\r\nb\nc\n')).toEqual(['1', '2', '3', '4']);
+    expect(numbers('a\nb\rc\r')).toEqual(['1', '2', '', '']);
+  });
+
   test('without syntax there is no tree to build', () => {
     const host = document.createElement('div');
     const { view } = createSourceEditor(host, source('# a\n', false), { theme: 'dark' });
