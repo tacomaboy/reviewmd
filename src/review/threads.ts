@@ -9,7 +9,12 @@ export type ReviewThread = Omit<Thread, 'comments'> & {
 
 export type Placement =
   | { kind: 'line'; thread: ReviewThread; startLine: number; endLine: number }
-  | { kind: 'anchored'; thread: ReviewThread; line: number; quote: AnchorQuote }
+  /**
+   * A comment that recorded its quote. `line` is where the search for the quote starts (the first line), `endLine` the
+   * last line, used when the quote is not found. `changed`: a file comment on a file that has changed since it was
+   * written, so its recorded line is only a hint (F-39).
+   */
+  | { kind: 'anchored'; thread: ReviewThread; line: number; endLine: number; quote: AnchorQuote; changed?: true }
   | { kind: 'proposal'; thread: ReviewThread; meta: ProposalMeta; consistent: boolean; collapsed: boolean }
   | { kind: 'file'; thread: ReviewThread }
   | { kind: 'outdated'; thread: ReviewThread };
@@ -24,7 +29,9 @@ function inRange(line: number, lineCount: number): boolean {
   return line >= 1 && line <= lineCount;
 }
 
-function placeThread(thread: ReviewThread, lineCount: number): Placement {
+type PlaceContext = { path: string; lineCount: number; /** The open file's blob, when known. */ blobSha?: string | null };
+
+function placeThread(thread: ReviewThread, { lineCount, blobSha }: PlaceContext): Placement {
   const line = thread.subjectType === 'LINE' ? thread.line : null;
   if (thread.subjectType === 'LINE' &&
     (thread.isOutdated || thread.diffSide === 'LEFT' || line === null || !inRange(line, lineCount))) {
@@ -42,18 +49,28 @@ function placeThread(thread: ReviewThread, lineCount: number): Placement {
       return { kind: 'proposal', thread, meta, consistent, collapsed: isLowTrust(firstComment.association) };
     }
     if (parsed?.kind === 'anchor') {
-      const anchorLine = line ?? parsed.meta.line;
-      if (!inRange(anchorLine, lineCount)) return { kind: 'outdated', thread };
-      return { kind: 'anchored', thread, line: anchorLine, quote: parsed.meta.quote };
+      const { quote } = parsed.meta;
+      // F-17: GitHub keeps a LINE thread's lines current; the quote is searched for from its first line.
+      if (line !== null) return { kind: 'anchored', thread, line: rangeStart(thread, line), endLine: line, quote };
+      // F-39: a file comment records the line and the file's blob. Once the file has changed, the line is only a hint.
+      if (blobSha && parsed.meta.blobSha.toLowerCase() !== blobSha.toLowerCase() && lineCount >= 1) {
+        const hint = Math.min(parsed.meta.line, lineCount);
+        return { kind: 'anchored', thread, line: hint, endLine: hint, quote, changed: true };
+      }
+      if (!inRange(parsed.meta.line, lineCount)) return { kind: 'outdated', thread };
+      return { kind: 'anchored', thread, line: parsed.meta.line, endLine: parsed.meta.line, quote };
     }
   }
 
   if (line === null) return { kind: 'file', thread };
-  const { startLine, startDiffSide } = thread;
-  const start = startLine !== null && startDiffSide !== 'LEFT' && inRange(startLine, line) ? startLine : line;
-  return { kind: 'line', thread, startLine: start, endLine: line };
+  return { kind: 'line', thread, startLine: rangeStart(thread, line), endLine: line };
 }
 
-export function placeThreads(threads: ReviewThread[], ctx: { path: string; lineCount: number }): Placement[] {
-  return threads.filter((thread) => thread.path === ctx.path).map((thread) => placeThread(thread, ctx.lineCount));
+/** A LINE thread's first line: its start line when that is on the same side and not after its line. */
+function rangeStart({ startLine, startDiffSide }: ReviewThread, line: number): number {
+  return startLine !== null && startDiffSide !== 'LEFT' && inRange(startLine, line) ? startLine : line;
+}
+
+export function placeThreads(threads: ReviewThread[], ctx: PlaceContext): Placement[] {
+  return threads.filter((thread) => thread.path === ctx.path).map((thread) => placeThread(thread, ctx));
 }

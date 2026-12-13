@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef, Thread } from '../../shared/gateway/types';
-import { parseReviewMdMeta } from '../../shared/metadata';
+import { encodeAnchorComment, parseReviewMdMeta } from '../../shared/metadata';
 import { MermaidFrames } from '../mermaid/frame-manager';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
@@ -639,6 +639,24 @@ describe('DocumentView', () => {
     } finally {
       update.mockRestore();
     }
+  });
+
+  test('F-39: file comments written on an earlier version follow their text, or go to Outdated when it is gone', async () => {
+    const text = '# Guide\n\nA new first paragraph.\n\nAnother new one.\n\nThe moved sentence lives here.\n';
+    const fileComment = (id: string, exact: string): Thread => lineThread(1, {
+      id, subjectType: 'FILE', line: null, originalLine: null,
+      comments: [{ id: `${id}c`, author: null, association: 'MEMBER', createdAt: '', updatedAt: '', state: 'SUBMITTED', editor: null, bodyHtml: '<p>Note</p>',
+        body: encodeAnchorComment('Note', { v: 1, path: 'docs/spec.md', line: 1, blobSha: 'e'.repeat(40), quote: { exact, prefix: '', suffix: '' } }, { visibleQuote: true }) }],
+    });
+    await show(gateway(fileOk(text)).gw, { guard: guarded }, { threads: [fileComment('moved', 'moved sentence'), fileComment('gone', 'vanished words')] });
+    expect([...host.querySelectorAll('.rmd-margin h3')].map((h) => h.textContent?.trim())).toEqual(['Outdated']);
+    expect(host.querySelector('.rmd-margin-group [data-review-card="gone"]')).not.toBeNull();
+    expect(host.querySelector('.rmd-card-stack [data-review-card="moved"]')).not.toBeNull();
+    expect([...host.querySelectorAll('[data-role="doc-body"] .rmd-hl')].map((h) => [h.getAttribute('data-thread'), h.textContent])).toEqual([['moved', 'moved sentence']]);
+    await act(async () => { [...host.querySelectorAll('button')].find((b) => b.textContent === 'Source')!.click(); });
+    const shadow = host.querySelector('[data-role="source-view"]')!.shadowRoot!;
+    expect([...shadow.querySelectorAll('.rmd-hl')].map((h) => h.textContent)).toEqual(['moved sentence']);
+    expect(shadow.querySelectorAll('.cm-earmark-gutter .rmd-earmark')).toHaveLength(1);
   });
 
   test('coarse Rendered maps group line cards below Outdated and offer to open Source', async () => {

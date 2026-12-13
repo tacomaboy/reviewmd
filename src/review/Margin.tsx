@@ -17,6 +17,8 @@ export function useShowResolved(userKey?: UserKey | null) {
 }
 
 const BODY_SLICE_MS = 8;
+/** Sorts after every real line (orderByPosition reads positions as unsigned 32-bit numbers). */
+const LAST = 0x7fffffff;
 
 function cardBodies() {
   type Card = { reveal: () => void; near: boolean; revealed: boolean; jobs: Set<() => void> };
@@ -151,7 +153,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     const outdated: Placement[] = [];
     const retained: Placement[] = [];
     const inline: { placement: Placement; pos: number }[] = [];
-    const unplaced: { placement: Placement; start: number; end: number }[] = [];
+    const unplaced: { placement: Placement; start: number; end: number; known: boolean }[] = [];
     const missing = new Map(unsavedEdits);
     for (const p of placements ?? []) {
       const id = p.thread.id;
@@ -165,8 +167,9 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
         if (pos !== undefined) inline.push({ placement: p, pos });
         else if (hasEdit && (hidden || !anchors)) retained.push(p);
         else if (anchors) {
+          // A file comment on a changed file whose text has not been found yet has no line to name (F-39): listed last.
           const lines = threadLines(p);
-          if (lines) unplaced.push({ placement: p, ...lines });
+          unplaced.push(lines ? { placement: p, ...lines, known: true } : { placement: p, start: LAST, end: LAST, known: false });
         }
       }
     }
@@ -345,7 +348,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
           {ordered.unplaced.length > 0 && <section className="rmd-margin-group" aria-labelledby={unplacedHeading}>
             <h3 id={unplacedHeading}>Comments on lines this view can't show</h3>
             {onShowSource && <button type="button" className="rmd-margin-source" onClick={onShowSource}>Show the source</button>}
-            {ordered.unplaced.map(({ placement: p, start, end }) => renderCard(p, start === end ? `Line ${start}` : `Lines ${start}–${end}`))}
+            {ordered.unplaced.map(({ placement: p, start, end, known }) => renderCard(p, !known ? undefined : start === end ? `Line ${start}` : `Lines ${start}–${end}`))}
           </section>}
         </div>}
         {ordered.positioned.length > 0 && <div className="rmd-card-stack" ref={stack}>

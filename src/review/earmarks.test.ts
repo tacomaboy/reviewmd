@@ -2,14 +2,15 @@
 import { Schema } from '@milkdown/kit/prose/model';
 import { expect, test } from 'vitest';
 import type { Comment, Thread } from '../../shared/gateway/types';
+import { encodeAnchorComment, type AnchorQuote } from '../../shared/metadata';
 import { createReviewEditor } from '../doc/renderer/editor';
 import { analyzeSource } from '../doc/source';
 import { sourceDocument } from '../doc/source-state';
-import type { SourceMap } from '../doc/sourcemap';
+import { renderedQuoteReader, type SourceMap } from '../doc/sourcemap';
 import { guarded } from '../doc/test-support/inprocess-worker';
-import { buildDecorations, drawRenderedReview, drawSourceHighlights, makeEarmark, renderedReview, sourceReview } from './earmarks';
+import { buildDecorations, drawRenderedReview, drawSourceHighlights, makeEarmark, renderedReview, settlePlacements, sourceReview } from './earmarks';
 import { layoutCards } from './layout';
-import type { Placement } from './threads';
+import { placeThreads, type Placement } from './threads';
 
 const schema = new Schema({ nodes: { doc: { content: 'block' }, paragraph: { group: 'block', content: 'text*' }, code_block: { group: 'block', content: 'text*', code: true }, text: {} } });
 const mapped = (body: string, code: boolean, leading = '') => {
@@ -77,7 +78,7 @@ test('overlapping highlights retain the inner click target even when the whole l
   const ctx = mapped('one exact phrase', false);
   const placements: Placement[] = [
     { kind: 'line', thread: thread(1), startLine: 1, endLine: 1 },
-    { kind: 'anchored', thread: thread(2), line: 1, quote: { exact: 'exact', prefix: '', suffix: '' } },
+    { kind: 'anchored', thread: thread(2), line: 1, endLine: 1, quote: { exact: 'exact', prefix: '', suffix: '' } },
   ];
   const review = renderedReview(placements, ctx);
   const spans = drawRenderedReview(ctx.doc, review, 't1').find().filter((d) => d.from !== d.to);
@@ -116,7 +117,7 @@ test('converts Source quote offsets across mixed line endings', () => {
   const doc = sourceDocument(info);
   const quote = { exact: 'needle', prefix: '', suffix: '' };
   const from = info.text.indexOf(quote.exact);
-  const review = sourceReview([{ kind: 'anchored', thread: thread(1), line: 2, quote }], false, info,
+  const review = sourceReview([{ kind: 'anchored', thread: thread(1), line: 2, endLine: 2, quote }], false, info,
     new Map([['t1', { from, to: from + quote.exact.length }]]));
   const start = doc.line(3).from + 2;
   expect(review.markers.iter().from).toBe(doc.line(2).from);
@@ -133,7 +134,7 @@ test.each([
   const info = analyzeSource('one\r\ntwo needle\r\nthree\n');
   const doc = sourceDocument(info);
   const quote = { exact: 'needle', prefix: '', suffix: '' };
-  const review = sourceReview([{ kind: 'anchored', thread: thread(1), line: 2, quote }], false, info, new Map([['t1', span(info.text.length)]]));
+  const review = sourceReview([{ kind: 'anchored', thread: thread(1), line: 2, endLine: 2, quote }], false, info, new Map([['t1', span(info.text.length)]]));
   const line = doc.line(2);
   expect(review.anchors.get('t1')).toBe(line.from);
   expect(review.highlights).toEqual([{ from: line.from, to: line.to, thread: 't1' }]);
@@ -151,7 +152,7 @@ test.each([
   const host = document.createElement('div');
   const editor = await createReviewEditor(host, { doc, theme: 'light', mermaid: { render: async () => 'error' } });
   try {
-    const placements: Placement[] = [{ kind: 'anchored', thread: thread(1), line: 1, quote: { exact: 'needle', prefix, suffix } }];
+    const placements: Placement[] = [{ kind: 'anchored', thread: thread(1), line: 1, endLine: 1, quote: { exact: 'needle', prefix, suffix } }];
     const rendered = renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved: false });
     const [match] = rendered.highlights;
     expect(editor.doc.textBetween(match.from, match.to)).toBe('needle');
@@ -211,7 +212,7 @@ test('a heading with an earmark keeps exactly its document text', async () => {
 test.each(['paragraph', 'code block'])('5,000 one-character anchors in a 1,000,000-character %s stay below 500 ms', (kind) => {
   const ctx = mapped(`${'x'.repeat(500_000)}a${'x'.repeat(499_999)}`, kind === 'code block');
   const line = kind === 'code block' ? 2 : 1;
-  const placements: Placement[] = Array.from({ length: 5000 }, (_, i) => ({ kind: 'anchored', thread: thread(i), line, quote: { exact: 'a', prefix: '', suffix: '' } }));
+  const placements: Placement[] = Array.from({ length: 5000 }, (_, i) => ({ kind: 'anchored', thread: thread(i), line, endLine: line, quote: { exact: 'a', prefix: '', suffix: '' } }));
   const start = performance.now();
   const result = buildDecorations(placements, ctx);
   const duration = performance.now() - start;
@@ -221,4 +222,124 @@ test.each(['paragraph', 'code block'])('5,000 one-character anchors in a 1,000,0
   expect(decorations.filter((d) => d.from === d.to)).toHaveLength(1);
   expect(decorations.filter((d) => d.from < d.to).map(({ from, to }) => [from, to]))
     .toEqual([[1, 500_001], [500_001, 500_002], [500_002, 1_000_001]]);
+});
+
+async function withEditor<T>(text: string, run: (e: Awaited<ReturnType<typeof createReviewEditor>>, info: ReturnType<typeof analyzeSource>) => T): Promise<T> {
+  const { doc, source } = await guarded(text);
+  const host = document.createElement('div');
+  const editor = await createReviewEditor(host, { doc, theme: 'light', mermaid: { render: async () => 'error' } });
+  try {
+    return run(editor, source.info);
+  } finally {
+    editor.destroy();
+  }
+}
+const PATH = 'a.md';
+const OLD_BLOB = 'a'.repeat(40);
+const NEW_BLOB = 'b'.repeat(40);
+const anchoredThread = (id: string, quote: AnchorQuote, over: Partial<Thread> & { metaLine?: number } = {}): Thread => {
+  const { metaLine = 1, ...rest } = over;
+  const body = encodeAnchorComment('Note', { v: 1, path: PATH, line: metaLine, blobSha: OLD_BLOB, quote }, { visibleQuote: rest.subjectType === 'FILE' });
+  return { ...thread(0), id, path: PATH, comments: [{ ...comment(`${id}c`), body }], ...rest };
+};
+const textOf = (doc: { textBetween(from: number, to: number, sep?: string): string }, h: { from: number; to: number }) => doc.textBetween(h.from, h.to, '\n');
+
+test('F-17: a comment over a heading and two paragraphs highlights all three and marks the first line', async () => {
+  const text = '# Title\n\nFirst para.\n\nSecond para.\n\nAfter.\n';
+  await withEditor(text, (editor) => {
+    const from = 1;
+    const to = editor.doc.textContent.indexOf('After') === -1 ? 0 : editor.doc.child(0).nodeSize + editor.doc.child(1).nodeSize + editor.doc.child(2).nodeSize - 1;
+    const quote = renderedQuoteReader(editor.doc)(from, to);
+    expect(quote.exact).toBe('Title\nFirst para.\nSecond para.');
+    const t = anchoredThread('t1', quote, { startLine: 1, line: 5, startDiffSide: 'RIGHT' });
+    const placements = placeThreads([t], { path: PATH, lineCount: 8 });
+    const review = renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved: false });
+    expect(review.highlights).toHaveLength(1);
+    expect(textOf(editor.doc, review.highlights[0])).toBe('Title\nFirst para.\nSecond para.');
+    expect(review.marks.map((m) => m.pos)).toEqual([1]);
+  });
+});
+
+test('F-17: a comment on eight lines of one wrapped paragraph is found from its first line', async () => {
+  const lines = Array.from({ length: 8 }, (_, i) => `line ${i + 1} of the wrapped paragraph`);
+  const text = `${lines.join('\n')}\n\nNext.\n`;
+  await withEditor(text, (editor) => {
+    const para = editor.doc.child(0);
+    const quote = renderedQuoteReader(editor.doc)(1 + 5, 1 + para.content.size - 3);
+    const t = anchoredThread('t1', quote, { startLine: 1, line: 8, startDiffSide: 'RIGHT' });
+    const review = renderedReview(placeThreads([t], { path: PATH, lineCount: 10 }), { doc: editor.doc, map: editor.sourceMap, showResolved: false });
+    expect(review.highlights.map((h) => [h.from, h.to])).toEqual([[6, 1 + para.content.size - 3]]);
+    expect(review.anchors.get('t1')).toBe(6);
+  });
+});
+
+test('F-39: a file comment whose text moved after the file changed follows the text, in both views', async () => {
+  const filler = Array.from({ length: 20 }, (_, i) => `Filler paragraph ${i}.`).join('\n\n');
+  const text = `${filler}\n\nThe moved sentence lives here.\n`;
+  await withEditor(text, (editor, info) => {
+    const quote = { exact: 'moved sentence', prefix: 'The ', suffix: ' lives' };
+    const t = anchoredThread('t1', quote, { subjectType: 'FILE', line: null, originalLine: null, metaLine: 1 });
+    const placements = placeThreads([t], { path: PATH, lineCount: info.lineCount, blobSha: NEW_BLOB });
+    const review = renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved: false });
+    expect(review.highlights.map((h) => textOf(editor.doc, h))).toEqual(['moved sentence']);
+    expect(review.anchors.get('t1')).toBe(review.highlights[0].from);
+    const settled = settlePlacements(placements, review);
+    expect(settled.placements).toEqual([{ kind: 'anchored', thread: t, line: 41, endLine: 41, quote }]);
+    const source = sourceReview(settled.placements, false, info, settled.quotes);
+    const at = text.indexOf('moved sentence');
+    expect(source.highlights).toEqual([{ from: at, to: at + 'moved sentence'.length, thread: 't1' }]);
+    expect(source.markers.iter().from).toBe(text.indexOf('The moved'));
+  });
+});
+
+test('F-39: a file comment whose text is gone after the file changed goes to Outdated, not onto its old line', async () => {
+  const text = 'First paragraph.\n\nSecond paragraph.\n';
+  await withEditor(text, (editor, info) => {
+    const quote = { exact: 'vanished words', prefix: '', suffix: '' };
+    const gone = anchoredThread('t1', quote, { subjectType: 'FILE', line: null, originalLine: null, metaLine: 3 });
+    const placements = placeThreads([gone], { path: PATH, lineCount: info.lineCount, blobSha: NEW_BLOB });
+    const review = renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved: false });
+    expect(review.highlights).toEqual([]);
+    expect(review.marks).toEqual([]);
+    expect(review.anchors.has('t1')).toBe(false);
+    const settled = settlePlacements(placements, review);
+    expect(settled.placements).toEqual([{ kind: 'outdated', thread: gone }]);
+    expect(sourceReview(settled.placements, false, info, settled.quotes).highlights).toEqual([]);
+    // The same comment on the unchanged file still trusts its line.
+    const same = renderedReview(placeThreads([gone], { path: PATH, lineCount: info.lineCount, blobSha: OLD_BLOB }), { doc: editor.doc, map: editor.sourceMap, showResolved: false });
+    expect(same.highlights.map((h) => textOf(editor.doc, h))).toEqual(['Second paragraph.']);
+  });
+});
+
+test('F-39: a repeated text on a changed file is not guessed at', async () => {
+  const text = 'Same words here.\n\nOther.\n\nSame words here.\n\n' + 'Pad.\n\n'.repeat(10) + 'End.\n';
+  await withEditor(text, (editor, info) => {
+    const quote = { exact: 'Same words', prefix: '', suffix: '' };
+    const t = anchoredThread('t1', quote, { subjectType: 'FILE', line: null, originalLine: null, metaLine: 30 });
+    const placements = placeThreads([t], { path: PATH, lineCount: info.lineCount, blobSha: NEW_BLOB });
+    const settled = settlePlacements(placements, renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved: false }));
+    expect(settled.placements).toEqual([{ kind: 'outdated', thread: t }]);
+  });
+});
+
+test('F-39: with only the source to show, a changed file comment is found in the text or goes to Outdated', () => {
+  const text = 'one\r\ntwo\r\nthree has the needle\r\nfour twin\r\nfive twin\r\n';
+  const info = analyzeSource(text);
+  const doc = sourceDocument(info);
+  const found = anchoredThread('t1', { exact: 'the needle', prefix: 'has ', suffix: '' }, { subjectType: 'FILE', line: null, originalLine: null, metaLine: 1 });
+  const gone = anchoredThread('t2', { exact: 'missing', prefix: '', suffix: '' }, { subjectType: 'FILE', line: null, originalLine: null, metaLine: 1 });
+  const twin = anchoredThread('t3', { exact: 'twin', prefix: '', suffix: '' }, { subjectType: 'FILE', line: null, originalLine: null, metaLine: 1 });
+  const placements = placeThreads([found, gone, twin], { path: PATH, lineCount: info.lineCount, blobSha: NEW_BLOB });
+  const settled = settlePlacements(placements, null, info);
+  expect(settled.placements).toEqual([
+    { kind: 'anchored', thread: found, line: 3, endLine: 3, quote: { exact: 'the needle', prefix: 'has ', suffix: '' } },
+    { kind: 'outdated', thread: gone },
+    { kind: 'outdated', thread: twin },
+  ]);
+  const review = sourceReview(settled.placements, false, info, settled.quotes);
+  const start = doc.line(3).from + 'three has '.length;
+  expect(review.highlights).toEqual([{ from: start, to: start + 'the needle'.length, thread: 't1' }]);
+  // Nothing changed: the placements are returned as they are.
+  const unchanged = placeThreads([found], { path: PATH, lineCount: info.lineCount, blobSha: OLD_BLOB });
+  expect(settlePlacements(unchanged, null, info).placements).toBe(unchanged);
 });

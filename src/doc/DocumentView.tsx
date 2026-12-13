@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { buildLineIndex, parsePatch } from '../../shared/diff/hunks';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
 import { MermaidFrames } from '../mermaid/frame-manager';
-import { drawRenderedReview, drawSourceHighlights, renderedReview, sourceReview } from '../review/earmarks';
+import { drawRenderedReview, drawSourceHighlights, renderedReview, settlePlacements, sourceReview } from '../review/earmarks';
 import { renderedTops } from '../review/geometry';
 import { Margin, useShowResolved, type ReviewGeometry } from '../review/Margin';
 import type { CommentActions } from '../review/ThreadCard';
@@ -51,9 +51,9 @@ type Phase =
   | { s: 'stale' }
   | { s: 'blocked'; why: 'too_large' }
   // R114: a file that cannot be drawn is still readable as plain text. R122: a parse that ran out of time may be tried again.
-  | { s: 'blocked'; why: 'complicated'; source: GuardedSource; again: boolean }
+  | { s: 'blocked'; why: 'complicated'; source: GuardedSource; again: boolean; blobSha: string }
   // N6: which file (and commit) the guarded text belongs to, so a switch never builds one file's text with another's links.
-  | { s: 'ready'; path: string; headOid: string; doc: GuardedText; source: GuardedSource };
+  | { s: 'ready'; path: string; headOid: string; doc: GuardedText; source: GuardedSource; blobSha: string };
 
 const appTheme = (): 'light' | 'dark' => (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
 
@@ -117,7 +117,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
       const r = await guard(res.data.text, { signal: stop.signal });
       if (!live || r.status === 'aborted') return;
       if (r.status === 'ok') {
-        setPhase({ s: 'ready', path, headOid, doc: r.doc, source: r.source });
+        setPhase({ s: 'ready', path, headOid, doc: r.doc, source: r.source, blobSha: res.data.blobSha });
         report(r.doc.map.coarse ? 'coarse' : 'ok');
       }
       // The Worker never loaded in time (slow network): the same "couldn't load" state, with Try again.
@@ -128,7 +128,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
         report('too_large');
       } else if ('source' in r) {
         // Refused by the guard, so only the plain text is shown: not reviewed as drawn.
-        setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout' });
+        setPhase({ s: 'blocked', why: 'complicated', source: r.source, again: r.status === 'timeout', blobSha: res.data.blobSha });
         report('too_large');
       }
     })();
@@ -140,6 +140,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
   const ready = phase.s === 'ready' && phase.path === path && phase.headOid === headOid ? phase : null;
   const doc = ready?.doc ?? null;
   const source = ready?.source ?? null;
+  const readyBlob = ready?.blobSha ?? '';
   // R105/R112: the Source view is built the first time it is asked for, then kept (put away, R126) for this guarded file. Each
   // guard answer is a new object, so reopening a file (or another file with the same text) builds nothing until asked.
   const [sourceFor, setSourceFor] = useState<GuardedSource | null>(null);
@@ -168,7 +169,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
         if (!live) return;
         // R116: the page's own count says this document is over the limits: the same notice, with the source on offer.
         if (e instanceof DocumentTooComplex && source !== null) {
-          setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false });
+          setPhase({ s: 'blocked', why: 'complicated', source: plainSource(source), again: false, blobSha: readyBlob });
           reportOutcome.current?.({ path, headOid, outcome: 'too_large' });
         } else {
           // R200: Review-MD did not show this document drawn, so it was not reviewed here, whatever the guard said.
@@ -185,23 +186,29 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
       editor?.destroy();
       el.replaceChildren();
     };
-    // `source` belongs to the same guard answer as `doc`
+    // `source` and `readyBlob` belong to the same guard answer as `doc`
   }, [doc, mermaid, createEditor, gateway, pr.owner, pr.repo, pr.number, headOid, path]);
 
   const shownNoticeSource = phase.s === 'blocked' && phase.why === 'complicated' && phase.source === noticeSource ? noticeSource : null;
   const reviewSource = source ?? shownNoticeSource;
   const mountedSource = source !== null && (mode === 'source' || sourceFor === source) ? source : shownNoticeSource;
   const lineCount = reviewSource?.info.lineCount;
-  const placements = useMemo(() => threads === null ? null : lineCount === undefined ? [] : placeThreads(threads, { path, lineCount }), [threads, path, lineCount]);
+  // F-39: the blob of the file on screen, so a file comment written on another version of it is placed by its text.
+  const shownBlob = ready ? ready.blobSha : phase.s === 'blocked' && phase.why === 'complicated' ? phase.blobSha : null;
+  const placed = useMemo(() => threads === null ? null : lineCount === undefined ? [] : placeThreads(threads, { path, lineCount, blobSha: shownBlob }), [threads, path, lineCount, shownBlob]);
   const active = selected !== null && selected.source === reviewSource ? selected.id : null;
   const select = useCallback((id: string) => setSelected((previous) => (
     previous?.source === reviewSource && previous.id === id ? previous : { source: reviewSource, id }
   )), [reviewSource]);
   const editor = rendered?.guarded === doc && rendered.isLive() ? rendered.editor : null;
   const cm = sourceEditor?.source === reviewSource ? sourceEditor : null;
-  const renderedMarks = useMemo(() => editor && placements?.length ? renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved }) : null, [editor, placements, showResolved]);
+  const renderedMarks = useMemo(() => editor && placed?.length ? renderedReview(placed, { doc: editor.doc, map: editor.sourceMap, showResolved }) : null, [editor, placed, showResolved]);
+  // Without a drawing to search, file comments on a changed file are looked for in the Markdown text instead.
+  const searchSource = !renderedMarks && (drawFailed || phase.s === 'blocked') ? reviewSource?.info : undefined;
+  const settled = useMemo(() => placed && settlePlacements(placed, renderedMarks, searchSource), [placed, renderedMarks, searchSource]);
+  const placements = settled?.placements ?? null;
   const sourceReviewInfo = placements?.length ? mountedSource?.info : undefined;
-  const quotes = renderedMarks?.quotes;
+  const quotes = settled?.quotes;
   const sourceMarks = useMemo(() => sourceReviewInfo && placements ? sourceReview(placements, showResolved, sourceReviewInfo, quotes) : null, [sourceReviewInfo, placements, quotes, showResolved]);
   const review = useMemo<SourceReview | null>(() => sourceMarks ? {
     markers: sourceMarks.markers, decorations: drawSourceHighlights(sourceMarks.highlights, active),

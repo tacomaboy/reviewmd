@@ -2,9 +2,10 @@ import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
 import { RangeSet } from '@codemirror/state';
 import { Decoration as SourceDecoration, GutterMarker, type DecorationSet as SourceDecorations } from '@codemirror/view';
-import type { SourceInfo } from '../doc/source';
+import { lineOfOffset, type SourceInfo } from '../doc/source';
 import { sourcePosition } from '../doc/source-state';
-import { lineAnchorPos, lineToPos, locateQuoteMatch, type QuoteBudget, type SourceMap } from '../doc/sourcemap';
+import { lineAnchorPos, lineToPos, locateQuoteMatch, posToLine, type QuoteBudget, type SourceMap } from '../doc/sourcemap';
+import type { AnchorQuote } from '../../shared/metadata';
 import { orderByPosition } from './layout';
 import type { Placement } from './threads';
 
@@ -29,7 +30,8 @@ export function makeEarmark(kind: EarmarkKind, count: number, thread?: string): 
 
 export function threadLines(p: Placement): { start: number; end: number } | null {
   if (p.kind === 'line') return { start: p.startLine, end: p.endLine };
-  if (p.kind === 'anchored') return { start: p.line, end: p.line };
+  // A changed file comment's line is a guess until its text is found (F-39).
+  if (p.kind === 'anchored') return p.changed ? null : { start: p.line, end: p.endLine };
   if (p.kind === 'proposal') return { start: p.meta.startLine, end: p.meta.endLine };
   return null;
 }
@@ -104,14 +106,27 @@ export function renderedReview(placements: readonly Placement[], { doc, map, sho
     if (!lines.has(line)) lines.set(line, lineToPos(map, doc, line, true));
     return lines.get(line) ?? null;
   };
+  // F-39: a whole-document search for file comments on a changed file, with its own budget so it cannot starve the rest.
+  const wide: QuoteBudget = { chars: 4 * map.info.text.length + 1_000_000, candidates: 200_000 };
+  const wholeDocument: SourceMap = { ...map, coarse: true };
+  const lost = new Set<string>();
+  const moved = new Map<string, number>();
   for (const p of placements) {
     if (!showResolved && p.thread.isResolved) continue;
-    const range = threadLines(p);
-    if (!range) continue;
     const thread = p.thread.id;
+    let range = threadLines(p);
+    let quote = p.kind === 'anchored' ? locateQuoteMatch(doc, map, p.line, p.quote, budget) : null;
+    if (p.kind === 'anchored' && p.changed) {
+      quote ??= locateQuoteMatch(doc, wholeDocument, p.line, p.quote, wide);
+      const line = !quote ? null : quote.source ? lineOfOffset(map.info, quote.source.from) : posToLine(map, quote.from) ?? sourceMatch(map.info, p.quote)?.line ?? null;
+      if (quote && line !== null) moved.set(thread, line);
+      // Not found, or found where no line can be named for it: Outdated rather than the old line.
+      else { lost.add(thread); continue; }
+      range = { start: line, end: line };
+    }
+    if (!range) continue;
     const start = linePos(range.start);
     const pos = start === null ? null : lineAnchorPos(doc, start);
-    const quote = p.kind === 'anchored' ? locateQuoteMatch(doc, map, p.line, p.quote, budget) : null;
     const anchor = quote?.from ?? pos;
     if (anchor === null) continue;
     anchors.set(thread, anchor);
@@ -121,10 +136,66 @@ export function renderedReview(placements: readonly Placement[], { doc, map, sho
     const to = quote?.to ?? linePos(range.end + 1);
     if (from !== null && to !== null && from < to) highlights.push({ from, to, thread });
   }
-  return { anchors, quotes, highlights, marks: orderByPosition([...marks.values()], (m) => m.pos) };
+  return { anchors, quotes, highlights, marks: orderByPosition([...marks.values()], (m) => m.pos), lost, moved };
 }
 
 type RenderedReview = ReturnType<typeof renderedReview>;
+
+/**
+ * F-39: the quote of a file comment in the Markdown text itself, when only the source can be shown. The prefix and
+ * suffix choose between repeats; a tie, or more than 1,000 repeats, is no answer rather than a guess.
+ */
+function sourceMatch(info: SourceInfo, q: AnchorQuote): (Span & { line: number }) | null {
+  const { text } = info;
+  if (!q.exact) return null;
+  let best: Span | null = null;
+  let score = -1;
+  let tied = false;
+  let seen = 0;
+  for (let at = text.indexOf(q.exact); at !== -1; at = text.indexOf(q.exact, at + 1)) {
+    if (++seen > 1000) return null;
+    const end = at + q.exact.length;
+    let before = 0;
+    let after = 0;
+    while (before < Math.min(at, q.prefix.length) && text[at - 1 - before] === q.prefix[q.prefix.length - 1 - before]) before++;
+    while (after < Math.min(text.length - end, q.suffix.length) && text[end + after] === q.suffix[after]) after++;
+    if (before + after > score) {
+      best = { from: at, to: end };
+      score = before + after;
+      tied = false;
+    } else if (before + after === score) tied = true;
+  }
+  return best && !tied ? { ...best, line: lineOfOffset(info, best.from) } : null;
+}
+
+/**
+ * F-39: settles file comments on a changed file once their text has been looked for: found, they sit on the line where
+ * it is now; not found, they go to Outdated. Uses the Rendered search when there is one, otherwise the Markdown text.
+ * Returns the placements unchanged (the same array) when nothing needed settling.
+ */
+export function settlePlacements(placements: readonly Placement[], rendered: RenderedReview | null, source?: SourceInfo): { placements: readonly Placement[]; quotes?: Map<string, Span> } {
+  if (!placements.some((p) => p.kind === 'anchored' && p.changed)) return { placements, quotes: rendered?.quotes };
+  if (!rendered && !source) return { placements };
+  const quotes = new Map(rendered?.quotes);
+  const settled = placements.map((p): Placement => {
+    if (p.kind !== 'anchored' || !p.changed) return p;
+    const id = p.thread.id;
+    let line: number | undefined;
+    if (rendered) {
+      if (rendered.lost.has(id)) return { kind: 'outdated', thread: p.thread };
+      line = rendered.moved.get(id);
+      // Not looked for (a hidden resolved comment): left for when it is shown.
+      if (line === undefined) return p;
+    } else {
+      const match = sourceMatch(source!, p.quote);
+      if (!match) return { kind: 'outdated', thread: p.thread };
+      quotes.set(id, { from: match.from, to: match.to });
+      line = match.line;
+    }
+    return { kind: 'anchored', thread: p.thread, line, endLine: line, quote: p.quote };
+  });
+  return { placements: settled, quotes };
+}
 
 // ProseMirror's create() searches all remaining ranges for each child. The same tree can be built in one document walk
 // once ranges are disjoint and ordered. The constructor takes locals and triples of child start, end and decorations.

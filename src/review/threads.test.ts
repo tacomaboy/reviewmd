@@ -94,7 +94,19 @@ describe('placeThreads', () => {
   test('places a FILE anchor at its metadata line', () => {
     const body = encodeAnchorComment('A file anchor', anchor, { visibleQuote: true });
     const t = thread({ subjectType: 'FILE', line: null, comments: [comment({ body })] });
-    expect(placeThreads([t], ctx)).toEqual([{ kind: 'anchored', thread: t, line: anchor.line, quote: anchor.quote }]);
+    expect(placeThreads([t], ctx)).toEqual([{ kind: 'anchored', thread: t, line: anchor.line, endLine: anchor.line, quote: anchor.quote }]);
+    // F-39: the same file as when the comment was written, so the line is trusted.
+    expect(placeThreads([t], { ...ctx, blobSha: anchor.blobSha })).toEqual([{ kind: 'anchored', thread: t, line: anchor.line, endLine: anchor.line, quote: anchor.quote }]);
+  });
+
+  test('marks a FILE anchor on a file that has changed since, so its line is only a hint (F-39)', () => {
+    const body = encodeAnchorComment('A file anchor', anchor, { visibleQuote: true });
+    const t = thread({ subjectType: 'FILE', line: null, comments: [comment({ body })] });
+    expect(placeThreads([t], { ...ctx, blobSha: 'b'.repeat(40) })).toEqual([{ kind: 'anchored', thread: t, line: anchor.line, endLine: anchor.line, quote: anchor.quote, changed: true }]);
+    // Its old line may be past the end of the new text: the text is searched for, not the line.
+    const far = encodeAnchorComment('A file anchor', { ...anchor, line: 40 }, { visibleQuote: true });
+    const beyond = thread({ id: 't2', subjectType: 'FILE', line: null, comments: [comment({ body: far })] });
+    expect(placeThreads([beyond], { ...ctx, blobSha: 'b'.repeat(40) })).toEqual([{ kind: 'anchored', thread: beyond, line: ctx.lineCount, endLine: ctx.lineCount, quote: anchor.quote, changed: true }]);
   });
 
   test('marks a FILE anchor outdated when its metadata line is beyond the file', () => {
@@ -106,7 +118,17 @@ describe('placeThreads', () => {
   test('places a LINE anchor at the current GitHub line', () => {
     const body = encodeAnchorComment('A line anchor', anchor, { visibleQuote: false });
     const t = thread({ comments: [comment({ body })] });
-    expect(placeThreads([t], ctx)).toEqual([{ kind: 'anchored', thread: t, line: t.line, quote: anchor.quote }]);
+    expect(placeThreads([t], ctx)).toEqual([{ kind: 'anchored', thread: t, line: t.line, endLine: t.line, quote: anchor.quote }]);
+    // GitHub keeps a LINE thread's lines current, so a changed file does not make them a guess.
+    expect(placeThreads([t], { ...ctx, blobSha: 'b'.repeat(40) })).toEqual([{ kind: 'anchored', thread: t, line: t.line, endLine: t.line, quote: anchor.quote }]);
+  });
+
+  test('a LINE anchor over several lines is searched for from its first line and keeps the whole range (F-17)', () => {
+    const body = encodeAnchorComment('A line anchor', anchor, { visibleQuote: false });
+    const t = thread({ startLine: 2, line: 9, startDiffSide: 'RIGHT', comments: [comment({ body })] });
+    expect(placeThreads([t], ctx)).toEqual([{ kind: 'anchored', thread: t, line: 2, endLine: 9, quote: anchor.quote }]);
+    const invalid = thread({ id: 't2', startLine: 2, line: 9, startDiffSide: 'LEFT', comments: [comment({ body })] });
+    expect(placeThreads([invalid], ctx)).toEqual([{ kind: 'anchored', thread: invalid, line: 9, endLine: 9, quote: anchor.quote }]);
   });
 
   test('an anchor on a removed line is outdated even when its metadata line is in range', () => {
