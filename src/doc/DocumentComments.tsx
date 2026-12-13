@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Ref } from 'react';
 import { flushSync } from 'react-dom';
 import type { LineIndex } from '../../shared/diff/hunks';
 import type { OpResult } from '../../shared/gateway/types';
@@ -7,7 +7,9 @@ import { Composer, focusedElement, type SubmitOutcome } from '../review/Composer
 import { commentTooLong, startComment, startFileComment, type CommentStart } from '../review/drafts';
 import type { CommentActions } from '../review/ThreadCard';
 import { reviewShortcut } from '../review/Margin';
+import { isKeptSending, keepText, MAY_HAVE_SAVED_NOTE, onKeptSettled, readKept, type KeepState, type KeptScope } from '../review/kept-text';
 import type { AddToPendingReview } from '../review/use-pending-review';
+import type { UserKey } from '../storage/prefs';
 import type { ReviewEditor } from './renderer/editor';
 import { lineOfOffset, type SourceInfo } from './source';
 import type { SourceEditor } from './SourceView';
@@ -23,6 +25,8 @@ export type CommentGutter = { click(pos: number, event: MouseEvent): boolean };
 const QUOTE_LIMIT = 1000;
 const SELECTION_LIMIT_MESSAGE = 'Select up to 1,000 characters to comment on, or comment on the line from the margin.';
 const FILE_NOTE = 'Your pending review started on an earlier version of this pull request, so this comment is added as a file comment.';
+const NEWER_NOTE = 'This pull request has new commits since you opened it, so this comment is added as a file comment.';
+const EARLIER_FILE_NOTE = 'You started this comment on an earlier version of this file, so it is added as a file comment.';
 const CONFIRM_FILE_MESSAGE = 'Press Add to review again to add it as a file comment.';
 const quoteReaders = new WeakMap<ReviewEditor, ReturnType<typeof renderedQuoteReader>>();
 
@@ -88,15 +92,37 @@ function measureStart(range: Range | StaticRange): () => Point {
 
 const position = ({ left, bottom }: Point) => ({ '--rmd-comment-left': `${left}px`, '--rmd-comment-top': `${bottom + 4}px` }) as CSSProperties;
 
-export function DocumentComments({ editor, source, actions, path, blobSha, lineIndex, add, forceFile, onShowSource, gutter }: {
+/** F-15: a comment restored after a reload: its text, the file version it was started on, and whether it was being sent. */
+type Restored = { text: string; blobSha: string; maybeSaved: boolean };
+
+export function DocumentComments({ editor, source, actions, path, blobSha, lineIndex, add, forceFile, newerReview, userKey, onShowSource, gutter }: {
   editor: ReviewEditor | null; source: SourceEditor | null; actions: CommentActions;
-  path: string; blobSha: string; lineIndex: LineIndex; add: AddToPendingReview; forceFile: boolean;
-  onShowSource(): void; gutter: Ref<CommentGutter>;
+  path: string; blobSha: string; lineIndex: LineIndex; add: AddToPendingReview; forceFile: boolean; newerReview?: boolean;
+  userKey?: UserKey | null; onShowSource(): void; gutter: Ref<CommentGutter>;
 }) {
   const [choice, setChoice] = useState<Choice | null>(null);
-  const [open, setOpen] = useState<{ point: Point; spot: Spot; showFileNote?: true } | null>(null);
+  const [open, setOpen] = useState<{ point: Point; spot: Spot; showFileNote?: true; restored?: Restored } | null>(null);
   const currentOpen = useRef(open);
   currentOpen.current = open;
+  // F-15: the comment being written is kept in this tab, and offered again when the file is shown again.
+  const { pr } = actions;
+  const keptScope = useMemo<KeptScope | null>(() => userKey ? { userKey, pr } : null, [userKey, pr]);
+  const keptSlot = `new:${path}`;
+  const restoreHost = source?.view.contentDOM ?? editor?.view.dom ?? null;
+  useEffect(() => {
+    if (!keptScope || !restoreHost) return;
+    const restore = () => {
+      if (currentOpen.current || isKeptSending(keptScope, keptSlot)) return;
+      const kept = readKept(keptScope, keptSlot);
+      if (!kept?.spot || !kept.blobSha) return;
+      const { left, top } = restoreHost.getBoundingClientRect();
+      const next = { point: { left, bottom: Math.max(0, top) }, spot: kept.spot, restored: { text: kept.text, blobSha: kept.blobSha, maybeSaved: kept.sending === true } };
+      currentOpen.current = next;
+      setOpen(next);
+    };
+    restore();
+    return onKeptSettled(restore);
+  }, [keptScope, keptSlot, restoreHost]);
   const notice = useRef<HTMLButtonElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const opener = useRef<HTMLElement | null>(null);
@@ -242,11 +268,20 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
     opener.current?.focus();
   }
 
+  // A restored comment started on another version of the file can only be a file comment, anchored to that version.
+  const startedOn = open?.restored?.blobSha ?? blobSha;
+  const earlierBlob = startedOn !== blobSha;
   function comment(body: string): Omit<CommentStart, 'reviewId'> {
-    return { ...open!.spot, path, blobSha, lineIndex, body };
+    return { ...open!.spot, path, blobSha: startedOn, lineIndex, body };
   }
-  const fileNoteShown = forceFile || open?.showFileNote;
-  async function submit(body: string, signal: AbortSignal, asFile = false): Promise<SubmitOutcome> {
+  const fileNoteShown = forceFile || open?.showFileNote || earlierBlob;
+  const fileNote = earlierBlob ? EARLIER_FILE_NOTE : newerReview ? NEWER_NOTE : FILE_NOTE;
+  const note = [fileNoteShown ? fileNote : null, open?.restored?.maybeSaved ? MAY_HAVE_SAVED_NOTE : null].filter(Boolean).join(' ');
+  function keep(text: string, state: KeepState) {
+    const spot = open?.spot;
+    if (keptScope && spot) keepText(keptScope, keptSlot, state, { text, blobSha: startedOn, spot });
+  }
+  async function submit(body: string, signal: AbortSignal, asFile = earlierBlob): Promise<SubmitOutcome> {
     const draft = comment(body);
     let attempted: OpResult<'addDraftThread'> | undefined;
     let forcedFile = asFile;
@@ -280,8 +315,8 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
         <p role="alert">{SELECTION_LIMIT_MESSAGE}</p>
         <button type="button" ref={notice} onClick={closeNotice}>Cancel</button>
       </div> : <Composer kind="new" hasPending={actions.hasPending} participants={actions.participants} searchMentionable={actions.searchMentionable}
-        note={fileNoteShown ? FILE_NOTE : undefined}
-        tooLong={(body) => commentTooLong(comment(body))} submit={submit} onDone={() => setOpen(null)} onCancel={() => setOpen(null)}
+        note={note || undefined} initialText={open.restored?.text} focusOnOpen={!open.restored} keep={keep}
+        tooLong={(body) => commentTooLong(comment(body))} submit={(body, signal) => submit(body, signal)} onDone={() => setOpen(null)} onCancel={() => setOpen(null)}
         focusFallback={() => (button.current ?? source?.view.contentDOM)?.focus()} />}
     </div>}
   </>;

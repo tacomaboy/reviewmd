@@ -58,7 +58,8 @@ describe('document commenting', () => {
 
   async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean; forceFile?: boolean;
     forceFileOnAdd?: boolean | (() => boolean);
-    createEditor?: typeof createReviewEditor; hold?: boolean } = {}) {
+    createEditor?: typeof createReviewEditor; hold?: boolean | (() => Promise<OpResult<'addDraftThread'>>); newerReview?: boolean;
+    userKey?: string } = {}) {
     const writes: OpRequest<'addDraftThread'>['vars'][] = [];
     const signals: (AbortSignal | undefined)[] = [];
     const responses = [...(options.responses ?? [])];
@@ -68,6 +69,7 @@ describe('document commenting', () => {
       if (req.op === 'addDraftThread') {
         writes.push((req as OpRequest<'addDraftThread'>).vars);
         signals.push(opts?.signal);
+        if (typeof options.hold === 'function') return await options.hold() as OpResult<N>;
         if (options.hold) return new Promise<OpResult<N>>(() => {});
         return (responses.shift() ?? saved) as OpResult<N>;
       }
@@ -75,14 +77,21 @@ describe('document commenting', () => {
     } };
     const commenting: DocumentViewProps['commenting'] = options.canComment === false ? undefined : {
       blobSha, patch: options.patch === undefined ? patch : options.patch, hasPending: false,
-      participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false,
+      participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false, newerReview: options.newerReview,
       add: (write) => write('review', typeof options.forceFileOnAdd === 'function'
         ? options.forceFileOnAdd() : options.forceFileOnAdd ?? options.forceFile ?? false),
     };
     const deps = { guard: guarded, createEditor: options.createEditor };
-    await show(gateway, deps, { commenting });
-    const reload = (threads: Thread[]) => show(gateway, deps, { commenting, threads });
-    return { writes, signals, refreshThreads, reload };
+    const userKey = options.userKey;
+    await show(gateway, deps, { commenting, userKey });
+    const reload = (threads: Thread[]) => show(gateway, deps, { commenting, threads, userKey });
+    /** The page loaded again: everything unmounts, then mounts from scratch. */
+    const reopen = async () => {
+      act(() => root.unmount());
+      root = createRoot(host);
+      await show(gateway, deps, { commenting, userKey });
+    };
+    return { writes, signals, refreshThreads, reload, reopen };
   }
 
   async function select(start: Node, from: number, end: Node, to: number, shadow?: ShadowRoot) {
@@ -215,6 +224,97 @@ describe('document commenting', () => {
     await click('Add to review');
     expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> wo\n\nA file comment/) }]);
     expect(refreshThreads).toHaveBeenCalledOnce();
+  });
+
+  test('F-15: a review started on newer commits says why the comment becomes a file comment', async () => {
+    const { writes } = await open('one\n\ntwo', { forceFileOnAdd: true, newerReview: true });
+    const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    await select(two, 1, two, 3);
+    await click('Comment');
+    await post('A file comment');
+    expect(writes).toHaveLength(0);
+    expect(host.querySelector('form')?.textContent).toContain('This pull request has new commits since you opened it, so this comment is added as a file comment.');
+    expect(host.querySelector('form')?.textContent).not.toContain('earlier version');
+    await click('Add to review');
+    expect(writes).toEqual([expect.objectContaining({ subjectType: 'FILE' })]);
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { blobSha, line: 3, quote: { exact: 'wo' } } });
+  });
+
+  describe('F-15: a comment being written survives a reload', () => {
+    const KEY = 'rmd:kept:gh:1|acme/docs#1|new:docs/spec.md';
+    const EARLIER = 'You started this comment on an earlier version of this file, so it is added as a file comment.';
+    const MAYBE = 'Review-MD may have saved this comment before the page reloaded. Check the comments before you add it again.';
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    test('on the same version it comes back where it was, without taking focus, and posts as before', async () => {
+      const { writes, reopen } = await open('one\n\ntwo', { userKey: 'gh:1' });
+      const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+      await select(two, 1, two, 3);
+      await click('Comment');
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), 'Half a thought');
+        field()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await reopen();
+      expect(field()?.value).toBe('Half a thought');
+      expect(document.activeElement).not.toBe(field());
+      expect(host.querySelector('form')?.textContent).not.toContain(EARLIER);
+      await click('Add to review');
+      expect(writes).toEqual([expect.objectContaining({ subjectType: 'LINE', line: 3 })]);
+      expect(sessionStorage.getItem(KEY)).toBeNull();
+      await reopen();
+      expect(field()).toBeNull();
+    });
+
+    test('Cancel drops it, and another user or pull request never sees it', async () => {
+      sessionStorage.setItem(KEY, JSON.stringify({ text: 'Kept', blobSha, spot: { startLine: 3, endLine: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } }));
+      const other = await open('one\n\ntwo', { userKey: 'gh:2' });
+      expect(field()).toBeNull();
+      void other;
+      act(() => root.unmount());
+      root = createRoot(host);
+      const { reopen } = await open('one\n\ntwo', { userKey: 'gh:1' });
+      expect(field()?.value).toBe('Kept');
+      await click('Cancel');
+      expect(field()).toBeNull();
+      expect(sessionStorage.getItem(KEY)).toBeNull();
+      await reopen();
+      expect(field()).toBeNull();
+    });
+
+    test('on a newer version of the file it becomes a file comment anchored to the version it was written on', async () => {
+      const earlier = 'e'.repeat(40);
+      sessionStorage.setItem(KEY, JSON.stringify({ text: 'About two', blobSha: earlier, spot: { startLine: 3, endLine: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } }));
+      const { writes } = await open('one\n\ntwo', { userKey: 'gh:1' });
+      expect(field()?.value).toBe('About two');
+      expect(host.querySelector('form')?.textContent).toContain(EARLIER);
+      await click('Add to review');
+      expect(writes).toEqual([expect.objectContaining({ subjectType: 'FILE' })]);
+      expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { blobSha: earlier, line: 3, quote: { exact: 'wo' } } });
+    });
+
+    test('one that was being sent when the page reloaded comes back with a warning', async () => {
+      sessionStorage.setItem(KEY, JSON.stringify({ text: 'Maybe sent', sending: true, blobSha, spot: { startLine: 3, endLine: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } }));
+      await open('one\n\ntwo', { userKey: 'gh:1' });
+      expect(field()?.value).toBe('Maybe sent');
+      expect(host.querySelector('form')?.textContent).toContain(MAYBE);
+    });
+
+    test('one still being sent in this tab waits: it comes back only if that send fails', async () => {
+      let fail!: () => void;
+      const { reopen } = await open('one\n\ntwo', { userKey: 'gh:1', hold: () => new Promise((resolve) => { fail = () => resolve(invalid); }) });
+      const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+      await select(two, 1, two, 3);
+      await click('Comment');
+      await post('In flight');
+      await reopen();
+      expect(field()).toBeNull();
+      await act(async () => { fail(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(field()?.value).toBe('In flight');
+      expect(host.querySelector('form')?.textContent).not.toContain(MAYBE);
+    });
   });
 
   test('an explicit file comment retry sends when an earlier pending review is discovered', async () => {

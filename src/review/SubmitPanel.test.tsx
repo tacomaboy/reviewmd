@@ -575,3 +575,27 @@ test('F-18: Discard refused for the review that is still pending shows the refus
   expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe(PERMISSION);
   expect(props.forget).not.toHaveBeenCalled();
 });
+
+test('F-15: the summary survives a reload, stays with its pull request and user, and is dropped once submitted', async () => {
+  sessionStorage.clear();
+  const { gateway } = fakeGateway({ getPullRequest: heads(HEAD), submitReview: () => ok({ state: 'COMMENTED' }) });
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1, userKey: 'gh:1' });
+  open();
+  type('Half a summary');
+  act(() => root.unmount());
+  root = createRoot(host);
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1, userKey: 'gh:1' });
+  expect(dialog()).toBeNull();
+  open();
+  expect(summary().value).toBe('Half a summary');
+  // Another pull request, or another user, starts empty; coming back finds it again.
+  show(gateway, { pr: { ...PR, number: 2 }, reviewId: 'R2', hasPending: true, draftCount: 1, userKey: 'gh:1' });
+  expect(summary().value).toBe('');
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1, userKey: 'gh:2' });
+  expect(summary().value).toBe('');
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1, userKey: 'gh:1' });
+  expect(summary().value).toBe('Half a summary');
+  await click(sendButton());
+  expect(status()).toBe('Your review was submitted.');
+  expect(sessionStorage.length).toBe(0);
+});

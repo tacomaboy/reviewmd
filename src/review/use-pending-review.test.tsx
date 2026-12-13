@@ -21,7 +21,7 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); });
 
-function setup(pending: (string | OpData['getPendingReview'] | Promise<OpData['getPendingReview']>)[]) {
+function setup(pending: (string | OpData['getPendingReview'] | Promise<OpData['getPendingReview']>)[], currentHead = head) {
   const calls: OpRequest[] = [];
   const gateway: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
     calls.push(req as OpRequest);
@@ -30,7 +30,11 @@ function setup(pending: (string | OpData['getPendingReview'] | Promise<OpData['g
       const data = typeof review === 'string' ? { reviewId: review, commitOid: head, draftCount: 0 } : review ?? null;
       return { ok: true, data } as OpResult<N>;
     }
-    if (req.op === 'createPendingReview') return { ok: true, data: { reviewId: 'created' } } as OpResult<N>;
+    if (req.op === 'createPendingReview') {
+      const at = (req as OpRequest<'createPendingReview'>).vars.commitOid;
+      return (at === currentHead ? { ok: true, data: { reviewId: 'created' } } : error('head_moved')) as OpResult<N>;
+    }
+    if (req.op === 'getPullRequest') return { ok: true, data: { headOid: currentHead } } as OpResult<N>;
     throw new Error(`Unexpected ${req.op}`);
   } };
   let state: ReturnType<typeof usePendingReview>;
@@ -82,6 +86,19 @@ test('forget clears the pending review and the next add creates one on the viewe
   expect(calls.at(-1)).toEqual({ op: 'createPendingReview', pr, vars: { commitOid: head } });
   expect(write.mock.calls).toEqual([['created', false]]);
   expect(state().reviewId).toBe('created');
+});
+
+test('F-15: a pull request that moved on gets its review on the current head, and the comment becomes a file comment', async () => {
+  const newer = 'c'.repeat(40);
+  const { calls, render, state } = setup([null], newer);
+  await render();
+  expect(state()).toMatchObject({ reviewId: null, forceFile: false, newerReview: false });
+  const write = vi.fn(async (_id: string, _forceFile: boolean) => saved);
+  await act(async () => { expect(await state().add(write)).toEqual(saved); });
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview', 'createPendingReview', 'getPullRequest', 'createPendingReview']);
+  expect(calls.at(-1)).toEqual({ op: 'createPendingReview', pr, vars: { commitOid: newer } });
+  expect(write.mock.calls).toEqual([['created', true]]);
+  expect(state()).toMatchObject({ reviewId: 'created', forceFile: true, newerReview: true });
 });
 
 test('forget ignores an opening read that returns an already cleared review', async () => {

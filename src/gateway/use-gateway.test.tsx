@@ -202,9 +202,11 @@ describe('useGateway (other tabs, F-6)', () => {
   test('another tab signing in as someone else drops this one to the sign-in page and stops its gateway', async () => {
     await mount(signedIn);
     const gateway = state.gateway!;
+    sessionStorage.setItem('rmd:kept:gh:7|a/b#1|summary', JSON.stringify({ text: 'Unsent' }));
     other.postMessage({ type: 'signed-in', uid: 7 }); // the same account (a new tab, a reload): nothing happens
     other.postMessage({ type: 'signed-in', uid: 8 });
     await settle(() => expect(state.phase).toBe('signed-out'));
+    expect(sessionStorage.getItem('rmd:kept:gh:7|a/b#1|summary')).toBeNull();
     expect(state).toMatchObject({ phase: 'signed-out', mode: null, gateway: null, userKey: null, login: null, notice: 'account-changed' });
     // A write still holding the old gateway (one waiting in the queue) never reaches the server.
     const before = calls.length;
@@ -230,8 +232,11 @@ describe('useGateway (other tabs, F-6)', () => {
   test('another tab signing out drops this one too, without a sign-out request of its own', async () => {
     seed();
     await mount(signedIn);
+    // F-15: comment text this tab kept for the account goes with it (sessionStorage is this tab's own).
+    sessionStorage.setItem('rmd:kept:gh:7|a/b#1|summary', JSON.stringify({ text: 'Unsent' }));
     other.postMessage({ type: 'signed-out' });
     await settle(() => expect(state.phase).toBe('signed-out'));
+    expect(sessionStorage.getItem('rmd:kept:gh:7|a/b#1|summary')).toBeNull();
     expect(state).toMatchObject({ gateway: null, notice: 'signed-out-elsewhere' });
     expect(calls.some((c) => c.url.startsWith('/api/auth/'))).toBe(false);
   });

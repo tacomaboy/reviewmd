@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { FILE_FALLBACK_PROMPT, replyHint, TOO_LONG_MESSAGE } from './drafts';
+import type { KeepState } from './kept-text';
 import { mentionCandidates } from './mentions';
 
 export type SubmitOutcome =
@@ -20,6 +21,13 @@ type ComposerProps = {
   onDone: () => void;
   onCancel: () => void;
   focusFallback?: () => void;
+  /**
+   * F-15: told what the composer holds, so its owner can keep the text across a reload: on each change, when a send
+   * starts, after a send fails (even once the composer has closed for a reload), and `done` once sent or cancelled.
+   */
+  keep?: (text: string, state: KeepState) => void;
+  /** False for a composer restored after a reload: it shows its text without taking focus. */
+  focusOnOpen?: boolean;
 };
 
 const COPY = {
@@ -107,7 +115,9 @@ function useMentionSearch(query: string | null, search: ComposerProps['searchMen
   return result?.query === query ? result.logins : NO_LOGINS;
 }
 
-export function Composer({ kind, initialText = '', hasPending, note, participants, searchMentionable, tooLong, submit, onDone, onCancel, focusFallback }: ComposerProps) {
+export function Composer({
+  kind, initialText = '', hasPending, note, participants, searchMentionable, tooLong, submit, onDone, onCancel, focusFallback, keep, focusOnOpen = true,
+}: ComposerProps) {
   const id = useId();
   const listId = `${id}-mentions`;
   const field = useRef<HTMLTextAreaElement>(null);
@@ -129,7 +139,9 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
   const retry = failure && 'retryAsFile' in failure ? failure.retryAsFile : null;
   const message = long ? TOO_LONG_MESSAGE : retry ? FILE_FALLBACK_PROMPT : failure && 'message' in failure ? failure.message : null;
 
+  const focusNow = useRef(focusOnOpen);
   useLayoutEffect(() => {
+    if (!focusNow.current) return;
     const active = focusedElement();
     if (active === field.current) return;
     opener.current = active;
@@ -139,14 +151,17 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
   function cancel() {
     cancelled.current = true;
     saving$.current?.abort();
+    keep?.(text, 'done');
     onCancel();
-    opener.current?.focus();
+    if (opener.current) opener.current.focus();
+    else focusFallback?.();
   }
 
   function insertMention(login: string) {
     if (!field.current || !mention) return;
     field.current.setRangeText(`@${login} `, mention.start, mention.end, 'end');
     setText(field.current.value);
+    keep?.(field.current.value, 'typing');
     setMention(null);
     setFailure(null);
   }
@@ -159,6 +174,8 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
     setFailure(null);
     const stop = new AbortController();
     saving$.current = stop;
+    const sent = text;
+    keep?.(sent, 'sending');
     let outcome: SubmitOutcome;
     try {
       outcome = await send(stop.signal);
@@ -167,6 +184,8 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
     }
     if (saving$.current === stop) saving$.current = null;
     inFlight.current = false;
+    // Cancel already dropped the text. Otherwise it is kept unless it was sent, even when the composer closed meanwhile.
+    if (!cancelled.current) keep?.(sent, outcome.ok ? 'done' : 'typing');
     if (cancelled.current || !field.current) return;
     setSaving(false);
     if (outcome.ok) {
@@ -207,6 +226,7 @@ export function Composer({ kind, initialText = '', hasPending, note, participant
       aria-activedescendant={expanded ? `${listId}-${selected}` : undefined}
       onChange={(event) => {
         setText(event.currentTarget.value);
+        keep?.(event.currentTarget.value, 'typing');
         setMention(mentionAt(event.currentTarget));
         setActive(0);
         setFailure(null);

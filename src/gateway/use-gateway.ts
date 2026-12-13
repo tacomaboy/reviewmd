@@ -3,6 +3,7 @@ import type { Gateway } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { announceAuth, onAuthMessage } from '../auth/broadcast';
 import { clearUserData, sendSignOut, userKeyFor } from '../auth/session';
+import { clearKeptText } from '../review/kept-text';
 import { VAULT_ORIGIN } from '../config';
 import { getMode, setMode, type Mode, type UserKey } from '../storage/prefs';
 import { createVaultGateway, type VaultGateway } from './vault-client';
@@ -168,8 +169,9 @@ export function useGateway(): GatewayState {
   useEffect(() => onAuthMessage((m) => {
     const c = coreRef.current;
     if (c.phase !== 'ready' || c.mode !== 'worker') return;
-    if (m.type === 'signed-out') stopHere('signed-out-elsewhere');
-    else if (m.uid !== uidRef.current) stopHere('account-changed');
+    const leaving = () => { if (c.userKey) clearKeptText(c.userKey); }; // F-15: this tab's own copy of the account's comment text
+    if (m.type === 'signed-out') { leaving(); stopHere('signed-out-elsewhere'); }
+    else if (m.uid !== uidRef.current) { leaving(); stopHere('account-changed'); }
   }), [stopHere]);
 
   const finishSignOut = useCallback((notice: Notice | null) => {

@@ -5,7 +5,8 @@ import { ensurePendingReview, type PendingReviewResult } from './drafts';
 
 export type AddToPendingReview = (add: (reviewId: string, forceFile: boolean) => Promise<OpResult<'addDraftThread'>>) => Promise<OpResult<'addDraftThread'>>;
 
-type PendingReview = { reviewId: string; commitOid: string };
+/** `newer`: started on a newer head than the one shown, because the pull request moved on (F-15). */
+type PendingReview = { reviewId: string; commitOid: string; newer?: true };
 const scopeEnded = { ok: false, error: gwError('invalid') } as const;
 
 export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRef, headOid: string | undefined, userKey?: string | null) {
@@ -96,6 +97,8 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
     reviewId: review?.reviewId ?? null,
     hasPending: review === undefined ? undefined : review !== null,
     forceFile: review != null && review.commitOid !== headOid,
+    /** The file comments are forced because the pull request has new commits, not because the review is older. */
+    newerReview: review != null && review.commitOid !== headOid && review.newer === true,
     add: scope.add,
     forget: scope.forget,
   };

@@ -1,5 +1,6 @@
 // What the page knows about the GitHub sign-in. The page never reads cookies: it asks the Worker.
 import { clearPollWaits } from '../live/poller';
+import { clearKeptText } from '../review/kept-text';
 import { RecentPrs } from '../storage/recent-prs';
 import { clearPrefs, type Mode, type UserKey } from '../storage/prefs';
 
@@ -83,6 +84,7 @@ export function clearUserData(userKey: UserKey): void {
   clearPrefs(userKey);
   clearPollWaits(userKey);
   clearPollWaits('anon'); // a poll started before the user was known; it names the PR too
+  clearKeptText(userKey); // F-15: comment text kept in this tab
 }
 
 const NOTICES: Record<string, string> = {

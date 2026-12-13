@@ -2,7 +2,7 @@
 import { expect, test, type Cookie, type Page } from '@playwright/test';
 import type { OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_GITHUB_ORIGIN, MOCK_VIEWER } from '../mock-github/app.ts';
-import { LIVE_FILE, LIVE_PR, LIVE_THREAD } from '../mock-github/fixtures.ts';
+import { HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD } from '../mock-github/fixtures.ts';
 import { serveBuilt, signIn } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
@@ -146,4 +146,95 @@ test('polling stops after 10 idle minutes and resumes on a key press', async ({ 
 
   await page.keyboard.press('Shift');
   await tickUntil(page, async () => { expect(sent('pollPr').length).toBeGreaterThan(settled); });
+});
+
+/** Opens the file without the fake clock: these tests use no timers. */
+async function openPage(page: Page) {
+  await page.goto(`/#/${LIVE_PR.owner}/${LIVE_PR.repo}/pull/${LIVE_PR.number}?file=${encodeURIComponent(LIVE_FILE)}`);
+  await expect(page.locator('[data-role="who"]')).toContainText('Signed in as octo-e2e');
+  await expect(page.locator('[data-role="doc-body"]').getByText(DOC_TEXT)).toBeVisible();
+}
+
+/** Selects `phrase` in the Rendered view and opens the comment composer on it. */
+async function openComment(page: Page, phrase: string) {
+  await page.evaluate((text) => {
+    const body = document.querySelector('[data-role="doc-body"]')!;
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const start = node.textContent?.indexOf(text) ?? -1;
+      if (start < 0) continue;
+      document.getSelection()!.setBaseAndExtent(node, start, node, start + text.length);
+      return;
+    }
+    throw new Error(`Could not select "${text}" in the document`);
+  }, phrase);
+  await page.locator('.rmd-comment-choice').and(page.getByRole('button', { name: 'Comment', exact: true })).click();
+  const panel = page.locator('.rmd-comment-panel');
+  await expect(panel.getByRole('combobox', { name: 'Comment' })).toBeFocused();
+  return panel;
+}
+
+const moveHead = (page: Page) => page.request.post(`${MOCK_GITHUB_ORIGIN}/__head`, {
+  data: {
+    ...LIVE_PR, headOid: NEW_HEAD,
+    commits: [{ sha: NEW_HEAD, author: { login: 'writer-a' }, commit: { message: 'Update the status page' } }],
+    files: [{ filename: LIVE_FILE, status: 'modified' }],
+  },
+});
+
+test('F-15: a comment added after new commits starts the review on them and is added as a file comment', async ({ page }) => {
+  const sent = watch(page);
+  await openPage(page);
+  const panel = await openComment(page, 'latest build');
+  await panel.getByRole('combobox').fill('Written before the push.');
+  expect((await moveHead(page)).ok()).toBe(true);
+
+  await panel.getByRole('button', { name: 'Add to review', exact: true }).click();
+  await expect(panel.getByText('Press Add to review again to add it as a file comment.', { exact: true })).toBeVisible();
+  await expect(panel.getByText('This pull request has new commits since you opened it, so this comment is added as a file comment.', { exact: true })).toBeVisible();
+  await expect(panel.getByRole('combobox')).toHaveValue('Written before the push.');
+  expect(sent('addDraftThread'), 'nothing is added before the reviewer confirms').toHaveLength(0);
+  expect(sent('createPendingReview').map((c) => c.vars)).toEqual([{ commitOid: HEAD_OID }, { commitOid: NEW_HEAD }]);
+
+  // The panel now holds two notes and can reach past the bottom of the window (reported to G3): the keyboard still sends.
+  await panel.getByRole('combobox').press('Control+Enter');
+  await expect(panel).toHaveCount(0);
+  expect(sent('addDraftThread')).toHaveLength(1);
+  expect(sent('addDraftThread')[0]!.vars).toMatchObject({ subjectType: 'FILE', path: LIVE_FILE });
+  expect((sent('addDraftThread')[0] as OpRequest<'addDraftThread'>).vars.body).toContain('Written before the push.');
+  const pending = await api(page, 'getPendingReview', LIVE_PR, {});
+  expect(pending).toMatchObject({ ok: true, data: { commitOid: NEW_HEAD } });
+});
+
+test('F-15: a comment being written and the review summary survive a reload onto new commits', async ({ page }) => {
+  const sent = watch(page);
+  await openPage(page);
+  const panel = await openComment(page, 'latest build');
+  await panel.getByRole('combobox').fill('Kept across the reload.');
+  const opener = page.locator('.rmd-submit > button').first();
+  const submitPanel = page.getByRole('dialog', { name: 'Submit review' });
+  await opener.click();
+  await submitPanel.getByRole('textbox', { name: 'Summary' }).fill('Nearly there.');
+  expect((await moveHead(page)).ok()).toBe(true);
+
+  await page.reload();
+  await expect(page.locator('[data-role="doc-body"]').getByText(DOC_TEXT)).toBeVisible();
+  const restored = page.locator('.rmd-comment-panel').getByRole('combobox', { name: 'Comment' });
+  await expect(restored).toHaveValue('Kept across the reload.');
+  await expect(restored).not.toBeFocused();
+  await opener.click();
+  await expect(submitPanel.getByRole('textbox', { name: 'Summary' })).toHaveValue('Nearly there.');
+  await submitPanel.press('Escape');
+
+  await page.locator('.rmd-comment-panel').getByRole('button', { name: 'Add to review', exact: true }).click();
+  await expect(page.locator('.rmd-comment-panel')).toHaveCount(0);
+  expect(sent('addDraftThread')).toHaveLength(1);
+  expect((sent('addDraftThread')[0] as OpRequest<'addDraftThread'>).vars.body).toContain('Kept across the reload.');
+  expect(sent('createPendingReview').map((c) => c.vars)).toEqual([{ commitOid: NEW_HEAD }]);
+
+  // Sent: a second reload offers nothing again.
+  await page.reload();
+  await expect(page.locator('[data-role="doc-body"]').getByText(DOC_TEXT)).toBeVisible();
+  await expect(page.locator('[data-role="open-file"] [data-review-card]').first()).toBeVisible();
+  await expect(page.locator('.rmd-comment-panel')).toHaveCount(0);
 });

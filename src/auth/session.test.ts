@@ -5,7 +5,7 @@ import { getPrefs, setPrefs } from '../storage/prefs';
 import { clearUserData, readConfig, readSession, sendSignOut, signinNotice, stripSigninParam, userKeyFor } from './session';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
-beforeEach(() => localStorage.clear());
+beforeEach(() => { localStorage.clear(); sessionStorage.clear(); });
 
 describe('readSession', () => {
   test('200 with a well-formed body is signed in', async () => {
@@ -90,7 +90,12 @@ describe('sign out', () => {
     localStorage.setItem('rmd-poll-wait:gh:12|acme/docs#7', '123');
     localStorage.setItem('rmd-poll-wait:gh:2|acme/docs#7', '123');
     localStorage.setItem('rmd-poll-wait:anon|acme/docs#7', '123');
+    // F-15: comment text kept in this tab for the composers and the Submit summary.
+    sessionStorage.setItem('rmd:kept:gh:1|acme/docs#7|summary', JSON.stringify({ text: 'Looks good' }));
+    sessionStorage.setItem('rmd:kept:gh:12|acme/docs#7|summary', JSON.stringify({ text: 'Someone else' }));
     clearUserData('gh:1');
+    expect(sessionStorage.getItem('rmd:kept:gh:1|acme/docs#7|summary')).toBeNull();
+    expect(sessionStorage.getItem('rmd:kept:gh:12|acme/docs#7|summary')).not.toBeNull();
     expect(localStorage.getItem('rmd-poll-wait:gh:1|acme/docs#7')).toBeNull();
     expect(localStorage.getItem('rmd-poll-wait:gh:12|acme/docs#7')).toBe('123');
     expect(localStorage.getItem('rmd-poll-wait:gh:2|acme/docs#7')).toBe('123');

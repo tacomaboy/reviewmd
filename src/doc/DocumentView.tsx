@@ -28,6 +28,8 @@ export type DocumentViewProps = {
   /** Provided when the page allows commenting. */
   commenting?: Pick<CommentActions, 'participants' | 'hasPending' | 'refreshThreads'> & {
     blobSha: string; patch: string | null; add: AddToPendingReview; forceFile: boolean;
+    /** F-15: the pending review started on newer commits than the version shown. */
+    newerReview?: boolean;
   };
   userKey?: UserKey | null;
   /**
@@ -239,13 +241,13 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
     if (!participants || hasPending === undefined || !refreshThreads) return;
     const ref = { owner: pr.owner, repo: pr.repo, number: pr.number };
     return {
-      gateway, pr: ref, participants, hasPending, refreshThreads,
+      gateway, pr: ref, participants, hasPending, refreshThreads, keep: userKey ? { userKey, pr: ref } : undefined,
       async searchMentionable(query) {
         const result = await gateway.call({ op: 'searchMentionable', pr: ref, vars: { query } });
         return result.ok ? result.data.users.map(({ login }) => login) : null;
       },
     };
-  }, [gateway, pr.owner, pr.repo, pr.number, participants, hasPending, refreshThreads]);
+  }, [gateway, pr.owner, pr.repo, pr.number, participants, hasPending, refreshThreads, userKey]);
   const lineIndex = useMemo(() => buildLineIndex(patch == null ? null : parsePatch(patch)), [patch, path, headOid]);
   const gutter = useRef<CommentGutter>(null);
   const clickGutter = (pos: number, event: MouseEvent) => gutter.current?.click(pos, event) ?? false;
@@ -257,7 +259,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
       {content}
       {commenting && actions && <DocumentComments key={`${headOid}:${path}:${attempt}`} editor={showingSource ? null : editor}
         source={showingSource ? cm : null} actions={actions} path={path} blobSha={commenting.blobSha} lineIndex={lineIndex}
-        add={commenting.add} forceFile={commenting.forceFile} onShowSource={showSource} gutter={gutter} />}
+        add={commenting.add} forceFile={commenting.forceFile} newerReview={commenting.newerReview} userKey={userKey} onShowSource={showSource} gutter={gutter} />}
     </Margin>
   );
 

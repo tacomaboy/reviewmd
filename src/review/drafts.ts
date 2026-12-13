@@ -5,10 +5,14 @@ import { encodeAnchorComment } from '../../shared/metadata';
 import type { AnchorMeta, AnchorQuote } from '../../shared/metadata';
 
 export type PendingReviewResult =
-  | { ok: true; data: { reviewId: string; commitOid: string; adopted: boolean } }
+  | { ok: true; data: { reviewId: string; commitOid: string; adopted: boolean; newer?: true } }
   | { ok: false; error: GatewayError };
 
-/** Adopts the viewer's pending review, otherwise creates one on the viewed head. A `conflict` re-queries once. */
+/**
+ * Adopts the viewer's pending review, otherwise creates one on the viewed head. A `conflict` re-queries once.
+ * F-15: when the pull request has moved on (`head_moved`), the review starts on its current head instead and comes back
+ * `newer`, so the comment is added as a file comment with its anchor rather than lost.
+ */
 export async function ensurePendingReview(
   gw: Gateway, pr: PrRef, viewedHeadOid: string, isCurrent: () => boolean = () => true,
 ): Promise<PendingReviewResult> {
@@ -17,8 +21,19 @@ export async function ensurePendingReview(
   if (first.data) return { ok: true, data: { reviewId: first.data.reviewId, commitOid: first.data.commitOid, adopted: true } };
   if (!isCurrent()) return { ok: false, error: gwError('invalid') };
 
-  const created = await gw.call({ op: 'createPendingReview', pr, vars: { commitOid: viewedHeadOid } });
-  if (created.ok) return { ok: true, data: { reviewId: created.data.reviewId, commitOid: viewedHeadOid, adopted: false } };
+  let commitOid = viewedHeadOid;
+  let created = await gw.call({ op: 'createPendingReview', pr, vars: { commitOid } });
+  if (!created.ok && created.error.code === 'head_moved' && isCurrent()) {
+    const now = await gw.call({ op: 'getPullRequest', pr, vars: {} });
+    if (now.ok && now.data.headOid.toLowerCase() !== viewedHeadOid.toLowerCase() && isCurrent()) {
+      commitOid = now.data.headOid;
+      created = await gw.call({ op: 'createPendingReview', pr, vars: { commitOid } });
+    }
+  }
+  if (created.ok) {
+    const data = { reviewId: created.data.reviewId, commitOid, adopted: false };
+    return { ok: true, data: commitOid === viewedHeadOid ? data : { ...data, newer: true } };
+  }
   if (created.error.code !== 'conflict' || !isCurrent()) return created;
 
   const again = await gw.call({ op: 'getPendingReview', pr, vars: {} });

@@ -2,6 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import type { Gateway, OpData, OpVars, PrFile, PrRef } from '../../shared/gateway/types';
 import { EXTERNAL_REL } from '../doc/links';
 import { visibleControls } from '../doc/url';
+import type { UserKey } from '../storage/prefs';
+import { keepText, readKept, type KeptScope } from './kept-text';
 import { canSubmit, unreviewedFiles, type FileOutcome } from './submit-rules';
 
 type ReviewEvent = OpVars['submitReview']['event'];
@@ -24,6 +26,8 @@ export type SubmitReviewProps = {
   reviewId: string | null;
   forget(): void;
   refreshThreads(): void;
+  /** F-15: whose summary is kept in this tab until it is submitted. */
+  userKey?: UserKey | null;
 };
 
 const SUMMARY_LIMIT = 65_536;
@@ -86,7 +90,20 @@ export function SubmitReview(p: SubmitReviewProps) {
   const focusSeen = useRef(false);
   const inFlight = useRef(false);
   const [open, setOpen] = useState(false);
-  const [summary, setSummary] = useState('');
+  // F-15: the summary is kept in this tab per user and pull request, so a reload or "Show the latest version" keeps it.
+  const keptScope = useMemo<KeptScope | null>(() => p.userKey ? { userKey: p.userKey, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } } : null,
+    [p.userKey, pr.owner, pr.repo, pr.number]);
+  const keptSummary = () => (keptScope ? readKept(keptScope, 'summary')?.text : undefined) ?? '';
+  const [summary, setSummary] = useState(keptSummary);
+  const [summaryOf, setSummaryOf] = useState(keptScope);
+  if (summaryOf !== keptScope) {
+    setSummaryOf(keptScope);
+    setSummary(keptSummary());
+  }
+  function changeSummary(text: string) {
+    setSummary(text);
+    if (keptScope) keepText(keptScope, 'summary', 'typing', { text });
+  }
   const [chosen, setChosen] = useState<ReviewEvent>('COMMENT');
   // The acknowledgement holds for exactly the list it was ticked against (head, unreviewed paths, completeness).
   const [acknowledgedKey, setAcknowledgedKey] = useState<string | null>(null);
@@ -137,7 +154,7 @@ export function SubmitReview(p: SubmitReviewProps) {
   function finish(message: string) {
     p.refreshThreads();
     p.forget();
-    setSummary('');
+    changeSummary('');
     setChosen('COMMENT');
     setAcknowledgedKey(null);
     setMoved(null);
@@ -297,7 +314,7 @@ export function SubmitReview(p: SubmitReviewProps) {
       </div>}
       <label htmlFor={summaryId}>Summary</label>
       <textarea id={summaryId} ref={summaryField} value={summary} maxLength={SUMMARY_LIMIT} readOnly={busy !== null}
-        onChange={(e) => { setSummary(e.currentTarget.value); }} />
+        onChange={(e) => { changeSummary(e.currentTarget.value); }} />
       {showAck && <div data-role="acknowledgement">
         <label>
           <input type="checkbox" checked={acknowledged} disabled={busy !== null}

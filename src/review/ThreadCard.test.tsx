@@ -412,6 +412,54 @@ test('finishing a cancelled reply still refreshes without closing a newly opened
   expect(field().value).toBe('Second reply');
 });
 
+test('F-15: a reply being written survives a reload, without taking focus, and is dropped once sent', async () => {
+  sessionStorage.clear();
+  const p = placement('first', [comment(0)]);
+  p.thread.viewerCanReply = true;
+  const { actions, calls } = commentActions(false);
+  const withKeep = { ...actions, keep: { userKey: 'gh:1', pr: actions.pr } };
+  showActions(p, withKeep);
+  await clickAction('Reply');
+  enter('A reply in progress');
+  act(() => root.unmount());
+  root = createRoot(host);
+  showActions(p, withKeep);
+  expect(field().value).toBe('A reply in progress');
+  expect(document.activeElement).not.toBe(field());
+  await clickAction('Reply', composer());
+  expect(calls.at(-1)).toMatchObject({ op: 'replyToThread', vars: { threadId: 'first', body: 'A reply in progress' } });
+  expect(composer()).toBeNull();
+  expect(sessionStorage.length).toBe(0);
+  act(() => root.unmount());
+  root = createRoot(host);
+  showActions(p, withKeep);
+  expect(composer()).toBeNull();
+});
+
+test('F-15: a draft edit survives a reload, and one that was being sent warns that it may be saved', async () => {
+  sessionStorage.clear();
+  const p = placement('first', [comment(0, { state: 'PENDING', body: 'Draft' })]);
+  p.thread.viewerCanReply = true;
+  const { actions, calls } = commentActions(true);
+  const withKeep = { ...actions, keep: { userKey: 'gh:1', pr: actions.pr } };
+  sessionStorage.setItem('rmd:kept:gh:1|acme/docs#1|reply:first', JSON.stringify({ text: 'Sent?', sending: true }));
+  showActions(p, withKeep);
+  const forms = () => [...host.querySelectorAll('form')];
+  expect(forms()).toHaveLength(1);
+  expect(forms()[0].textContent).toContain('Review-MD may have saved this comment before the page reloaded. Check the comments before you add it again.');
+  await clickAction('Cancel', forms()[0]);
+  expect(sessionStorage.length).toBe(0);
+  await clickAction('Edit');
+  enter('Better words');
+  act(() => root.unmount());
+  root = createRoot(host);
+  showActions(p, withKeep);
+  expect(field().value).toBe('Better words');
+  await clickAction('Save');
+  expect(calls.at(-1)).toEqual({ op: 'updateDraft', pr: actions.pr, vars: { commentId: 'c0', body: 'Better words' } });
+  expect(sessionStorage.length).toBe(0);
+});
+
 test('F-41: cancelling a reply or an edit while it waits to be sent stops that write', async () => {
   const p = placement('first', [comment(0, { state: 'PENDING', body: 'Draft' })]);
   p.thread.viewerCanReply = true;

@@ -6,6 +6,7 @@ import { imagePlaceholderText } from '../doc/renderer/nodes/image';
 import { sanitizeHtml } from '../doc/sanitize';
 import { Composer } from './Composer';
 import { editableText } from './drafts';
+import { keepText, MAY_HAVE_SAVED_NOTE, useKeptRestore, type Kept, type KeptScope } from './kept-text';
 import type { Placement, ReviewComment } from './threads';
 
 const associations = new Map([
@@ -38,6 +39,8 @@ export type CommentActions = {
   hasPending: boolean;
   searchMentionable(query: string): Promise<string[] | null>;
   refreshThreads(): void;
+  /** F-15: where replies and draft edits being written are kept, so they survive a reload. */
+  keep?: KeptScope;
 };
 
 const COMMENT_LIMIT = 65_536;
@@ -56,7 +59,10 @@ function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusH
   comment: ReviewComment; thread: Placement['thread']; actions: CommentActions; setConflict(conflict: boolean): void;
   keepEdit(text: string): void; focusHeader(): void; onDeleted(): void;
 }) {
-  const [editing, setEditing] = useState<symbol | null>(null);
+  // `restored`: the edit's text kept from before a reload (F-15).
+  const [editing, setEditing] = useState<{ restored?: Kept } | null>(null);
+  const editSlot = `edit:${comment.id}`;
+  useKeptRestore(actions.keep, editSlot, (kept) => setEditing((current) => current ?? { restored: kept }));
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -104,7 +110,9 @@ function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusH
     const visibleQuote = thread.subjectType === 'FILE';
     const initialText = editableText(comment.body, meta, visibleQuote);
     const encode = (text: string) => meta && initialText !== comment.body ? encodeAnchorComment(text, meta, { visibleQuote }) : text;
-    editor = <Composer kind="edit" initialText={initialText} hasPending={actions.hasPending} participants={actions.participants}
+    const { keep: scope } = actions;
+    editor = <Composer kind="edit" initialText={editing.restored?.text ?? initialText} focusOnOpen={!editing.restored}
+      keep={scope && ((text, state) => keepText(scope, editSlot, state, { text }))} hasPending={actions.hasPending} participants={actions.participants}
       searchMentionable={actions.searchMentionable} tooLong={(text) => {
         try { return encode(text).length > COMMENT_LIMIT; } catch { return true; }
       }} submit={async (text, signal) => {
@@ -125,7 +133,7 @@ function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusH
     {!comment.bodyOmitted && <button type="button" aria-expanded={editing !== null} disabled={confirming} onClick={(event) => {
       event.currentTarget.focus();
       setConflict(false);
-      setEditing(Symbol());
+      setEditing({});
     }}>Edit</button>}
     <button type="button" aria-expanded={confirming} disabled={editing !== null} ref={remove} onClick={() => {
       setConflict(false);
@@ -144,7 +152,9 @@ function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusH
   </div>;
 }
 
-function ReplyComposer({ actions, threadId, close, focusHeader }: { actions: CommentActions; threadId: string; close(): void; focusHeader(): void }) {
+function ReplyComposer({ actions, threadId, restored, close, focusHeader }: {
+  actions: CommentActions; threadId: string; restored: Kept | null; close(): void; focusHeader(): void;
+}) {
   const { gateway, pr } = actions;
   const { owner, repo, number } = pr;
   const [checked, setChecked] = useState<boolean | null>(null);
@@ -160,7 +170,10 @@ function ReplyComposer({ actions, threadId, close, focusHeader }: { actions: Com
     return () => { opening.active = false; };
   }, [gateway, owner, repo, number]);
 
+  const { keep: scope } = actions;
   return <Composer kind="reply" hasPending={hasPending} participants={actions.participants}
+    initialText={restored?.text} focusOnOpen={!restored} note={restored?.sending ? MAY_HAVE_SAVED_NOTE : undefined}
+    keep={scope && ((text, state) => keepText(scope, `reply:${threadId}`, state, { text }))}
     searchMentionable={actions.searchMentionable} tooLong={(text) => text.length > COMMENT_LIMIT} submit={async (body, signal) => {
       const opened = session.current;
       if (!opened?.active) return { ok: false, message: '' };
@@ -273,7 +286,9 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
   const earlier = Math.max(0, comments.length - 4);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [replying, setReplying] = useState(false);
+  // `true` when opened here; the kept text when restored after a reload (F-15).
+  const [replying, setReplying] = useState<boolean | Kept>(false);
+  useKeptRestore(actions?.keep, `reply:${id}`, (kept) => setReplying((current) => current === false ? kept : current));
   const [draftConflict, setDraftConflict] = useState(false);
   const card = useRef<HTMLElement>(null);
   const header = useRef<HTMLButtonElement>(null);
@@ -322,11 +337,12 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
       {(draftConflict || unsavedEdits) && <p role="alert">{DRAFT_SENT_MESSAGE}</p>}
       {unsavedEdits?.map((edit) => <UnsavedEditField key={edit.id} text={edit.text} onDismiss={() => onDismissEdit(id, edit.id)} />)}
       {ready && actions && placement.thread.viewerCanReply && <>
-        <button type="button" className="rmd-thread-earlier" aria-expanded={replying} onClick={(event) => {
+        <button type="button" className="rmd-thread-earlier" aria-expanded={replying !== false} onClick={(event) => {
           event.currentTarget.focus();
           setReplying(true);
         }}>Reply</button>
-        {replying && <ReplyComposer actions={actions} threadId={id} close={() => setReplying(false)} focusHeader={focusHeader} />}
+        {replying !== false && <ReplyComposer actions={actions} threadId={id} restored={replying === true ? null : replying}
+          close={() => setReplying(false)} focusHeader={focusHeader} />}
       </>}
       {ready && actions && <ResolveControl actions={actions} thread={placement.thread} onResolved={() => {
         // Show resolved off hides the card: the Margin then moves focus on, as after a deleted draft.

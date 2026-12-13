@@ -141,9 +141,35 @@ describe('ensurePendingReview', () => {
     expect(a.calls).toHaveLength(3);
     const b = gateway({ getPendingReview: () => err('unauthorized') });
     expect((await ensurePendingReview(b.gw, PR, HEAD)).ok).toBe(false);
-    const c = gateway({ getPendingReview: () => ok<'getPendingReview'>(null), createPendingReview: () => err('head_moved') });
-    expect(await ensurePendingReview(c.gw, PR, HEAD)).toEqual({ ok: false, error: { code: 'head_moved', message: 'x' } });
-    expect(c.calls).toHaveLength(2);
+  });
+
+  const NEWER = 'b'.repeat(40);
+  const info = (headOid: string) => ok<'getPullRequest'>({ headOid } as OpData['getPullRequest']);
+
+  test('F-15: when the pull request moved on, the review starts on its current head and says so', async () => {
+    const { gw, calls } = gateway({
+      getPendingReview: () => ok<'getPendingReview'>(null),
+      createPendingReview: (r) => r.vars.commitOid === HEAD ? err('head_moved') : ok<'createPendingReview'>({ reviewId: 'R3' }),
+      getPullRequest: () => info(NEWER),
+    });
+    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R3', commitOid: NEWER, adopted: false, newer: true } });
+    expect(calls.map((c) => c.op)).toEqual(['getPendingReview', 'createPendingReview', 'getPullRequest', 'createPendingReview']);
+    expect((calls[3] as OpRequest<'createPendingReview'>).vars).toEqual({ commitOid: NEWER });
+  });
+
+  test('F-15: head_moved is returned when the head did not change, the read fails, the scope ended, or it moved again', async () => {
+    const same = gateway({ getPendingReview: () => ok<'getPendingReview'>(null), createPendingReview: () => err('head_moved'), getPullRequest: () => info(HEAD) });
+    expect(await ensurePendingReview(same.gw, PR, HEAD)).toEqual(err('head_moved'));
+    expect(same.calls).toHaveLength(3);
+    const unread = gateway({ getPendingReview: () => ok<'getPendingReview'>(null), createPendingReview: () => err('head_moved'), getPullRequest: () => err('upstream') });
+    expect(await ensurePendingReview(unread.gw, PR, HEAD)).toEqual(err('head_moved'));
+    let current = true;
+    const ended = gateway({ getPendingReview: () => ok<'getPendingReview'>(null), createPendingReview: () => { current = false; return err('head_moved'); } });
+    expect(await ensurePendingReview(ended.gw, PR, HEAD, () => current)).toEqual(err('head_moved'));
+    expect(ended.calls).toHaveLength(2);
+    const twice = gateway({ getPendingReview: () => ok<'getPendingReview'>(null), createPendingReview: () => err('head_moved'), getPullRequest: () => info(NEWER) });
+    expect(await ensurePendingReview(twice.gw, PR, HEAD)).toEqual(err('head_moved'));
+    expect(twice.calls.map((c) => c.op)).toEqual(['getPendingReview', 'createPendingReview', 'getPullRequest', 'createPendingReview']);
   });
 });
 

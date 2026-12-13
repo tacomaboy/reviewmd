@@ -118,6 +118,59 @@ test.each(['Cancel', 'Escape'])('F-41: %s while saving stops a write that has no
   expect(onDone).not.toHaveBeenCalled();
 });
 
+test('F-15: reports its text while typing, sending, after a failure, and when done or cancelled', async () => {
+  const keep = vi.fn();
+  const outcomes: SubmitOutcome[] = [{ ok: false, message: 'GitHub is unavailable.' }, { ok: true }];
+  const submit = vi.fn(async () => outcomes.shift()!);
+  render({ submit, keep });
+  type('Keep');
+  type('Keep me');
+  await click('Add to review');
+  await click('Add to review');
+  expect(keep.mock.calls).toEqual([['Keep', 'typing'], ['Keep me', 'typing'], ['Keep me', 'sending'], ['Keep me', 'typing'],
+    ['Keep me', 'sending'], ['Keep me', 'done']]);
+  keep.mockClear();
+  act(() => root.unmount());
+  root = createRoot(host);
+  render({ keep, submit: vi.fn(() => new Promise<SubmitOutcome>(() => {})) });
+  type('Never mind');
+  await click('Add to review');
+  await click('Cancel');
+  expect(keep.mock.calls).toEqual([['Never mind', 'typing'], ['Never mind', 'sending'], ['Never mind', 'done']]);
+});
+
+test('F-15: a failure after the composer closed for a reload still keeps the text; one after Cancel does not', async () => {
+  const keep = vi.fn();
+  let finish!: (outcome: SubmitOutcome) => void;
+  render({ keep, submit: vi.fn(() => new Promise<SubmitOutcome>((resolve) => { finish = resolve; })) });
+  type('Mid-flight');
+  await click('Add to review');
+  act(() => root.unmount());
+  await act(async () => { finish({ ok: false, message: 'GitHub is unavailable.' }); });
+  expect(keep.mock.calls.at(-1)).toEqual(['Mid-flight', 'typing']);
+  root = createRoot(host);
+  keep.mockClear();
+  render({ keep, submit: vi.fn(() => new Promise<SubmitOutcome>((resolve) => { finish = resolve; })) });
+  type('Gone');
+  await click('Add to review');
+  await click('Cancel');
+  await act(async () => { finish({ ok: false, message: 'Cancelled before it was sent.' }); });
+  expect(keep.mock.calls.at(-1)).toEqual(['Gone', 'done']);
+});
+
+test('F-15: a restored composer shows its text without taking focus', () => {
+  const opener = document.createElement('button');
+  host.before(opener);
+  opener.focus();
+  try {
+    render({ initialText: 'Restored words', focusOnOpen: false });
+    expect(field().value).toBe('Restored words');
+    expect(document.activeElement).toBe(opener);
+  } finally {
+    opener.remove();
+  }
+});
+
 test('shows the length error and blocks both the submit button and shortcut', async () => {
   const { submit } = render({ tooLong: (text) => text.length > 4 });
   type('Too long');
