@@ -3,6 +3,7 @@ import type { Gateway, GatewayError, PrRef } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
 import { hashForPr } from '../routes';
 import type { DocumentViewProps } from '../doc/DocumentView';
+import { usePendingReview } from '../review/use-pending-review';
 import type { UserKey } from '../storage/prefs';
 import { FileList } from './FileList';
 import { InstallBanner, InstallLinks } from './InstallBanner';
@@ -152,15 +153,19 @@ function LazyDocumentView(props: DocumentViewProps) {
   );
 }
 
-function OpenFile({ gateway, pr, file, data, userKey }: { gateway: Gateway; pr: PrRef; file: string; data: PrData; userKey?: UserKey | null }) {
-  const ok = markdownFiles(data.files).openable.some((f) => f.path === file);
+function OpenFile({ gateway, pr, file, data, userKey, commenting }: {
+  gateway: Gateway; pr: PrRef; file: string; data: PrData; userKey?: UserKey | null;
+  commenting?: Omit<NonNullable<DocumentViewProps['commenting']>, 'blobSha' | 'patch'>;
+}) {
+  const opened = markdownFiles(data.files).openable.find((f) => f.path === file);
   return (
     <section data-role="open-file">
-      {ok ? (
+      {opened ? (
         <>
           <h2>{file}</h2>
           {/* ci-lazy-e2e #2: keyed by file, so a failure panel never outlives a switch to another file. */}
-          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} threads={data.threads} userKey={userKey} />
+          <LazyDocumentView key={`${data.info.headOid}:${file}`} gateway={gateway} pr={pr} headOid={data.info.headOid} path={file} threads={data.threads} userKey={userKey}
+            commenting={commenting && { ...commenting, blobSha: opened.blobSha, patch: opened.patch }} />
         </>
       ) : (
         <p>{file} isn't one of this pull request's Markdown files.</p>
@@ -175,7 +180,8 @@ export function PrPage(p: PrPageProps) {
   // Only what changes who can read the PR reloads it: the keys locking or unlocking, or a key for this owner coming or going.
   const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
   const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}`;
-  const { load, reload } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker');
+  const { load, reload, refreshThreads } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker');
+  const { reviewId, add } = usePendingReview(gateway, pr, load.status === 'ready' ? load.data.info.headOid : undefined, p.userKey);
   // While the load is in error, ANY vault event may be the fix (a replaced key for the same owner), so it reloads once per event.
   // While loaded, ordinary events do not reload: only the quiet key above (locking, or a key for this owner coming or going) does, and the hook handles that itself.
   const seenVault = useRef(p.vault);
@@ -219,7 +225,10 @@ export function PrPage(p: PrPageProps) {
       {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
       <StateBanner reasons={states.reasons} />
       {p.file !== undefined ? (
-        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} />
+        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} commenting={states.canComment ? {
+          add, refreshThreads, participants: data.info.participants,
+          hasPending: reviewId !== null || (data.threads?.some((t) => t.comments.some((c) => c.state === 'PENDING')) ?? false),
+        } : undefined} />
       ) : (
         <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />
       )}

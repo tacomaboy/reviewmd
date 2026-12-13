@@ -40,6 +40,27 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 .rmd-hl { background: var(--notice-bg); cursor: pointer; }
 .rmd-hl-active { box-shadow: inset 0 -2px var(--notice-border); }
 .rmd-review-document [data-role='doc-body'] { position: relative; }
+.rmd-comment-choice, .rmd-comment-panel {
+  position: fixed;
+  z-index: 2;
+  top: clamp(0.5rem, var(--rmd-comment-top), calc(100% - 2.5rem));
+  left: clamp(0.5rem, var(--rmd-comment-left), calc(100% - 12rem));
+}
+.rmd-comment-panel {
+  width: min(24rem, calc(100% - 1rem));
+  top: clamp(0.5rem, var(--rmd-comment-top), max(0.5rem, calc(100% - 18rem)));
+  left: clamp(0.5rem, var(--rmd-comment-left), calc(100% - 24.5rem));
+  max-height: calc(100% - 1rem);
+  overflow: auto;
+  padding: 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.rmd-comment-choice[tabindex='-1'] { opacity: 0; pointer-events: none; }
+.rmd-composer textarea { display: block; width: 100%; min-height: 5rem; margin-block: 0.25rem; }
+.rmd-composer button + button, .rmd-draft-actions button + button { margin-inline-start: 0.25rem; }
+.rmd-draft-actions { margin-block: 0.25rem; }
 
 @media (max-width: 38rem) {
   .rmd-with-margin { grid-template-columns: minmax(0, 1fr); }

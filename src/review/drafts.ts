@@ -1,0 +1,90 @@
+import type { LineIndex } from '../../shared/diff/hunks';
+import type { Gateway, GatewayError, OpResult, OpVars, PrRef } from '../../shared/gateway/types';
+import { encodeAnchorComment } from '../../shared/metadata';
+import type { AnchorMeta, AnchorQuote } from '../../shared/metadata';
+
+export type PendingReviewResult =
+  | { ok: true; data: { reviewId: string; adopted: boolean } }
+  | { ok: false; error: GatewayError };
+
+/** Adopts the viewer's pending review, otherwise creates one on the viewed head. A `conflict` re-queries once. */
+export async function ensurePendingReview(gw: Gateway, pr: PrRef, viewedHeadOid: string): Promise<PendingReviewResult> {
+  const first = await gw.call({ op: 'getPendingReview', pr, vars: {} });
+  if (!first.ok) return first;
+  if (first.data) return { ok: true, data: { reviewId: first.data.reviewId, adopted: true } };
+
+  const created = await gw.call({ op: 'createPendingReview', pr, vars: { commitOid: viewedHeadOid } });
+  if (created.ok) return { ok: true, data: { reviewId: created.data.reviewId, adopted: false } };
+  if (created.error.code !== 'conflict') return created;
+
+  const again = await gw.call({ op: 'getPendingReview', pr, vars: {} });
+  if (!again.ok) return again;
+  if (again.data) return { ok: true, data: { reviewId: again.data.reviewId, adopted: true } };
+  return created;
+}
+
+export type CommentStart = {
+  path: string; blobSha: string; startLine: number; endLine: number; quote: AnchorQuote; body: string;
+  lineIndex: LineIndex; reviewId: string;
+};
+
+/** Shown when GitHub refuses a line comment (`invalid`). The composer keeps its text and offers `startFileComment`. */
+export const FILE_FALLBACK_PROMPT = "GitHub didn't accept this spot; posted as a file comment instead?";
+
+/** Shown, and nothing is sent, when the comment with Review-MD's anchor would not fit in one GitHub comment. */
+export const TOO_LONG_MESSAGE = 'This comment is too long for GitHub. Shorten it and try again.';
+
+type CommentPost = Pick<CommentStart, 'path' | 'blobSha' | 'startLine' | 'quote' | 'body'>;
+
+function encode(c: CommentPost, subjectType: 'LINE' | 'FILE'): string | null {
+  const meta: AnchorMeta = { v: 1, path: c.path, line: c.startLine, blobSha: c.blobSha, quote: c.quote };
+  try {
+    return encodeAnchorComment(c.body, meta, { visibleQuote: subjectType === 'FILE' });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the comment cannot be sent as a file comment, the longer of the two shapes since it repeats the quote.
+ * The composer checks this first, so `invalid` from `startComment` means GitHub refused the spot.
+ */
+export function commentTooLong(c: CommentPost): boolean {
+  return encode(c, 'FILE') === null;
+}
+
+function send(
+  gw: Gateway, pr: PrRef, c: CommentStart, subjectType: 'LINE' | 'FILE',
+): Promise<OpResult<'addDraftThread'>> {
+  const body = encode(c, subjectType);
+  if (body === null) return Promise.resolve({ ok: false, error: { code: 'invalid', message: TOO_LONG_MESSAGE } });
+  const vars: OpVars['addDraftThread'] = { reviewId: c.reviewId, path: c.path, body, subjectType };
+  if (subjectType === 'LINE') {
+    vars.line = c.endLine;
+    if (c.startLine < c.endLine) vars.startLine = c.startLine;
+  }
+  return gw.call({ op: 'addDraftThread', pr, vars });
+}
+
+/** A selection inside one hunk becomes a LINE thread; anything else becomes a FILE thread quoting the text. */
+export function startComment(gw: Gateway, pr: PrRef, c: CommentStart): Promise<OpResult<'addDraftThread'>> {
+  return send(gw, pr, c, c.lineIndex.sameHunk(c.startLine, c.endLine) ? 'LINE' : 'FILE');
+}
+
+/** The confirmed retry after a LINE thread came back `invalid`. */
+export function startFileComment(gw: Gateway, pr: PrRef, c: CommentStart): Promise<OpResult<'addDraftThread'>> {
+  return send(gw, pr, c, 'FILE');
+}
+
+export function replyHint(hasPending: boolean): string {
+  return hasPending ? 'Your reply will be sent with your review' : 'Replies post right away';
+}
+
+/** Unwraps a draft only when its anchor and optional visible quote are in the expected places. */
+export function editableText(body: string, meta: AnchorMeta | null, visibleQuote: boolean): string {
+  if (meta === null) return body;
+  const end = body.lastIndexOf('\n');
+  if (end < 0 || !/^<!-- reviewmd:anchor v1 [A-Za-z0-9_-]+ -->(?![\s\S])/.test(body.slice(end + 1))) return body;
+  const quote = visibleQuote ? meta.quote.exact.split('\n').map((line) => '> ' + line).join('\n') + '\n\n' : '';
+  return end >= quote.length && body.startsWith(quote) ? body.slice(quote.length, end) : body;
+}

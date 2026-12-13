@@ -45,7 +45,9 @@ export type SourceReview = { markers: RangeSet<GutterMarker>; decorations: Decor
  * text is exactly what the Worker measured, and it has syntax only if the Worker cleared that same text. With syntax,
  * the syntax tree is finished once, here, so scrolling never starts a parse again.
  */
-export function createSourceEditor(host: HTMLElement, source: GuardedSource, o: { theme: 'light' | 'dark'; review?: SourceReview | null }) {
+export function createSourceEditor(host: HTMLElement, source: GuardedSource, o: {
+  theme: 'light' | 'dark'; review?: SourceReview | null; onGutterClick?: (pos: number, event: MouseEvent) => boolean;
+}) {
   const shadow = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
   const mount = document.createElement('div');
   shadow.replaceChildren(mount);
@@ -54,7 +56,7 @@ export function createSourceEditor(host: HTMLElement, source: GuardedSource, o: 
   const initialReview = o.review ?? null;
   let review = initialReview;
   const state = sourceState(source.info, {
-    syntax, markers: initialReview?.markers,
+    syntax, markers: initialReview?.markers, onGutterClick: o.onGutterClick,
     extra: [themes.of(themeExtension(o.theme)), initialReview ? highlights.init(() => initialReview.decorations) : highlights, reviewTheme],
   });
   const view = new EditorView({ root: shadow, parent: mount, state });
@@ -71,7 +73,11 @@ export function createSourceEditor(host: HTMLElement, source: GuardedSource, o: 
 }
 
 export type SourceEditor = ReturnType<typeof createSourceEditor>;
-export type SourceViewProps = { source: GuardedSource; theme: 'light' | 'dark'; review?: SourceReview | null; hidden?: boolean; onEditor?: (editor: SourceEditor | null) => void };
+export type SourceViewProps = {
+  source: GuardedSource; theme: 'light' | 'dark'; review?: SourceReview | null; hidden?: boolean;
+  onEditor?: (editor: SourceEditor | null) => void;
+  onGutterClick?: (pos: number, event: MouseEvent) => boolean;
+};
 
 /**
  * Read-only CodeMirror 6 over the file's text. CodeMirror is mounted in a shadow root: there it adds its styles as a
@@ -80,7 +86,7 @@ export type SourceViewProps = { source: GuardedSource; theme: 'light' | 'dark'; 
  * puts it away with a class, not the hidden attribute); a theme change reconfigures one compartment and never rebuilds
  * it (R96).
  */
-export function SourceView({ source, theme, review, hidden, onEditor }: SourceViewProps) {
+export function SourceView({ source, theme, review, hidden, onEditor, onGutterClick }: SourceViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<SourceEditor | null>(null);
   const report = useRef(onEditor);
@@ -89,10 +95,15 @@ export function SourceView({ source, theme, review, hidden, onEditor }: SourceVi
   themeNow.current = theme;
   const reviewNow = useRef(review);
   reviewNow.current = review;
+  const gutterClick = useRef(onGutterClick);
+  gutterClick.current = onGutterClick;
   useEffect(() => {
     const el = host.current;
     if (!el) return;
-    const made = createSourceEditor(el, source, { theme: themeNow.current, review: reviewNow.current });
+    const made = createSourceEditor(el, source, {
+      theme: themeNow.current, review: reviewNow.current,
+      onGutterClick: (pos, event) => gutterClick.current?.(pos, event) ?? false,
+    });
     view.current = made;
     report.current?.(made);
     return () => { view.current = null; report.current?.(null); made.view.destroy(); };

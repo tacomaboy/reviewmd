@@ -3,7 +3,7 @@ import { EXTERNAL_REL } from '../doc/links';
 import { getPrefs, setPrefs, type UserKey } from '../storage/prefs';
 import { makeEarmark, threadLines } from './earmarks';
 import { layoutCards, orderByPosition } from './layout';
-import { ThreadCard, type CardBodies } from './ThreadCard';
+import { ThreadCard, type CardBodies, type CommentActions } from './ThreadCard';
 import type { Placement } from './threads';
 
 export function useShowResolved(userKey?: UserKey | null) {
@@ -110,6 +110,8 @@ type MarginProps = {
   onShowResolved(value: boolean): void;
   active: string | null;
   onActive(id: string): void;
+  focusThread?: string | null;
+  actions?: CommentActions;
   anchors?: ReadonlyMap<string, number>;
   geometry?: ReviewGeometry;
   onShowSource?: () => void;
@@ -123,14 +125,15 @@ function GroupEarmark({ kind, count }: { kind: 'file' | 'grey'; count: number })
   return <span ref={host} />;
 }
 
-function editing(event: KeyboardEvent): boolean {
+export function reviewShortcut(event: KeyboardEvent): boolean {
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return false;
   const target = event.composedPath().find((node) => node instanceof HTMLElement);
-  if (!(target instanceof HTMLElement)) return false;
+  if (!(target instanceof HTMLElement)) return true;
   const editable = target.closest('[contenteditable]')?.getAttribute('contenteditable');
-  return !!target.closest('input, textarea, select') || target.isContentEditable || (editable != null && editable !== 'false');
+  return !target.closest('input, textarea, select') && !target.isContentEditable && (editable == null || editable === 'false');
 }
 
-export function Margin({ placements, prUrl, showResolved, onShowResolved, active, onActive, anchors, geometry, onShowSource, toolbar, children }: MarginProps) {
+export function Margin({ placements, prUrl, showResolved, onShowResolved, active, onActive, focusThread, actions, anchors, geometry, onShowSource, toolbar, children }: MarginProps) {
   const bodyQueue = useMemo(cardBodies, []);
   const margin = useRef<HTMLElement>(null);
   const groups = useRef<HTMLDivElement>(null);
@@ -233,6 +236,13 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     else if (!fromCard) button.scrollIntoView({ block: 'nearest' });
   }, [anchors, geometry, onActive, ordered]);
   const selectCard = useCallback((id: string) => select(id, true), [select]);
+  const focused = useRef<string | null>(null);
+  useEffect(() => {
+    if (focusThread && focusThread !== focused.current && buttons.current.has(focusThread)) {
+      focused.current = focusThread;
+      select(focusThread);
+    }
+  }, [focusThread, select]);
   const current = ordered.cards.findIndex((p) => p.thread.id === active);
   const move = useCallback((step: number) => {
     const next = ordered.cards[current < 0 && step < 0 ? ordered.cards.length - 1 : current + step];
@@ -241,7 +251,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
   useEffect(() => {
     if (!ordered.cards.length) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || editing(event)) return;
+      if (!reviewShortcut(event)) return;
       if (event.key === 'n' || event.key === 'p') {
         event.preventDefault();
         move(event.key === 'n' ? 1 : -1);
@@ -282,17 +292,17 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
         {(ordered.outdated.length > 0 || ordered.unplaced.length > 0) && <div ref={groups}>
           {ordered.outdated.length > 0 && <div className="rmd-margin-group">
             <h3><GroupEarmark kind="grey" count={outdatedCount} /> Outdated</h3>
-            {ordered.outdated.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
+            {ordered.outdated.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} />)}
           </div>}
           {ordered.unplaced.length > 0 && <section className="rmd-margin-group" aria-labelledby={unplacedHeading}>
             <h3 id={unplacedHeading}>Comments on lines this view can't show</h3>
             {onShowSource && <button type="button" className="rmd-margin-source" onClick={onShowSource}>Show the source</button>}
             {ordered.unplaced.map(({ placement: p, start, end }) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
-              lineLabel={start === end ? `Line ${start}` : `Lines ${start}–${end}`} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
+              lineLabel={start === end ? `Line ${start}` : `Lines ${start}–${end}`} bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} />)}
           </section>}
         </div>}
         {ordered.positioned.length > 0 && <div className="rmd-card-stack" ref={stack}>
-          {ordered.positioned.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
+          {ordered.positioned.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} />)}
         </div>}
       </aside>}
     </div>

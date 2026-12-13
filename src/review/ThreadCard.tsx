@@ -1,8 +1,11 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import type { Comment } from '../../shared/gateway/types';
+import { Fragment, memo, useCallback, useEffect, useRef, useState } from 'react';
+import type { Comment, Gateway, PrRef } from '../../shared/gateway/types';
+import { encodeAnchorComment, parseReviewMdMeta } from '../../shared/metadata';
 import { EXTERNAL_REL } from '../doc/links';
 import { imagePlaceholderText } from '../doc/renderer/nodes/image';
 import { sanitizeHtml } from '../doc/sanitize';
+import { Composer } from './Composer';
+import { editableText } from './drafts';
 import type { Placement, ReviewComment } from './threads';
 
 const associations = new Map([
@@ -28,6 +31,92 @@ export type CardBodies = {
   enqueue(card: HTMLElement, draw: () => void): () => void;
 };
 
+export type CommentActions = {
+  gateway: Gateway;
+  pr: PrRef;
+  participants: string[];
+  hasPending: boolean;
+  searchMentionable(query: string): Promise<string[] | null>;
+  refreshThreads(): void;
+};
+
+const COMMENT_LIMIT = 65_536;
+
+function DraftControls({ comment, thread, actions }: { comment: ReviewComment; thread: Placement['thread']; actions: CommentActions }) {
+  const [editing, setEditing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const remove = useRef<HTMLButtonElement>(null);
+  const keep = useRef<HTMLButtonElement>(null);
+  const inFlight = useRef(false);
+  useEffect(() => { if (confirming) keep.current?.focus(); }, [confirming]);
+
+  function closeConfirm() {
+    setConfirming(false);
+    remove.current?.focus();
+  }
+
+  async function deleteComment() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setDeleting(true);
+    setError(null);
+    try {
+      const result = await actions.gateway.call({ op: 'deleteDraft', pr: actions.pr, vars: { commentId: comment.id } });
+      if (result.ok) {
+        actions.refreshThreads();
+        closeConfirm();
+      } else {
+        setError(result.error.message);
+      }
+    } catch {
+      setError('Could not delete this draft. Try again.');
+    } finally {
+      inFlight.current = false;
+      setDeleting(false);
+    }
+  }
+
+  let editor;
+  if (editing) {
+    const parsed = thread.comments[0] === comment ? parseReviewMdMeta(comment.body, thread.path) : null;
+    const meta = parsed?.kind === 'anchor' ? parsed.meta : null;
+    const visibleQuote = thread.subjectType === 'FILE';
+    const initialText = editableText(comment.body, meta, visibleQuote);
+    const encode = (text: string) => meta && initialText !== comment.body ? encodeAnchorComment(text, meta, { visibleQuote }) : text;
+    editor = <Composer kind="edit" initialText={initialText} hasPending={actions.hasPending} participants={actions.participants}
+      searchMentionable={actions.searchMentionable} tooLong={(text) => {
+        try { return encode(text).length > COMMENT_LIMIT; } catch { return true; }
+      }} submit={async (text) => {
+        const result = await actions.gateway.call({ op: 'updateDraft', pr: actions.pr, vars: { commentId: comment.id, body: encode(text) } });
+        if (!result.ok) return { ok: false, message: result.error.message };
+        actions.refreshThreads();
+        return { ok: true };
+      }} onCancel={() => setEditing(false)} onDone={() => setEditing(false)} />;
+  }
+
+  return <div className="rmd-draft-actions">
+    {!comment.bodyOmitted && <button type="button" aria-expanded={editing} disabled={confirming} onClick={(event) => {
+      event.currentTarget.focus();
+      setEditing(true);
+    }}>Edit</button>}
+    <button type="button" aria-expanded={confirming} disabled={editing} ref={remove} onClick={() => {
+      setError(null);
+      setConfirming(true);
+    }}>Delete</button>
+    {editor}
+    {confirming && <div onKeyDown={(event) => {
+      if (event.key === 'Escape' && !deleting) { event.stopPropagation(); closeConfirm(); }
+    }}>
+      <p>Delete this draft?</p>
+      <button type="button" disabled={deleting} onClick={() => void deleteComment()}>{deleting ? 'Saving…' : 'Delete'}</button>
+      <button type="button" disabled={deleting} ref={keep} onClick={closeConfirm}>Keep</button>
+      {error && <p role="alert">{error}</p>}
+    </div>}
+  </div>;
+}
+
 function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; first?: boolean }) {
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -50,19 +139,21 @@ function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prU
   </>;
 }
 
-export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, lineLabel, bodies, onSelect }: {
+export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, lineLabel, bodies, onSelect, actions }: {
   placement: Placement;
   prUrl: string;
   active?: boolean;
   lineLabel?: string;
   bodies?: CardBodies;
   onSelect: (id: string) => void;
+  actions?: CommentActions;
 }) {
   const { id, comments, isResolved } = placement.thread;
   const first = comments[0];
   const earlier = Math.max(0, comments.length - 4);
   const [ready, setReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [replying, setReplying] = useState(false);
   const card = useRef<HTMLElement>(null);
   const schedule = useCallback((draw: () => void) => {
     if (bodies && card.current) return bodies.enqueue(card.current, draw);
@@ -72,10 +163,11 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
     const el = card.current;
     if (el) return bodies?.observe(el, () => setReady(true));
   }, [bodies]);
+  const draft = (comment: ReviewComment) => actions && comment.state === 'PENDING' && <DraftControls comment={comment} thread={placement.thread} actions={actions} />;
 
   return (
     <article ref={card} className="rmd-thread" data-review-card={id} onClick={(event) => {
-      if (event.target instanceof Element && !event.target.closest('a, button')) onSelect(id);
+      if (event.target instanceof Element && !event.target.closest('a, button, form, .rmd-draft-actions')) onSelect(id);
     }}>
       <button type="button" className="rmd-thread-header" aria-current={active ? 'true' : undefined} onClick={() => onSelect(id)}>
         {first ? <Author comment={first} /> : 'Comment'}
@@ -85,12 +177,31 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
         {lineLabel && <span className="rmd-thread-state">{lineLabel}</span>}
       </button>
       {first && (ready ? <>
-        <Body key={first.id} comment={first} prUrl={prUrl} schedule={schedule} first />
+        <Fragment key={first.id}>
+          <Body comment={first} prUrl={prUrl} schedule={schedule} first />
+          {draft(first)}
+        </Fragment>
         {earlier > 0 && <button type="button" className="rmd-thread-earlier" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? 'Hide earlier replies' : `Show ${earlier} earlier ${earlier === 1 ? 'reply' : 'replies'}`}
         </button>}
-        {comments.slice(expanded ? 1 : earlier + 1).map((reply) => <div className="rmd-thread-reply" key={reply.id}><Body comment={reply} prUrl={prUrl} schedule={schedule} /></div>)}
+        {comments.slice(expanded ? 1 : earlier + 1).map((reply) => <div className="rmd-thread-reply" key={reply.id}>
+          <Body comment={reply} prUrl={prUrl} schedule={schedule} />
+          {draft(reply)}
+        </div>)}
       </> : <div className="rmd-comment-body">Loading comment…</div>)}
+      {ready && actions && placement.thread.viewerCanReply && <>
+        <button type="button" className="rmd-thread-earlier" aria-expanded={replying} onClick={(event) => {
+          event.currentTarget.focus();
+          setReplying(true);
+        }}>Reply</button>
+        {replying && <Composer kind="reply" hasPending={actions.hasPending} participants={actions.participants}
+          searchMentionable={actions.searchMentionable} tooLong={(text) => text.length > COMMENT_LIMIT} submit={async (body) => {
+            const result = await actions.gateway.call({ op: 'replyToThread', pr: actions.pr, vars: { threadId: id, body } });
+            if (!result.ok) return { ok: false, message: result.error.message };
+            actions.refreshThreads();
+            return { ok: true };
+          }} onCancel={() => setReplying(false)} onDone={() => setReplying(false)} />}
+      </>}
     </article>
   );
 });

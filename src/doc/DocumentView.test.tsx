@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef, Thread } from '../../shared/gateway/types';
+import { parseReviewMdMeta } from '../../shared/metadata';
 import { MermaidFrames } from '../mermaid/frame-manager';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
@@ -34,6 +35,200 @@ const okResult = (t: string, o: { sourceSyntax?: boolean; highlight?: HighlightP
   status: 'ok',
   doc: { text: t, doc: { type: 'doc', content: [] }, map: { coarse: true, blocks: [] }, weight: 1, highlight: o.highlight === undefined ? PLAN : o.highlight, html: [true] } as unknown as GuardedText,
   source: { info: sourceInput(t), syntax: o.sourceSyntax ?? true } as unknown as GuardedSource,
+});
+
+describe('document commenting', () => {
+  const path = 'docs/spec.md';
+  const blobSha = 'd'.repeat(40);
+  const patch = '@@ -1,3 +1,3 @@\n one\n-two\n+two\n three';
+  const invalid = { ok: false, error: { code: 'invalid', message: 'GitHub did not accept this comment.' } } as const;
+  const saved = { ok: true, data: { threadId: 'new-thread', commentId: 'new-comment' } } as const;
+  const button = (label: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === label);
+  const field = () => host.querySelector('textarea');
+  const click = (label: string) => act(async () => { button(label)!.click(); });
+  const post = async (body: string) => {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), body);
+      field()!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('Add to review');
+  };
+
+  async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean } = {}) {
+    const writes: OpRequest<'addDraftThread'>['vars'][] = [];
+    const responses = [...(options.responses ?? [])];
+    const refreshThreads = vi.fn();
+    const gateway: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+      if (req.op === 'getFileText') return fileOk(text) as OpResult<N>;
+      if (req.op === 'addDraftThread') {
+        writes.push((req as OpRequest<'addDraftThread'>).vars);
+        return (responses.shift() ?? saved) as OpResult<N>;
+      }
+      throw new Error(`Unexpected ${req.op}`);
+    } };
+    const commenting: DocumentViewProps['commenting'] = options.canComment === false ? undefined : {
+      blobSha, patch: options.patch === undefined ? patch : options.patch, hasPending: false,
+      participants: ['alice'], refreshThreads, add: (write) => write('review'),
+    };
+    const deps = { guard: guarded };
+    await show(gateway, deps, { commenting });
+    const reload = (threads: Thread[]) => show(gateway, deps, { commenting, threads });
+    return { writes, refreshThreads, reload };
+  }
+
+  async function select(start: Node, from: number, end: Node, to: number, shadow?: ShadowRoot) {
+    await act(async () => {
+      const range = document.createRange();
+      range.setStart(start, from);
+      range.setEnd(end, to);
+      if (shadow) {
+        Object.defineProperty(shadow, 'getSelection', { configurable: true, value: () => ({
+          rangeCount: 1, isCollapsed: false, getRangeAt: () => range,
+        }) });
+      } else {
+        document.getSelection()!.removeAllRanges();
+        document.getSelection()!.addRange(range);
+      }
+      document.dispatchEvent(new Event('selectionchange'));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+  }
+
+  test('Comment opens from a rendered selection, sends a LINE draft and focuses its card after refresh', async () => {
+    const { writes, refreshThreads, reload } = await open('one\n\ntwo');
+    const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    await select(two, 1, two, 3);
+    expect(button('Comment')).toBeDefined();
+    await click('Comment');
+    expect(document.activeElement).toBe(field());
+    await post('A line comment');
+    expect(writes).toEqual([expect.objectContaining({ reviewId: 'review', subjectType: 'LINE', line: 3 })]);
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { blobSha, line: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } });
+    expect(refreshThreads).toHaveBeenCalledOnce();
+    expect(field()).toBeNull();
+    await reload([lineThread(3, { id: saved.data.threadId })]);
+    expect(document.activeElement?.closest('[data-review-card]')?.getAttribute('data-review-card')).toBe(saved.data.threadId);
+  });
+
+  test('a rendered selection across blocks outside the patch becomes a FILE draft with the visible quote', async () => {
+    const { writes, refreshThreads } = await open('Intro **pick**\n\nLast line', { patch: null });
+    const start = host.querySelector('.ProseMirror strong')!.firstChild!;
+    const end = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    await select(start, 1, end, 4);
+    await click('Comment');
+    await post('A file comment');
+    expect(writes[0]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> ick\n> Last\n\nA file comment\n/) });
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { quote: { exact: 'ick\nLast', prefix: 'Intro p', suffix: ' line' } } });
+    expect(refreshThreads).toHaveBeenCalledOnce();
+  });
+
+  test('c ignores editable controls and modifiers, opens the selection, and Escape restores focus', async () => {
+    await open('one');
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    const input = document.createElement('input');
+    host.append(input);
+    const key = (target: EventTarget, mods: KeyboardEventInit = {}) => act(() => {
+      target.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true, ...mods }));
+    });
+    key(input);
+    key(document.body, { ctrlKey: true });
+    expect(field()).toBeNull();
+    const opener = button('Comment')!;
+    opener.focus();
+    key(opener);
+    expect(document.activeElement).toBe(field());
+    act(() => { field()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(field()).toBeNull();
+    expect(document.activeElement).toBe(opener);
+    input.remove();
+  });
+
+  test.each(['\n', '\r\n', 'mixed'] as const)('Source selection uses GitHub lines and original text for %j', async (eol) => {
+    const text = eol === 'mixed' ? 'one\rtwo\r\nthree\nfour' : ['one', 'two', 'three', 'four'].join(eol);
+    const { writes, refreshThreads } = await open(text);
+    await click('Source');
+    const shadow = host.querySelector('[data-role="source-view"]')!.shadowRoot!;
+    const lines = shadow.querySelectorAll('.cm-line');
+    await select(lines[1].firstChild!, 1, lines[2].firstChild!, 2, shadow);
+    await click('Comment');
+    await post('Source comment');
+    const startLine = eol === 'mixed' ? 1 : 2;
+    const line = eol === 'mixed' ? 2 : 3;
+    expect(writes).toEqual([expect.objectContaining({ subjectType: 'LINE', startLine, line })]);
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { line: startLine, quote: {
+      exact: `wo${eol === '\n' ? '\n' : '\r\n'}th`, prefix: eol === 'mixed' ? 'one\rt' : `one${eol}t`,
+    } } });
+    expect(refreshThreads).toHaveBeenCalledOnce();
+  });
+
+  test('the Source gutter opens a whole-line draft, capped without cutting a surrogate pair', async () => {
+    const { writes } = await open(`${'a'.repeat(999)}😀z\r\nsecond`);
+    await click('Source');
+    const shadow = host.querySelector('[data-role="source-view"]')!.shadowRoot!;
+    await act(async () => { shadow.querySelector('.cm-earmark-gutter')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true })); });
+    expect(field()).not.toBeNull();
+    await post('Whole line');
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { line: 1, quote: {
+      exact: 'a'.repeat(999), prefix: '', suffix: '😀z\r\nsecond',
+    } } });
+  });
+
+  test('a coarse rendered map offers Source view, without starting a draft', async () => {
+    const { writes } = await open('one\rtwo\n');
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    expect(button('Comment')).toBeUndefined();
+    await click('Comment in Source view');
+    expect(host.querySelector('[data-role="source-view"]')).not.toBeNull();
+    expect(field()).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
+
+  test('an oversized selection shows the limit and makes no write', async () => {
+    const { writes } = await open('a'.repeat(1001));
+    const node = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(node, 0, node, 1001);
+    await click('Comment');
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('Select up to 1,000 characters to comment on, or comment on the line from the margin.');
+    expect(button('Add to review')).toBeUndefined();
+    expect(writes).toHaveLength(0);
+  });
+
+  test.each([true, false])('FILE retry is offered only after an invalid LINE attempt (line=%s)', async (line) => {
+    const { writes, refreshThreads } = await open('one', { patch: line ? patch : null, responses: [invalid] });
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    await click('Comment');
+    await post('Keep this');
+    expect(field()?.value).toBe('Keep this');
+    expect(refreshThreads).not.toHaveBeenCalled();
+    expect(writes[0].subjectType).toBe(line ? 'LINE' : 'FILE');
+    if (line) {
+      await click('Post as a file comment');
+      expect(writes[1]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> one\n\nKeep this\n/) });
+      expect(writes[1]).not.toHaveProperty('line');
+      expect(refreshThreads).toHaveBeenCalledOnce();
+    } else {
+      expect(writes[0].body).toMatch(/^> one\n\nKeep this\n/);
+      expect(button('Post as a file comment')).toBeUndefined();
+      expect(host.textContent).toContain(invalid.error.message);
+    }
+  });
+
+  test('a read-only page has no selection button, c shortcut or Source gutter composer', async () => {
+    const { writes } = await open('one', { canComment: false });
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    expect(button('Comment')).toBeUndefined();
+    act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true })); });
+    expect(field()).toBeNull();
+    await click('Source');
+    const shadow = host.querySelector('[data-role="source-view"]')!.shadowRoot!;
+    await act(async () => { shadow.querySelector('.cm-earmark-gutter')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true })); });
+    expect(field()).toBeNull();
+    expect(writes).toHaveLength(0);
+  });
 });
 const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => okResult(t, o));
 const fileOk = (text: string): OpResult<'getFileText'> => ({ ok: true, data: { text, blobSha: 'c'.repeat(40), size: text.length } });

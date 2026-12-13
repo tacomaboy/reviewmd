@@ -6,7 +6,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { makeEarmark } from '../review/earmarks';
 import type { GuardedSource } from './parse-guard';
 import { analyzeSource } from './source';
-import { sourceDocument, sourceInput, sourceState } from './source-state';
+import { sourceDocument, sourceInput, sourceOffset, sourcePosition, sourceState } from './source-state';
 import { createSourceEditor } from './SourceView';
 
 /** The guard's Source input for `text` (tests stand in for the guard, so they may make one). */
@@ -119,5 +119,29 @@ describe('createSourceEditor', () => {
     const { view } = createSourceEditor(host, source('# a\n', false), { theme: 'dark' });
     expect(syntaxTree(view.state).length).toBe(0);
     view.destroy();
+  });
+});
+
+describe('Task 21: sourceOffset inverts sourcePosition', () => {
+  test.each([
+    ['LF', 'one\ntwo\n\nfour'],
+    ['CRLF', 'one\r\ntwo\r\n\r\nfour\r\n'],
+    ['mixed with bare CR', 'a\r\nb\rc\nd\r\n\r\re\r\n'],
+    ['mixed, CRLF at the start and end', '\r\nx\ny\r\n'],
+    ['CR only', 'a\rb\rc'],
+  ])('%s: every offset that is not the LF of a CRLF maps to a CodeMirror position and back', (_name, text) => {
+    const info = analyzeSource(text);
+    const toPos = sourcePosition(info);
+    const toOffset = sourceOffset(info);
+    const doc = sourceDocument(info);
+    for (let offset = 0; offset <= info.text.length; offset++) {
+      const insideCrlf = info.text[offset - 1] === '\r' && info.text[offset] === '\n';
+      if (insideCrlf) continue;
+      const pos = toPos(offset);
+      expect(pos, `offset ${offset}`).toBeLessThanOrEqual(doc.length);
+      expect(toOffset(pos), `offset ${offset}`).toBe(offset);
+    }
+    // and every CodeMirror position maps to an offset that maps back to it
+    for (let pos = 0; pos <= doc.length; pos++) expect(toPos(toOffset(pos)), `pos ${pos}`).toBe(pos);
   });
 });

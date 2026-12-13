@@ -241,10 +241,46 @@ const base = (o: Partial<FixturePr> & Pick<FixturePr, 'owner' | 'repo' | 'number
   author: 'writer-a', isPrivate: true, viewerPermission: 'WRITE', viewerCanEditFiles: true, threads: [], pendingReview: null, ...o,
 });
 
+export const COMMENT_PR = { owner: 'acme', repo: 'comment-docs', number: 1 };
+export const COMMENT_FILE = 'docs/spec.md';
+export const COMMENT_THREAD = 'PRRT_comment_docs';
+const COMMENTING = base({
+  ...COMMENT_PR, title: 'Update the review checklist',
+  files: [{
+    filename: COMMENT_FILE, status: 'modified', sha: '5'.repeat(40), additions: 1, deletions: 1,
+    content: [
+      '# Review spec',
+      '',
+      'The review starts with the published overview.',
+      '',
+      'Read the guide before reviewing.',
+      '',
+      'The checklist now has a second step.',
+      '',
+      'Check the remaining details before merging.',
+      '',
+    ].join('\n'),
+    patch: [
+      '@@ -4,6 +4,6 @@',
+      ' ',
+      ' Read the guide before reviewing.',
+      ' ',
+      '-The checklist has one step.',
+      '+The checklist now has a second step.',
+      ' ',
+      ' Check the remaining details before merging.',
+    ].join('\n'),
+  }],
+  threads: [thread(COMMENT_THREAD, COMMENT_FILE, {
+    line: 9, originalLine: 9, comments: [comment({ body: 'Could you clarify the remaining details?' })],
+  })],
+});
+
 /** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
     MAIN,
+    COMMENTING,
     base({ ...IMAGE_PR, title: 'Review image loading', files: [
       imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
       imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),

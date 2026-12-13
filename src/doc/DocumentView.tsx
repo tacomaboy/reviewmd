@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { buildLineIndex, parsePatch } from '../../shared/diff/hunks';
 import type { Gateway, PrRef } from '../../shared/gateway/types';
 import { MermaidFrames } from '../mermaid/frame-manager';
 import { drawRenderedReview, drawSourceHighlights, renderedReview, sourceReview } from '../review/earmarks';
 import { renderedTops } from '../review/geometry';
 import { Margin, useShowResolved, type ReviewGeometry } from '../review/Margin';
+import type { CommentActions } from '../review/ThreadCard';
 import { placeThreads, type ReviewThread } from '../review/threads';
+import type { AddToPendingReview } from '../review/use-pending-review';
 import type { UserKey } from '../storage/prefs';
 import './doc.css';
+import { DocumentComments, type CommentGutter } from './DocumentComments';
 import { MAX_AUTO_DIAGRAMS } from './guard-protocol';
 import { EXTERNAL_REL, githubFileUrl } from './links';
 import { guardParse, plainSource, type GuardedSource, type GuardedText } from './parse-guard';
@@ -21,6 +25,10 @@ export type DocumentViewProps = {
   headOid: string;
   path: string;
   threads: ReviewThread[] | null;
+  /** Provided when the page allows commenting. */
+  commenting?: Pick<CommentActions, 'participants' | 'hasPending' | 'refreshThreads'> & {
+    blobSha: string; patch: string | null; add: AddToPendingReview;
+  };
   userKey?: UserKey | null;
   /** Overrides the sandboxed diagram renderer in tests. */
   mermaid?: MermaidRenderer;
@@ -56,13 +64,14 @@ function useAppTheme(): 'light' | 'dark' {
 const scrollToText = (top: number) => window.scrollBy({ top: top - window.innerHeight / 3 });
 const NO_ANCHORS = new Map<string, number>();
 
-export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mermaid, deps }: DocumentViewProps) {
+export function DocumentView({ gateway, pr, headOid, path, threads, commenting, userKey, mermaid, deps }: DocumentViewProps) {
   const [phase, setPhase] = useState<Phase>({ s: 'loading' });
   const [attempt, setAttempt] = useState(0);
   const [mode, setMode] = useState<'rendered' | 'source'>('rendered');
   const [drawFailed, setDrawFailed] = useState(false);
   const [showResolved, setShowResolved] = useShowResolved(userKey);
   const [selected, setSelected] = useState<{ source: GuardedSource | null; id: string } | null>(null);
+  const [focusThread, setFocusThread] = useState<string | null>(null);
   const [rendered, setRendered] = useState<{ guarded: GuardedText; editor: ReviewEditor; isLive: () => boolean } | null>(null);
   const [sourceEditor, setSourceEditor] = useState<SourceEditor | null>(null);
   const theme = useAppTheme();
@@ -184,10 +193,31 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
     };
   }, [showingSource, cm, editor, renderedMarks, rendered]);
   const showSource = useCallback(() => setMode('source'), []);
+  const { participants, hasPending, refreshThreads, patch } = commenting ?? {};
+  const actions = useMemo<CommentActions | undefined>(() => {
+    if (!participants || hasPending === undefined || !refreshThreads) return;
+    const ref = { owner: pr.owner, repo: pr.repo, number: pr.number };
+    return {
+      gateway, pr: ref, participants, hasPending, refreshThreads,
+      async searchMentionable(query) {
+        const result = await gateway.call({ op: 'searchMentionable', pr: ref, vars: { query } });
+        return result.ok ? result.data.users.map(({ login }) => login) : null;
+      },
+    };
+  }, [gateway, pr.owner, pr.repo, pr.number, participants, hasPending, refreshThreads]);
+  const lineIndex = useMemo(() => buildLineIndex(patch == null ? null : parsePatch(patch)), [patch, path, headOid]);
+  const gutter = useRef<CommentGutter>(null);
+  const clickGutter = (pos: number, event: MouseEvent) => gutter.current?.click(pos, event) ?? false;
   const margin = (content: ReactNode, toolbar?: ReactNode) => (
     <Margin placements={placements} prUrl={prUrl} showResolved={showResolved} onShowResolved={setShowResolved}
-      active={active} onActive={select} anchors={showingSource ? sourceMarks?.anchors : renderedMarks?.anchors ?? (drawFailed ? NO_ANCHORS : undefined)}
-      geometry={geometry} onShowSource={showingSource ? undefined : showSource} toolbar={toolbar}>{content}</Margin>
+      active={active} onActive={select} focusThread={focusThread} actions={actions}
+      anchors={showingSource ? sourceMarks?.anchors : renderedMarks?.anchors ?? (drawFailed ? NO_ANCHORS : undefined)}
+      geometry={geometry} onShowSource={showingSource ? undefined : showSource} toolbar={toolbar}>
+      {content}
+      {commenting && actions && <DocumentComments key={`${headOid}:${path}:${attempt}`} editor={showingSource ? null : editor}
+        source={showingSource ? cm : null} actions={actions} path={path} blobSha={commenting.blobSha} lineIndex={lineIndex}
+        add={commenting.add} onAdded={setFocusThread} onShowSource={showSource} gutter={gutter} />}
+    </Margin>
   );
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
@@ -221,7 +251,8 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
             <a href={gitHubUrl} target="_blank" rel={EXTERNAL_REL}>Open it on GitHub</a>
           </p>
         </div>
-        {shownNoticeSource !== null ? <div className="doc" data-theme={theme}>{margin(<SourceView source={shownNoticeSource} theme={theme} review={review} onEditor={setSourceEditor} />)}</div> : null}
+        {shownNoticeSource !== null ? <div className="doc" data-theme={theme}>{margin(<SourceView source={shownNoticeSource} theme={theme}
+          review={review} onEditor={setSourceEditor} onGutterClick={clickGutter} />)}</div> : null}
       </>
     );
   }
@@ -230,7 +261,8 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
       {margin(<>
         {drawFailed ? <p role="alert">Review-MD couldn't draw this document. <button type="button" onClick={showSource}>Show the source</button></p> : null}
         <div data-role="doc-body" ref={body} {...putAway(mode !== 'rendered')} />
-        {mountedSource !== null ? <SourceView source={mountedSource} theme={theme} review={review} hidden={mode !== 'source'} onEditor={setSourceEditor} /> : null}
+        {mountedSource !== null ? <SourceView source={mountedSource} theme={theme} review={review} hidden={mode !== 'source'}
+          onEditor={setSourceEditor} onGutterClick={clickGutter} /> : null}
       </>, <div className="doc-toolbar" role="group" aria-label="How to show this file">
         <button type="button" aria-pressed={mode === 'rendered'} onClick={() => setMode('rendered')}>Rendered</button>
         <button type="button" aria-pressed={mode === 'source'} onClick={showSource}>Source</button>

@@ -2,11 +2,13 @@
 import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import type { Gateway, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
+import { encodeAnchorComment, type AnchorMeta } from '../../shared/metadata';
 import { sanitizeHtml } from '../doc/sanitize';
 import { getPrefs } from '../storage/prefs';
 import { renderedTops } from './geometry';
 import { Margin, useShowResolved, type ReviewGeometry } from './Margin';
-import { ThreadCard } from './ThreadCard';
+import { ThreadCard, type CommentActions } from './ThreadCard';
 import type { Placement, ReviewComment, ReviewThread } from './threads';
 
 vi.mock('../doc/sanitize', { spy: true });
@@ -26,13 +28,14 @@ const placement = (id: string, comments: ReviewComment[], isResolved = false): P
   return { kind: 'line', thread, startLine: 1, endLine: 1 };
 };
 
-function Review({ placements, userKey, geometry, anchors = new Map(placements.map((p) => [p.thread.id, 1])), children }: {
-  placements: Placement[]; userKey?: string; geometry?: ReviewGeometry; anchors?: ReadonlyMap<string, number>; children: ReactNode;
+function Review({ placements, userKey, geometry, anchors = new Map(placements.map((p) => [p.thread.id, 1])), actions, children }: {
+  placements: Placement[]; userKey?: string; geometry?: ReviewGeometry; anchors?: ReadonlyMap<string, number>;
+  actions?: CommentActions; children: ReactNode;
 }) {
   const [showResolved, setShowResolved] = useShowResolved(userKey);
   const [active, setActive] = useState<string | null>(null);
   return <Margin placements={placements} prUrl={prUrl} showResolved={showResolved}
-    onShowResolved={setShowResolved} active={active} onActive={setActive} geometry={geometry} anchors={anchors}>{children}</Margin>;
+    onShowResolved={setShowResolved} active={active} onActive={setActive} geometry={geometry} anchors={anchors} actions={actions}>{children}</Margin>;
 }
 
 let host: HTMLElement;
@@ -252,4 +255,137 @@ test.each([true, false])('one layout pass bounds coord lookups (all anchors deco
   expect(top(65)).toBe(allDecorated ? '1300px' : '1288px');
   expect(top(100)).toBe('2000px');
   expect(top(101)).toBe(allDecorated ? '2020px' : '2008px');
+});
+
+function commentActions(hasPending: boolean, rejectFirst = false) {
+  const calls: OpRequest[] = [];
+  const pr: PrRef = { owner: 'acme', repo: 'docs', number: 1 };
+  const gateway: Gateway = { async call<N extends OpName>(request: OpRequest<N>): Promise<OpResult<N>> {
+    calls.push(request as OpRequest);
+    if (rejectFirst && calls.length === 1) return { ok: false, error: { code: 'upstream', message: 'GitHub is unavailable.' } };
+    const data = request.op === 'replyToThread' ? { commentId: 'reply', state: hasPending ? 'PENDING' : 'SUBMITTED' } : {};
+    return { ok: true, data } as OpResult<N>;
+  } };
+  const refreshThreads = vi.fn();
+  return { calls, refreshThreads, actions: { gateway, pr, participants: [], searchMentionable: async () => [], hasPending, refreshThreads } };
+}
+
+function showActions(p: Placement, actions?: CommentActions) {
+  act(() => root.render(<Review placements={[p]} actions={actions}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+}
+
+const actionButton = (label: string, within: ParentNode = host) => [...within.querySelectorAll('button')].find((b) => b.textContent === label);
+const clickAction = (label: string, within: ParentNode = host) => act(async () => { actionButton(label, within)!.click(); });
+const composer = () => host.querySelector('form')!;
+const field = () => host.querySelector('textarea')!;
+function enter(text: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), text);
+    field().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+test.each([true, false])('Reply uses the pending-review hint (%s), keeps text on error, and refreshes after success', async (hasPending) => {
+  const p = placement('first', [comment(0)]);
+  p.thread.viewerCanReply = true;
+  const { actions, calls, refreshThreads } = commentActions(hasPending, true);
+  showActions(p, actions);
+  await clickAction('Reply');
+  expect(document.activeElement).toBe(field());
+  expect(composer().textContent).toContain(hasPending ? 'Your reply will be sent with your review' : 'Replies post right away');
+  enter('A reply');
+  await clickAction('Reply', composer());
+  expect(composer().textContent).toContain('GitHub is unavailable.');
+  expect(field().value).toBe('A reply');
+  expect(refreshThreads).not.toHaveBeenCalled();
+  await clickAction('Reply', composer());
+  expect(calls).toEqual(Array.from({ length: 2 }, () => ({ op: 'replyToThread', pr: actions.pr, vars: { threadId: 'first', body: 'A reply' } })));
+  expect(refreshThreads).toHaveBeenCalledOnce();
+  expect(composer()).toBeNull();
+});
+
+test('finishing a cancelled reply still refreshes without closing a newly opened reply', async () => {
+  const p = placement('first', [comment(0)]);
+  p.thread.viewerCanReply = true;
+  const { actions, refreshThreads } = commentActions(false);
+  let finish!: (result: OpResult<'replyToThread'>) => void;
+  const saving = new Promise<OpResult<'replyToThread'>>((resolve) => { finish = resolve; });
+  showActions(p, { ...actions, gateway: { async call<N extends OpName>(): Promise<OpResult<N>> { return await saving as OpResult<N>; } } });
+  await clickAction('Reply');
+  enter('First reply');
+  await clickAction('Reply', composer());
+  await clickAction('Cancel');
+  await clickAction('Reply');
+  enter('Second reply');
+  await act(async () => { finish({ ok: true, data: { commentId: 'reply', state: 'SUBMITTED' } }); });
+  expect(refreshThreads).toHaveBeenCalledOnce();
+  expect(field().value).toBe('Second reply');
+});
+
+const meta: AnchorMeta = { v: 1, path: 'a.md', line: 1, blobSha: 'c'.repeat(40), quote: { exact: 'one\ntwo', prefix: '', suffix: '' } };
+
+test.each(['LINE', 'FILE'] as const)('Edit on a %s draft keeps the anchor and refreshes the card', async (subjectType) => {
+  const visibleQuote = subjectType === 'FILE';
+  const p = placement('first', [comment(0, { state: 'PENDING', body: encodeAnchorComment('My words', meta, { visibleQuote }) })]);
+  p.thread.subjectType = subjectType;
+  const { actions, calls, refreshThreads } = commentActions(true);
+  showActions(p, actions);
+  await clickAction('Edit');
+  expect(field().value).toBe('My words');
+  enter('Edited words');
+  await clickAction('Save');
+  expect(calls).toEqual([{ op: 'updateDraft', pr: actions.pr, vars: { commentId: 'c0', body: encodeAnchorComment('Edited words', meta, { visibleQuote }) } }]);
+  expect(refreshThreads).toHaveBeenCalledOnce();
+  expect(composer()).toBeNull();
+});
+
+test('a draft reply is edited as written and a changed quote block keeps its shape', async () => {
+  const original = encodeAnchorComment('Original', meta, { visibleQuote: true }).replace('> one', '> Changed');
+  const p = placement('first', [comment(0, { body: original, state: 'PENDING' }), comment(1, { body: 'Draft reply', state: 'PENDING' })]);
+  p.thread.subjectType = 'FILE';
+  const { actions, calls, refreshThreads } = commentActions(true);
+  showActions(p, actions);
+  await clickAction('Edit');
+  expect(field().value).toBe(original);
+  enter(original.replace('Original', 'Edited'));
+  await clickAction('Save');
+  await clickAction('Edit', host.querySelector('.rmd-thread-reply')!);
+  expect(field().value).toBe('Draft reply');
+  enter('Changed reply');
+  await clickAction('Save');
+  expect(calls.map((call) => call.vars)).toEqual([{ commentId: 'c0', body: original.replace('Original', 'Edited') }, { commentId: 'c1', body: 'Changed reply' }]);
+  expect(refreshThreads).toHaveBeenCalledTimes(2);
+});
+
+test('Delete confirms inline, keeps the draft on error and refreshes only after successful deletion', async () => {
+  const { actions, calls, refreshThreads } = commentActions(true, true);
+  showActions(placement('first', [comment(0, { state: 'PENDING' })]), actions);
+  await clickAction('Delete');
+  expect(host.textContent).toContain('Delete this draft?');
+  expect(document.activeElement).toBe(actionButton('Keep'));
+  await clickAction('Keep');
+  expect(host.textContent).not.toContain('Delete this draft?');
+  expect(calls).toHaveLength(0);
+  await clickAction('Delete');
+  const confirm = actionButton('Keep')!.parentElement!;
+  await clickAction('Delete', confirm);
+  expect(confirm.querySelector('[role="alert"]')?.textContent).toBe('GitHub is unavailable.');
+  expect(refreshThreads).not.toHaveBeenCalled();
+  await clickAction('Delete', confirm);
+  expect(calls).toEqual(Array.from({ length: 2 }, () => ({ op: 'deleteDraft', pr: actions.pr, vars: { commentId: 'c0' } })));
+  expect(refreshThreads).toHaveBeenCalledOnce();
+  expect(host.textContent).not.toContain('Delete this draft?');
+});
+
+test('permissions hide Reply independently from pending Edit and Delete', () => {
+  const { actions } = commentActions(true);
+  const submitted = placement('first', [comment(0)]);
+  showActions(submitted, actions);
+  for (const label of ['Reply', 'Edit', 'Delete']) expect(actionButton(label)).toBeUndefined();
+  const pending = placement('first', [comment(0, { state: 'PENDING' })]);
+  pending.thread.viewerCanReply = true;
+  showActions(pending);
+  for (const label of ['Reply', 'Edit', 'Delete']) expect(actionButton(label)).toBeUndefined();
 });

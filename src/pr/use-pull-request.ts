@@ -46,7 +46,7 @@ async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promis
   for (let i = 0; i < MAX_THREAD_PAGES; i++) {
     if (signal?.aborted) return null;
     const r: OpResult<'listThreads'> = await gw.call({ op: 'listThreads', pr, vars: { after } });
-    if (!r.ok) return null;
+    if (signal?.aborted || !r.ok) return null;
     for (const thread of r.data.threads) {
       const comments = thread.comments.map((comment): ReviewComment => {
         chars += comment.body.length + comment.bodyHtml.length;
@@ -64,6 +64,12 @@ async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promis
     after = r.data.endCursor;
   }
   return null;
+}
+
+function countComments(threads: ReviewThread[]): Record<string, number> {
+  const counts = Object.create(null) as Record<string, number>;
+  for (const t of threads) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
+  return counts;
 }
 
 /**
@@ -89,20 +95,25 @@ export async function loadPullRequest(gw: Gateway, pr: PrRef, signal?: AbortSign
   ]);
   if (signal?.aborted) return { status: 'cancelled' };
   if ('code' in files) return { status: 'error', error: files };
-  const counts: Record<string, number> | null = threads === null ? null : Object.create(null) as Record<string, number>;
-  if (threads && counts) for (const t of threads) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
+  const counts = threads === null ? null : countComments(threads);
   return {
     status: 'ready',
     data: { info: first.data, access: access.ok ? access.data : null, files: files.files, incomplete: files.incomplete, counts, threads },
   };
 }
 
+const noRefresh = () => {};
+
 /**
  * Loads the PR whenever the gateway, the PR or `reloadKey` changes, or `reload` is called.
  * The result is kept with the PR it belongs to, so a different PR reads as loading on the very first render (never the last PR's data).
  */
-export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false): { load: PrLoad; reload(): void } {
-  const [done, setDone] = useState<{ id: string; gateway: Gateway; result: Exclude<PrLoad, { status: 'loading' }> } | null>(null);
+export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false): {
+  load: PrLoad; reload(): void; refreshThreads(): void;
+} {
+  const [done, setDone] = useState<{
+    id: string; gateway: Gateway; result: Exclude<PrLoad, { status: 'loading' }>; refreshThreads(): void;
+  } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const { owner, repo, number } = pr;
   const id = `${owner}/${repo}#${number}`.toLowerCase();
@@ -110,13 +121,40 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
   useEffect(() => {
     if (!gateway) return;
     const ctl = new AbortController();
-    void loadPullRequest(gateway, { owner, repo, number }, ctl.signal, installCheck).then((r) => {
-      if (r.status !== 'cancelled') setDone({ id, gateway, result: r });
+    const ref = { owner, repo, number };
+    let refreshing = false;
+    let queued = false;
+
+    const refreshThreads = () => {
+      if (ctl.signal.aborted) return;
+      if (refreshing) {
+        queued = true;
+        return;
+      }
+      refreshing = true;
+      void (async () => {
+        do {
+          queued = false;
+          const threads = await readThreads(gateway, ref, ctl.signal).catch(() => null);
+          if (ctl.signal.aborted) break;
+          if (threads === null) continue;
+          const counts = countComments(threads);
+          setDone((current) => current?.refreshThreads === refreshThreads && current.result.status === 'ready'
+            ? { ...current, result: { status: 'ready', data: { ...current.result.data, threads, counts } } }
+            : current);
+        } while (queued);
+        refreshing = false;
+      })();
+    };
+
+    void loadPullRequest(gateway, ref, ctl.signal, installCheck).then((r) => {
+      if (!ctl.signal.aborted && r.status !== 'cancelled') setDone({ id, gateway, result: r, refreshThreads });
     });
     return () => ctl.abort();
   }, [gateway, owner, repo, number, id, reloadKey, attempt, installCheck]);
 
   const reload = useCallback(() => { setDone(null); setAttempt((n) => n + 1); }, []);
-  const load: PrLoad = done !== null && done.id === id && done.gateway === gateway ? done.result : { status: 'loading' };
-  return { load, reload };
+  const current = done !== null && done.id === id && done.gateway === gateway ? done : null;
+  const load: PrLoad = current?.result ?? { status: 'loading' };
+  return { load, reload, refreshThreads: current?.result.status === 'ready' ? current.refreshThreads : noRefresh };
 }

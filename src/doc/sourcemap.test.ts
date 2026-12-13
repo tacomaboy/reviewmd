@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
-import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, type BlockRange } from './sourcemap';
+import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, renderedQuoteReader, type BlockRange } from './sourcemap';
 import { githubShape } from './renderer/github-shape';
 import { createDocParser } from './renderer/schema';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
@@ -417,6 +417,54 @@ describe('R125: the source map follows the footnotes GitHub keeps', () => {
       const line = lineOf(text, m);
       const pos = lineToPos(map, doc, line)!;
       expect(doc.textBetween(pos, Math.min(doc.content.size, pos + 40), '\n'), m).toContain(m);
+    }
+  });
+});
+
+describe('Task 21: reading a selection in the rendered view', () => {
+  // The previous linear lookup, kept here as the reference for the binary search that replaced it.
+  function posToLineLinear(map: ReturnType<typeof build>['map'], pos: number): number | null {
+    if (map.coarse || pos < 0) return null;
+    let found: BlockRange | null = null;
+    let level = map.blocks;
+    for (;;) {
+      const hit = level.find((b) => pos >= b.pmPos && pos < b.pmPos + b.pmSize);
+      if (!hit) break;
+      found = hit;
+      if (!hit.children) break;
+      level = hit.children;
+    }
+    return found ? found.startLine : null;
+  }
+
+  test('renderedQuoteReader reads exactly what doc.textBetween reads, and its context is the text around the selection', () => {
+    let ranges = 0;
+    for (const f of corpusFiles) {
+      const { doc } = build(corpusText(f));
+      const read = renderedQuoteReader(doc);
+      const size = doc.content.size;
+      const step = Math.max(1, Math.floor(size / 60));
+      for (let from = 0; from < size; from += step) {
+        for (const width of [1, 7, 40, 400]) {
+          const to = Math.min(size, from + width);
+          if (to <= from) continue;
+          const q = read(from, to);
+          expect(q.exact, `${f} ${from}-${to}`).toBe(doc.textBetween(from, to, '\n'));
+          expect(doc.textBetween(Math.max(0, from - 64), from, '\n').endsWith(q.prefix), `${f} prefix ${from}`).toBe(true);
+          expect(doc.textBetween(to, Math.min(size, to + 64), '\n').startsWith(q.suffix), `${f} suffix ${to}`).toBe(true);
+          expect(q.prefix.length).toBeLessThanOrEqual(32);
+          expect(q.suffix.length).toBeLessThanOrEqual(32);
+          ranges++;
+        }
+      }
+    }
+    expect(ranges).toBeGreaterThan(1000);
+  });
+
+  test('posToLine (binary search) agrees with a linear scan at every position of every corpus file', () => {
+    for (const f of corpusFiles) {
+      const { doc, map } = build(corpusText(f));
+      for (let pos = -1; pos <= doc.content.size + 1; pos++) expect(posToLine(map, pos), `${f} ${pos}`).toBe(posToLineLinear(map, pos));
     }
   });
 });

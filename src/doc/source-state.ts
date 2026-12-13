@@ -26,6 +26,7 @@ export type SourceStateOptions = {
   /** Markdown syntax (the Lezer parser) only when the parse Worker finished it in time on this state (R105); otherwise plain text. */
   syntax?: boolean;
   markers?: RangeSet<GutterMarker>;
+  onGutterClick?: (pos: number, event: MouseEvent) => boolean;
   extra?: Extension[];
 };
 
@@ -47,6 +48,25 @@ export function sourcePosition(info: SourceInfo): (offset: number) => number {
   return (offset) => positions[offset];
 }
 
+/** Inverse of sourcePosition. Each CodeMirror line break covers both characters of its original CRLF. */
+export function sourceOffset(info: SourceInfo): (pos: number) => number {
+  if (info.eol !== 'crlf' && info.eol !== 'mixed') return (pos) => pos;
+  const afterBreak: number[] = [];
+  for (let cr = info.text.indexOf('\r\n'); cr !== -1; cr = info.text.indexOf('\r\n', cr + 2)) {
+    afterBreak.push(cr + 1 - afterBreak.length);
+  }
+  return (pos) => {
+    let lo = 0;
+    let hi = afterBreak.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (afterBreak[mid] <= pos) lo = mid + 1;
+      else hi = mid;
+    }
+    return pos + lo;
+  };
+}
+
 /**
  * The state behind Source view. LF and CRLF use the file's own separator.
  * A CR-only file has no \n, so it is one line on GitHub: it uses \n here, which keeps the \r characters in that line.
@@ -54,13 +74,17 @@ export function sourcePosition(info: SourceInfo): (offset: number) => number {
  * same with or without syntax.
  */
 export function sourceState(info: SourceInfo, o: SourceStateOptions = {}): EditorState {
-  const { markers } = o;
+  const { markers, onGutterClick } = o;
   const extensions: Extension[] = [
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
     ...(o.syntax === true ? [sourceMarkdown(), syntaxHighlighting(defaultHighlightStyle)] : []),
     markers === undefined ? sourceMarkers : sourceMarkers.init(() => markers),
-    gutter({ class: 'cm-earmark-gutter', markers: (view) => view.state.field(sourceMarkers) }),
+    gutter({ class: 'cm-earmark-gutter', markers: (view) => view.state.field(sourceMarkers),
+      domEventHandlers: onGutterClick && {
+        click: (_view, line, event) => event instanceof MouseEvent && onGutterClick(line.from, event),
+      },
+    }),
     lineNumbers(),
     EditorView.theme({
       '&': { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: '0.875rem' },

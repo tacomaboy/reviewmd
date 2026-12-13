@@ -1,8 +1,11 @@
-import { describe, expect, test } from 'vitest';
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
 import { encodeAnchorComment } from '../../shared/metadata';
 import { placeThreads } from '../review/threads';
-import { loadPullRequest, MAX_FILE_PAGES } from './use-pull-request';
+import { loadPullRequest, MAX_FILE_PAGES, usePullRequest } from './use-pull-request';
 
 const PR: PrRef = { owner: 'acme', repo: 'docs', number: 1 };
 const info: PullRequestInfo = {
@@ -21,13 +24,13 @@ const thread = (id: string, path: string, comments: number): Thread => ({
 });
 const err = (code: GatewayErrorCode): OpResult<never> => ({ ok: false, error: { code, message: 'x' } });
 
-type Handlers = { [N in OpName]?: (req: OpRequest<N>) => OpResult<N> };
+type Handlers = { [N in OpName]?: (req: OpRequest<N>) => OpResult<N> | Promise<OpResult<N>> };
 function gateway(h: Handlers): { gw: Gateway; calls: OpRequest[] } {
   const calls: OpRequest[] = [];
   const gw: Gateway = {
     async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
       calls.push(req);
-      const fn = h[req.op] as ((r: OpRequest<N>) => OpResult<N>) | undefined;
+      const fn = h[req.op] as Handlers[N];
       if (!fn) throw new Error(`unexpected ${req.op}`);
       return fn(req);
     },
@@ -225,5 +228,103 @@ describe('loadPullRequest', () => {
     });
     expect(await loadPullRequest(gw, PR, ctl.signal)).toEqual({ status: 'cancelled' });
     expect(pages).toEqual([1, 2]);
+  });
+});
+
+describe('usePullRequest thread refresh', () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  let root: Root;
+  let current: ReturnType<typeof usePullRequest>;
+  const path = 'docs/a.md';
+  const old = thread('old', path, 1);
+  const fresh = thread('fresh', path, 2);
+  const page = (threads: Thread[], cursor: string | null = null) => ok<'listThreads'>({
+    threads, endCursor: cursor, hasNextPage: cursor !== null,
+  });
+
+  function Probe({ gw, pr }: { gw: Gateway; pr: PrRef }) {
+    current = usePullRequest(gw, pr);
+    return null;
+  }
+
+  beforeEach(() => { root = createRoot(document.createElement('div')); });
+  afterEach(() => { act(() => root.unmount()); });
+
+  const render = (gw: Gateway, pr = PR) => act(async () => { root.render(createElement(Probe, { gw, pr })); });
+  const refresh = () => act(() => { current.refreshThreads(); });
+
+  test('keeps current data on screen, updates threads and counts together, and coalesces refreshes', async () => {
+    let finishFirst!: (r: OpResult<'listThreads'>) => void;
+    let finishLast!: (r: OpResult<'listThreads'>) => void;
+    const first = new Promise<OpResult<'listThreads'>>((resolve) => { finishFirst = resolve; });
+    const last = new Promise<OpResult<'listThreads'>>((resolve) => { finishLast = resolve; });
+    const afters: Array<string | null> = [];
+    const { gw, calls } = gateway({
+      ...base,
+      listThreads: ({ vars: { after } }) => {
+        afters.push(after);
+        if (afters.length === 1) return page([old]);
+        if (afters.length === 2) return first;
+        if (afters.length === 3) return page([thread('second', 'docs/b.md', 3)]);
+        return last;
+      },
+    });
+    await render(gw);
+    const initial = current.load;
+    refresh();
+    refresh();
+    refresh();
+    expect(current.load).toBe(initial);
+    expect(afters).toEqual([null, null]);
+
+    await act(async () => { finishFirst(page([fresh], 'NEXT')); });
+    expect(afters).toEqual([null, null, 'NEXT', null]);
+    expect(current.load).toMatchObject({ status: 'ready', data: { info, access, threads: [fresh, thread('second', 'docs/b.md', 3)], counts: { [path]: 2, 'docs/b.md': 3 } } });
+
+    await act(async () => { finishLast(page([])); });
+    expect(current.load).toMatchObject({ status: 'ready', data: { threads: [], counts: {} } });
+    expect(afters).toHaveLength(4);
+    expect(calls.filter((c) => c.op !== 'listThreads').map((c) => c.op)).toEqual(['getPullRequest', 'getWriteAccess', 'listPrFiles']);
+  });
+
+  test('a failed refresh keeps the old data and still runs a queued refresh', async () => {
+    let finish!: (r: OpResult<'listThreads'>) => void;
+    const read = new Promise<OpResult<'listThreads'>>((resolve) => { finish = resolve; });
+    let reads = 0;
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => {
+        reads++;
+        if (reads === 1) return page([old]);
+        if (reads === 2) return page([fresh], 'NEXT');
+        if (reads === 3) return err('upstream');
+        return read;
+      },
+    });
+    await render(gw);
+    const initial = current.load;
+    await act(async () => { current.refreshThreads(); current.refreshThreads(); });
+    expect(current.load).toBe(initial);
+    expect(reads).toBe(4);
+    await act(async () => { finish(page([fresh])); });
+    expect(current.load).toMatchObject({ status: 'ready', data: { threads: [fresh], counts: { [path]: 2 } } });
+  });
+
+  test.each(['PR', 'gateway'])('a %s change discards the in-flight refresh and its queued read', async (change) => {
+    let finish!: (r: OpResult<'listThreads'>) => void;
+    const read = new Promise<OpResult<'listThreads'>>((resolve) => { finish = resolve; });
+    let reads = 0;
+    const { gw, calls } = gateway({ ...base, listThreads: () => (++reads === 2 ? read : page([old])) });
+    await render(gw);
+    const refreshOld = current.refreshThreads;
+    refresh();
+    refresh();
+
+    if (change === 'PR') await render(gw, { ...PR, number: 2 });
+    else await render(gateway(base).gw);
+    const updated = current.load;
+    await act(async () => { finish(page([fresh], 'NEXT')); refreshOld(); });
+    expect(current.load).toBe(updated);
+    expect(calls.filter((c) => c.op === 'listThreads' && c.pr.number === PR.number)).toHaveLength(2);
   });
 });

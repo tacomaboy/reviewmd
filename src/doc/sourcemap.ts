@@ -207,13 +207,65 @@ export function posToLine(map: SourceMap, pos: number): number | null {
   let found: BlockRange | null = null;
   let level = map.blocks;
   for (;;) {
-    const hit = level.find((b) => pos >= b.pmPos && pos < b.pmPos + b.pmSize);
-    if (!hit) break;
+    const hit = level[firstAtLeast(level, pos + 1, (b) => b.pmPos + b.pmSize)];
+    if (!hit || pos < hit.pmPos) break;
     found = hit;
     if (!hit.children) break;
     level = hit.children;
   }
   return found ? found.startLine : null;
+}
+
+/** Index the immutable rendered document once so reading a quote skips text before the selection. */
+export function renderedQuoteReader(doc: PmNode): (from: number, to: number) => AnchorQuote {
+  type Span = { from: number; to: number; text: string; leaf: boolean };
+  type Block = { from: number; to: number; spans: Span[]; textblock: boolean };
+  const blocks: Block[] = [];
+  function span(node: PmNode, from: number): Span | null {
+    const text = node.text ?? (node.isLeaf ? node.type.spec.leafText?.(node) : undefined);
+    return text ? { from, to: from + node.nodeSize, text, leaf: !node.isText } : null;
+  }
+  doc.descendants((node, from) => {
+    if (node.isTextblock) {
+      const spans: Span[] = [];
+      node.descendants((child, pos) => {
+        const part = span(child, from + 1 + pos);
+        if (part) spans.push(part);
+      });
+      blocks.push({ from, to: from + node.nodeSize, spans, textblock: true });
+      return false;
+    }
+    if (node.isLeaf) {
+      const part = span(node, from);
+      if (part) blocks.push({ from, to: part.to, spans: [part], textblock: false });
+    }
+  });
+  function read(block: Block, from: number, to: number): string {
+    let text = '';
+    const { spans } = block;
+    for (let i = firstAtLeast(spans, from + 1, (part) => part.to); i < spans.length && spans[i].from < to; i++) {
+      const part = spans[i];
+      text += part.leaf ? part.text : part.text.slice(Math.max(0, from - part.from), to - part.from);
+    }
+    return text;
+  }
+  return (from, to) => {
+    const first = firstAtLeast(blocks, from + 1, (block) => block.to);
+    let last = first;
+    const selected: string[] = [];
+    // As in doc.textBetween(from, to, '\n'), even an empty textblock separates other blocks.
+    for (let i = first; i < blocks.length && blocks[i].from < to; i++) {
+      selected.push(read(blocks[i], from, to));
+      last = i;
+    }
+    const start = blocks[first];
+    const end = blocks[last];
+    return {
+      exact: selected.join('\n'),
+      prefix: start?.textblock && start.from < from ? read(start, from - 32, from) : '',
+      suffix: end?.textblock && to < end.to ? read(end, to, to + 32) : '',
+    };
+  };
 }
 
 // Inline atoms (images, hard breaks) become one placeholder character so text offsets equal editor offsets.
