@@ -44,3 +44,14 @@ describe('deploy.mjs --check-only', () => {
     expect(existsSync(markerPath)).toBe(false);
   });
 });
+
+describe('vault asset settings', () => {
+  test('the vault serves keys.html and gateway.html at their own paths and 404s everything else', async () => {
+    const { readFileSync } = await import('node:fs');
+    const text = readFileSync(fileURLToPath(new URL('../vault/wrangler.jsonc', import.meta.url)), 'utf8');
+    const config = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ''));
+    // Cloudflare's default html_handling redirects /keys.html to /keys (307); check-deploy requires a 200.
+    expect(config.assets.html_handling).toBe('none');
+    expect(config.assets.not_found_handling).toBe('none');
+  });
+});
