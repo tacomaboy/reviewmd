@@ -1,6 +1,7 @@
 // Deploys both Workers with the real origins from REVIEWMD_APP_ORIGIN / REVIEWMD_VAULT_ORIGIN.
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolveOrigins } from './default-origins.mjs';
 
 const LOOPBACK = /^(localhost|.*\.localhost|127(\.\d+){3}|\[::1?\]|0\.0\.0\.0)$/i;
 
@@ -22,6 +23,11 @@ export function checkDeployEnv(env = process.env) {
     }
     if (url.protocol !== 'https:') problems.push(`The ${label} address (${name}) must start with https://.`);
     else if (LOOPBACK.test(url.hostname)) problems.push(`The ${label} address (${name}) points at this computer. Use the real public address.`);
+    // The Worker compares the browser's Origin header and GitHub's return address with this exactly, so a path, a query,
+    // a fragment or a user name would turn every sign-in and every change away. A trailing slash is fine.
+    else if (url.href !== `${url.origin}/`) {
+      problems.push(`The ${label} address (${name}) must be only https:// and the host name, like https://reviewmd.example.com, with nothing after it.`);
+    }
   }
   return problems;
 }
@@ -33,8 +39,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     process.exit(1);
   }
   if (process.argv.includes('--check-only')) process.exit(0);
-  const APP_ORIGIN = process.env.REVIEWMD_APP_ORIGIN.replace(/\/+$/, '');
-  const VAULT_ORIGIN = process.env.REVIEWMD_VAULT_ORIGIN.replace(/\/+$/, '');
+  // The same bare origins the build baked in (vite.config.ts, write-headers.mjs).
+  const { APP_ORIGIN, VAULT_ORIGIN } = resolveOrigins();
   const run = (args) => {
     const r = spawnSync('npx', ['wrangler', ...args], { stdio: 'inherit', shell: true });
     if (r.status !== 0) process.exit(r.status ?? 1);

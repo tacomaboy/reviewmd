@@ -1,6 +1,7 @@
 import { handleAuth } from './auth';
 import { handleConfig, type Env } from './config';
 import { handleCspReport } from './csp-report';
+import { checkApiRequest } from './guards';
 import { apiError, withApiHeaders } from './headers';
 import { handleProxy } from './proxy';
 
@@ -16,7 +17,11 @@ export default {
     try {
       if (pathname === '/api/config') {
         kind = 'config';
-        res = handleConfig(env);
+        // The same request checks as every other /api route (spec 9.1 item 7); only /api/csp-report is exempt.
+        const blocked = checkApiRequest(req, env, requestId);
+        if (blocked) res = blocked;
+        else if (req.method !== 'GET') res = apiError(405, 'method_not_allowed', 'This request was not allowed.', requestId);
+        else res = await handleConfig(env);
       } else if (pathname.startsWith('/api/auth/') || pathname === '/api/session') {
         kind = 'auth';
         res = await handleAuth(req, env, undefined, requestId);

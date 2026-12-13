@@ -1,3 +1,5 @@
+import { loadKeyRing } from './seal';
+
 export interface RateLimiter {
   limit(options: { key: string }): Promise<{ success: boolean }>;
 }
@@ -38,11 +40,14 @@ export function githubOriginsOk(env: Pick<Env, 'GITHUB_API_ORIGIN' | 'GITHUB_WEB
   });
 }
 
-/** Tells the page whether "Sign in with GitHub" is available on this deployment. */
-export function handleConfig(env: Env): Response {
+/**
+ * Tells the page whether "Sign in with GitHub" is available on this deployment. The session keys get the same check
+ * sign-in itself uses (loadKeyRing), so the button is never offered when every click would fail.
+ */
+export async function handleConfig(env: Env): Promise<Response> {
   const githubApp = Boolean(
-    env.GITHUB_APP_CLIENT_ID && env.GITHUB_APP_CLIENT_SECRET && env.GITHUB_APP_SLUG && env.SESSION_KEY &&
-      githubOriginsOk(env),
+    env.GITHUB_APP_CLIENT_ID && env.GITHUB_APP_CLIENT_SECRET && env.GITHUB_APP_SLUG && githubOriginsOk(env) &&
+      (await loadKeyRing(env)),
   );
   return Response.json({
     githubApp,

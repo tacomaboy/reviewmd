@@ -37,10 +37,17 @@ async function importKey(b64: string | undefined): Promise<RingKey | null> {
   return { kid, ikm };
 }
 
+/**
+ * Both keys are 32 random bytes written as unpadded base64url (43 characters). Null, so sign-in is off, when the current
+ * key is missing or unusable, and also when a previous key is set but unusable: dropping it quietly would sign every
+ * user out at the rotation that was meant to keep them signed in.
+ */
 export async function loadKeyRing(env: Env): Promise<KeyRing | null> {
   const current = await importKey(env.SESSION_KEY);
   if (!current) return null;
-  return { current, previous: await importKey(env.SESSION_KEY_PREVIOUS) };
+  if (!env.SESSION_KEY_PREVIOUS) return { current, previous: null };
+  const previous = await importKey(env.SESSION_KEY_PREVIOUS);
+  return previous ? { current, previous } : null;
 }
 
 function aesKey(ikm: CryptoKey, purpose: Purpose, usage: 'encrypt' | 'decrypt'): Promise<CryptoKey> {

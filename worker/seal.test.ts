@@ -15,10 +15,23 @@ describe('loadKeyRing', () => {
     expect(await loadKeyRing(envWith({ SESSION_KEY: b64u(new Uint8Array(33)) }))).toBeNull();
   });
 
-  test('derives an 8-hex kid; invalid previous key is ignored', async () => {
-    const ring = await loadKeyRing(envWith({ SESSION_KEY: key(1), SESSION_KEY_PREVIOUS: 'garbage' }));
-    expect(ring!.current.kid).toMatch(/^[0-9a-f]{8}$/);
-    expect(ring!.previous).toBeNull();
+  test('derives an 8-hex kid; no previous key, or an empty one, is fine', async () => {
+    for (const previous of [undefined, '']) {
+      const ring = await loadKeyRing(envWith({ SESSION_KEY: key(1), SESSION_KEY_PREVIOUS: previous }));
+      expect(ring!.current.kid).toMatch(/^[0-9a-f]{8}$/);
+      expect(ring!.previous).toBeNull();
+    }
+  });
+
+  test('a previous key that is set but unusable is a configuration error, not silently dropped (F-31)', async () => {
+    const padded = Buffer.from(new Uint8Array(32).fill(1)).toString('base64'); // what `openssl rand -base64 32` gives
+    for (const previous of ['garbage', padded, b64u(new Uint8Array(16))]) {
+      expect(await loadKeyRing(envWith({ SESSION_KEY: key(1), SESSION_KEY_PREVIOUS: previous })), previous).toBeNull();
+    }
+  });
+
+  test('the current key must be unpadded base64url: padded standard base64 is refused (F-31)', async () => {
+    expect(await loadKeyRing(envWith({ SESSION_KEY: Buffer.from(new Uint8Array(32).fill(1)).toString('base64') }))).toBeNull();
   });
 });
 

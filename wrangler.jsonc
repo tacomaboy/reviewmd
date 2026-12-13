@@ -13,6 +13,9 @@
     "enabled": true,
     "logs": { "enabled": true, "invocation_logs": false }
   },
+  // A rate limit's namespace_id is shared by every Worker in the Cloudflare account: two Workers that use the same id
+  // share one count. A second copy of Review-MD in the same account (or any other Worker using 1001-1003) needs its own
+  // three ids here, unique within the account. See "Rate limits" in the README.
   "ratelimits": [
     { "name": "AUTH_LIMITER", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
     { "name": "PROXY_LIMITER", "namespace_id": "1002", "simple": { "limit": 600, "period": 60 } },
