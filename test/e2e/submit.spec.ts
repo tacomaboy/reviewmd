@@ -2,7 +2,10 @@
 import { expect, test, type Cookie, type Page } from '@playwright/test';
 import type { OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_GITHUB_ORIGIN, MOCK_VIEWER } from '../mock-github/app.ts';
-import { HEAD_OID, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from '../mock-github/fixtures.ts';
+import {
+  forProject, HEAD_OID, SUBMIT_APP_PR as BASE_APP_PR, SUBMIT_AUTHOR_PR as BASE_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR as BASE_PR, SUBMIT_THREAD as BASE_THREAD,
+  threadForProject,
+} from '../mock-github/fixtures.ts';
 import { serveBuilt, signIn } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
@@ -11,7 +14,12 @@ const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
 const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1', 'X-RMD-Uid': String(MOCK_VIEWER.id) };
 const NEW_HEAD = 'f'.repeat(40);
 const DOC_TEXT = 'The notes list every change.';
-const ALL_PRS: PrRef[] = [SUBMIT_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR];
+// F-57: this browser project's own copies of the pull requests (set in beforeAll; a worker runs one project).
+let SUBMIT_PR: PrRef = BASE_PR;
+let SUBMIT_APP_PR: PrRef = BASE_APP_PR;
+let SUBMIT_AUTHOR_PR: PrRef = BASE_AUTHOR_PR;
+let SUBMIT_THREAD = BASE_THREAD;
+let ALL_PRS: PrRef[] = [];
 
 /** Every gateway call the page sends, in order. */
 function watch(page: Page) {
@@ -45,9 +53,13 @@ function submitUi(page: Page) {
 
 test.describe.configure({ mode: 'serial' });
 
-// Sign in once for the whole file (see comment.spec.ts: the app allows 20 sign-ins a minute per address).
+// Sign in once for the whole file (see comment.spec.ts: the app limits sign-ins a minute per address).
 let session: Cookie[] = [];
-test.beforeAll(async ({ browser }) => {
+test.beforeAll(async ({ browser }, testInfo) => {
+  const project = testInfo.project.name;
+  [SUBMIT_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR] = [BASE_PR, BASE_APP_PR, BASE_AUTHOR_PR].map((pr) => forProject(pr, project));
+  SUBMIT_THREAD = threadForProject(BASE_THREAD, project);
+  ALL_PRS = [SUBMIT_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR];
   const context = await browser.newContext({ baseURL: E2E_APP_ORIGIN });
   try {
     await serveBuilt(context);

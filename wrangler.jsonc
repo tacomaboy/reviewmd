@@ -32,8 +32,10 @@
   // test-only mock GitHub (test/mock-github/server.ts), never at github.com.
   "env": {
     "e2e": {
+      // F-57: every e2e sign-in comes from one address, and the browser projects and workers sign in side by side, so the
+      // sign-in limit is raised here; the deployed limit above stays 20 a minute. The worker unit tests cover the limit.
       "ratelimits": [
-        { "name": "AUTH_LIMITER", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
+        { "name": "AUTH_LIMITER", "namespace_id": "1001", "simple": { "limit": 1000, "period": 60 } },
         { "name": "PROXY_LIMITER", "namespace_id": "1002", "simple": { "limit": 600, "period": 60 } },
         { "name": "WRITE_LIMITER", "namespace_id": "1003", "simple": { "limit": 20, "period": 60 } }
       ],

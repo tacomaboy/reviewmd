@@ -2,7 +2,7 @@
 import { expect, test, type Cookie, type Page } from '@playwright/test';
 import type { OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_GITHUB_ORIGIN, MOCK_VIEWER } from '../mock-github/app.ts';
-import { HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD } from '../mock-github/fixtures.ts';
+import { forProject, HEAD_OID, LIVE_FILE, LIVE_PR as BASE_PR, LIVE_THREAD as BASE_THREAD, threadForProject } from '../mock-github/fixtures.ts';
 import { serveBuilt, signIn } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
@@ -10,6 +10,9 @@ const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
 // The Worker serves an op only for the account the caller names (X-RMD-Uid, F-6): the mock's signed-in user.
 const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1', 'X-RMD-Uid': String(MOCK_VIEWER.id) };
 const NEW_HEAD = 'f'.repeat(40);
+// F-57: this browser project's own copy of the pull request (set in beforeAll; a worker runs one project).
+let LIVE_PR: PrRef = BASE_PR;
+let LIVE_THREAD = BASE_THREAD;
 const DOC_TEXT = 'The status page shows the latest build.';
 const INTERVAL_MS = 30_000;
 const IDLE_MS = 600_000;
@@ -51,9 +54,11 @@ async function tickUntil(page: Page, done: () => Promise<void>) {
 
 test.describe.configure({ mode: 'serial' });
 
-// Sign in once for the whole file (see comment.spec.ts: the app allows 20 sign-ins a minute per address).
+// Sign in once for the whole file (see comment.spec.ts: the app limits sign-ins a minute per address).
 let session: Cookie[] = [];
-test.beforeAll(async ({ browser }) => {
+test.beforeAll(async ({ browser }, testInfo) => {
+  LIVE_PR = forProject(BASE_PR, testInfo.project.name);
+  LIVE_THREAD = threadForProject(BASE_THREAD, testInfo.project.name);
   const context = await browser.newContext({ baseURL: E2E_APP_ORIGIN });
   try {
     await serveBuilt(context);

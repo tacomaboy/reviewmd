@@ -55,3 +55,23 @@ describe('vault asset settings', () => {
     expect(config.assets.not_found_handling).toBe('none');
   });
 });
+
+// F-57: the e2e environment raises only the sign-in limit; the deployed limits stay as they are, and every limiter the
+// app uses is restated (a non-inheritable key) with the same namespace.
+describe('app rate limits', () => {
+  test('the e2e environment allows more sign-ins a minute than the deployed app, and changes nothing else', async () => {
+    const { readFileSync } = await import('node:fs');
+    const text = readFileSync(fileURLToPath(new URL('../wrangler.jsonc', import.meta.url)), 'utf8');
+    const config = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ''));
+    const byName = (list) => Object.fromEntries(list.map((l) => [l.name, l]));
+    const deployed = byName(config.ratelimits);
+    const e2e = byName(config.env.e2e.ratelimits);
+    expect(deployed.AUTH_LIMITER.simple).toEqual({ limit: 20, period: 60 });
+    expect(e2e.AUTH_LIMITER.simple.limit).toBeGreaterThanOrEqual(500);
+    expect(Object.keys(e2e).sort()).toEqual(Object.keys(deployed).sort());
+    for (const name of Object.keys(deployed)) {
+      expect(e2e[name].namespace_id, name).toBe(deployed[name].namespace_id);
+      if (name !== 'AUTH_LIMITER') expect(e2e[name].simple, name).toEqual(deployed[name].simple);
+    }
+  });
+});

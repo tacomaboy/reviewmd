@@ -440,15 +440,46 @@ const m1Thread = (number = 1) => thread(m1ThreadId(number), M1_SPEC, {
   line: 16, originalLine: 16, comments: [comment({ body: 'Should the sign-off name a person?' })],
 });
 
+/**
+ * F-57: the comment, submit and live specs change their pull requests (drafts, reviews, a moved head) and clean up after
+ * each test, on the one mock every GitHub-mode spec shares. So each browser project gets its own copy, as m1-flow does:
+ * chromium's keeps the names above; another project's adds its name to the repository (`acme/comment-docs-firefox#1`)
+ * and to every thread and comment id, so two projects running at once never touch each other's.
+ */
+export const PROJECT_COPIES: readonly string[] = ['chromium', 'firefox', 'webkit'];
+const copySuffix = (project: string) => {
+  if (!PROJECT_COPIES.includes(project)) throw new Error(`No copy of the comment, submit and live pull requests for the "${project}" project`);
+  return project === 'chromium' ? '' : `-${project}`;
+};
+/** The project's copy of one of the comment, submit or live pull requests. */
+export function forProject<T extends { owner: string; repo: string; number: number }>(pr: T, project: string): T {
+  return { ...pr, repo: `${pr.repo}${copySuffix(project)}` };
+}
+/** A thread id on the project's copy. */
+export const threadForProject = (id: string, project: string) => `${id}${copySuffix(project).replace('-', '_')}`;
+function projectCopies(prs: FixturePr[]): FixturePr[] {
+  return PROJECT_COPIES.flatMap((project) => prs.map((pr) => {
+    const copy = structuredClone(pr);
+    copy.repo = forProject(pr, project).repo;
+    for (const t of copy.threads) {
+      t.id = threadForProject(t.id, project);
+      for (const c of t.comments) c.id = threadForProject(c.id, project);
+    }
+    return copy;
+  }));
+}
+
 /** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
     MAIN,
-    COMMENTING,
-    base({ ...SUBMIT_PR, title: 'Write the release notes', files: [submitFile()], threads: [submitThread()] }),
-    base({ ...SUBMIT_APP_PR, title: 'Notes and an app change', files: [submitFile(), appFile()] }),
-    base({ ...SUBMIT_AUTHOR_PR, title: 'My release notes', author: MOCK_VIEWER.login, viewerDidAuthor: true, files: [submitFile()] }),
-    base({ ...LIVE_PR, title: 'Update the status page', files: [liveFile()], threads: [liveThread()] }),
+    ...projectCopies([
+      COMMENTING,
+      base({ ...SUBMIT_PR, title: 'Write the release notes', files: [submitFile()], threads: [submitThread()] }),
+      base({ ...SUBMIT_APP_PR, title: 'Notes and an app change', files: [submitFile(), appFile()] }),
+      base({ ...SUBMIT_AUTHOR_PR, title: 'My release notes', author: MOCK_VIEWER.login, viewerDidAuthor: true, files: [submitFile()] }),
+      base({ ...LIVE_PR, title: 'Update the status page', files: [liveFile()], threads: [liveThread()] }),
+    ]),
     ...Array.from({ length: Object.keys(M1_PROJECT_NUMBERS).length * M1_REPEAT_COPIES }, (_, i) => i + 1).map((number) =>
       base({ ...M1_PR, number, title: 'Describe the review flow', files: m1Files(), threads: [m1Thread(number)] })),
     base({ ...IMAGE_PR, title: 'Review image loading', files: [

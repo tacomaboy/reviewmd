@@ -2,14 +2,18 @@
 import { expect, test, type Cookie, type Locator, type Page } from '@playwright/test';
 import type { OpRequest, OpResult } from '../../shared/gateway/types.ts';
 import { MOCK_VIEWER } from '../mock-github/app.ts';
-import { COMMENT_FILE, COMMENT_PR, COMMENT_THREAD } from '../mock-github/fixtures.ts';
+import { COMMENT_FILE, COMMENT_PR as BASE_PR, COMMENT_THREAD as BASE_THREAD, forProject, threadForProject } from '../mock-github/fixtures.ts';
 import { serveBuilt, signIn } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
-const OPEN_FILE = `/#/${COMMENT_PR.owner}/${COMMENT_PR.repo}/pull/${COMMENT_PR.number}?file=${encodeURIComponent(COMMENT_FILE)}`;
 const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
-const SUBMITTED_CARD = `[data-review-card="${COMMENT_THREAD}"]`;
-const DRAFT_CARD = `[data-review-card]:not(${SUBMITTED_CARD})`;
+// F-57: this browser project's own copy of the pull request, so another project running at the same time never discards
+// or changes this one's drafts. Set in beforeAll (a worker runs one project).
+let COMMENT_PR = BASE_PR;
+let COMMENT_THREAD = BASE_THREAD;
+let OPEN_FILE = '';
+let SUBMITTED_CARD = '';
+let DRAFT_CARD = '';
 const PATCHED_PHRASE = 'second step';
 const OUTSIDE_PHRASE = 'published overview';
 
@@ -51,11 +55,16 @@ async function deleteDraft(container: Locator) {
 
 test.describe.configure({ mode: 'serial' });
 
-// Sign in once for the whole file. The app allows 20 sign-in requests a minute per address (AUTH_LIMITER), and the
-// suite's other specs sign in too: one sign-in per test here pushed a parallel spec's sign-in over the limit
-// ("?signin=busy"). Each test gets a fresh context carrying the same session cookies.
+// Sign in once for the whole file. The app limits sign-in requests a minute per address (AUTH_LIMITER; the e2e
+// environment allows more, F-57), and the suite's other specs sign in too: one sign-in per test here once pushed a
+// parallel spec's sign-in over the limit ("?signin=busy"). Each test gets a fresh context carrying the same session cookies.
 let session: Cookie[] = [];
-test.beforeAll(async ({ browser }) => {
+test.beforeAll(async ({ browser }, testInfo) => {
+  COMMENT_PR = forProject(BASE_PR, testInfo.project.name);
+  COMMENT_THREAD = threadForProject(BASE_THREAD, testInfo.project.name);
+  OPEN_FILE = `/#/${COMMENT_PR.owner}/${COMMENT_PR.repo}/pull/${COMMENT_PR.number}?file=${encodeURIComponent(COMMENT_FILE)}`;
+  SUBMITTED_CARD = `[data-review-card="${COMMENT_THREAD}"]`;
+  DRAFT_CARD = `[data-review-card]:not(${SUBMITTED_CARD})`;
   const context = await browser.newContext({ baseURL: E2E_APP_ORIGIN });
   try {
     await serveBuilt(context);

@@ -7,7 +7,7 @@ import { WriteLimiter } from '../../shared/gateway/limiter.ts';
 import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
-import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
+import { BASE_OID, COMMENT_PR, COMMENT_THREAD, FIXTURE_COUNTS, fixturePrs, forProject, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, PROJECT_COPIES, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD, threadForProject } from './fixtures.ts';
 import { commentableHunk, createMockGitHub, type MockGitHubOptions } from './handlers.ts';
 
 const API = 'https://api.github.com';
@@ -307,6 +307,52 @@ describe('mock GitHub: refuses what GitHub refuses (F-13)', () => {
     expect(await a.call('submitReview', { reviewId: a.reviewId, event: 'REQUEST_CHANGES', body: 'Please add the upgrade', expectedHeadOid: HEAD_OID }, SUBMIT_PR)).toMatchObject({ ok: true, data: { state: 'CHANGES_REQUESTED' } });
     const b = await pending(SUBMIT_PR);
     expect(await b.call('submitReview', { reviewId: b.reviewId, event: 'APPROVE', body: '', expectedHeadOid: HEAD_OID }, SUBMIT_PR)).toMatchObject({ ok: true, data: { state: 'APPROVED' } });
+  });
+});
+
+// F-57: the comment, submit and live specs each work on their own browser project's copies.
+describe('mock GitHub: one comment, submit and live pull request per browser project (F-57)', () => {
+  test('chromium keeps the base names; each other project has its own repository and thread ids', async () => {
+    const { call } = setup();
+    expect(forProject(COMMENT_PR, 'chromium')).toEqual(COMMENT_PR);
+    expect(forProject(LIVE_PR, 'firefox')).toEqual({ ...LIVE_PR, repo: 'live-docs-firefox' });
+    expect(threadForProject(SUBMIT_THREAD, 'chromium')).toBe(SUBMIT_THREAD);
+    expect(threadForProject(LIVE_THREAD, 'webkit')).toBe(`${LIVE_THREAD}_webkit`);
+    expect(() => forProject(LIVE_PR, 'chrome-s8')).toThrow(/chrome-s8/);
+    for (const project of PROJECT_COPIES) {
+      const pr = forProject(COMMENT_PR, project);
+      expect(await call('getPullRequest', {}, pr)).toMatchObject({ ok: true, data: { title: 'Update the review checklist' } });
+      const threads = await call('listThreads', { after: null }, pr);
+      if (!threads.ok) throw new Error('threads');
+      expect(threads.data.threads.map((t) => t.id)).toEqual([threadForProject(COMMENT_THREAD, project)]);
+    }
+  });
+
+  test('every thread and comment id is unique across the mock', () => {
+    const prs = fixturePrs();
+    const threads = prs.flatMap((p) => p.threads.map((t) => t.id));
+    const comments = prs.flatMap((p) => p.threads.flatMap((t) => t.comments.map((c) => c.id)));
+    expect(new Set(threads).size).toBe(threads.length);
+    expect(new Set(comments).size).toBe(comments.length);
+  });
+
+  test('a review on one project\'s copy leaves the others alone', async () => {
+    const { call, mock } = setup();
+    const firefox = forProject(SUBMIT_PR, 'firefox');
+    const created = await call('createPendingReview', { commitOid: HEAD_OID }, firefox);
+    if (!created.ok) throw new Error('create');
+    expect(await call('addDraftThread', { reviewId: created.data.reviewId, path: SUBMIT_FILE, body: 'x', subjectType: 'LINE', line: 3 }, firefox)).toMatchObject({ ok: true });
+    expect(await call('resolveThread', { threadId: threadForProject(SUBMIT_THREAD, 'firefox') }, firefox)).toMatchObject({ ok: true, data: { isResolved: true } });
+    expect(await call('submitReview', { reviewId: created.data.reviewId, event: 'APPROVE', body: '', expectedHeadOid: HEAD_OID }, firefox)).toMatchObject({ ok: true });
+    expect(mock.reviews(firefox)).toHaveLength(1);
+    for (const project of ['chromium', 'webkit']) {
+      const pr = forProject(SUBMIT_PR, project);
+      expect(mock.reviews(pr)).toEqual([]);
+      expect(await call('getPendingReview', {}, pr)).toMatchObject({ ok: true, data: null });
+      const threads = await call('listThreads', { after: null }, pr);
+      if (!threads.ok) throw new Error('threads');
+      expect(threads.data.threads.map((t) => [t.id, t.isResolved])).toEqual([[threadForProject(SUBMIT_THREAD, project), false]]);
+    }
   });
 });
 
