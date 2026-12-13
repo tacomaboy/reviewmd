@@ -1,6 +1,6 @@
 # Review-MD M1: every ruling and deferred minor
 
-Copied in order from the subagent-driven development ledger for the plan `docs/superpowers/plans/2026-12-02-reviewmd-m0-m1-review-tool.md` (branch `m0-m1-review-tool`), before that ledger is deleted. Each ruling says what was decided, why, and what it costs if it was wrong. Both lists are complete.
+Copied in order from the subagent-driven development ledger for the plan `docs/superpowers/plans/2026-12-02-reviewmd-m0-m1-review-tool.md` (branch `m0-m1-review-tool`), before that ledger is deleted. Each ruling says what was decided, why, and what it costs if it was wrong. The lists are complete.
 
 ## Rulings I made (60)
 
@@ -186,3 +186,195 @@ Copied in order from the subagent-driven development ledger for the plan `docs/s
 117. minor (deferred): pre-existing — GitHub's own UNPROCESSABLE and 409/422 text passes through plainGithubMessage to the person for refusals the app does not special-case (shared/gateway/decode.ts:88-110) (re-review G7 out-of-scope).
 118. minor (deferred): check-deploy's shared-host list is partial, so two tenants of an unlisted host (for example ngrok-free.app) pass as same-site (accepted design, F-54/F-55) (re-review G7 out-of-scope).
 119. minor (deferred): hostile-input R126 token-cap test (Source 1 < 500 ms) has a thin margin on this machine before and after the wave (single-worker max 461 / 495 ms) and failed once under two-worker load; CI may flake on it (tail T1, re-review Tail out-of-scope).
+
+## What the final whole-branch review declined (158)
+
+The final review's eight areas each listed what they examined and chose not to report, with the reason. Copied verbatim from its findings file; ruling R273 keeps these as declined.
+
+
+These are points each area examined and chose not to report, kept for the controller to rule on. A note in brackets marks a line that conflicts with or is covered by a finding.
+
+### gateway-auth (24)
+
+1. Token reaching the page, a log, an error body or a URL: none found. Tokens go only into sealed HttpOnly cookies and into Authorization headers to the configured GitHub origin with `redirect: 'manual'`. The only log line is `{ requestId, kind, op, status, ms }`.
+2. Cookie sealing (`worker/seal.ts`): AES-256-GCM, HKDF per purpose, AAD binding, random IV, previous-key support. No defect. The 32-bit kid and non-canonical base64url are already deferred (ledger 204, 205).
+3. Sign-in flow: 256-bit state compared in constant time, PKCE S256, state checked before `error`/`code`, exact `redirect_uri`, `returnTo` limited. No open redirect or login-CSRF path found.
+4. Install/authorize mix-up: the manifest sets `request_oauth_on_install` false with no `setup_url`; a stateless callback fails closed as `expired`.
+5. CSRF and origin guards on every non-navigation /api route; GET without Origin allowed only with `Sec-Fetch-Site: same-origin`; `/api/config` and `/api/csp-report` deliberately unguarded. [Conflicts with F-30, which spec-coverage reported and the verifier confirmed.]
+6. Operation catalog: typed validators, unknown keys refused, constant query text, encoded REST paths, ownership checks tie ids to the named PR.
+7. In GitHub mode a compromised page can name any PR the user can reach: accepted in spec 9.3.
+8. `getImageBlob`, `renderMarkdown` and `searchMentionable` do not verify the PR number: they stay inside the named repository with the user's own token.
+9. Write spacing not enforced in the Worker: ruled in task-9-rulings.md. [F-12 covers the vault only.]
+10. Cloudflare rate-limit bindings are approximate, and WRITE_LIMITER is keyed by session id: spec 9.2 calls these approximate dampers.
+11. Proxy timeout bounds time-to-headers only: ruled R48.
+12. Two tabs refreshing at once: Web Locks plus the gen check; in-memory fallback limits documented.
+13. Refresh skips the gen and uid/sid comparison when the access cookie is absent: normal after 8 hours; the refresh token is the credential.
+14. An access token issued just before the 30-day cap lives up to 8 hours past it: inherent and small.
+15. Plain sign-out leaves the freshly issued refresh token unrevoked: it never leaves Worker memory; spec 9.1.8.
+16. Tokens from the callback are not revoked when GET /user fails or the response is `misconfigured`: hygiene only.
+17. Any duplicated cookie name makes guarded calls answer 400 (cookie-tossing denial of service): spec 8.4 requires rejecting duplicates; the README warns about sharing the workers.dev subdomain.
+18. AUTH_LIMITER can make sign-out answer 429 without clearing cookies: the app shows the "couldn't reach the server" notice.
+19. GET /api/session needs Sec-Fetch-Site, so Safari before 16.4 cannot use GitHub sign-in: old browsers only.
+20. `pr.number` has no upper bound below 2^53: cosmetic.
+21. `deploy.mjs` passes the origin through a shell: operator's own environment.
+22. `wrangler.jsonc` has no routes and no `workers_dev: false`: set per deployment; /api on workers.dev fails the exact-Origin check.
+23. `shared/metadata.ts`: strict parsing with caps; no M1 defect.
+24. `scripts/setup-github-app.mjs`: state-checked local callback, secrets never printed, permissions match spec 9.1.10. The `.dev.vars` mode is ledger 236.
+
+### vault-own-key (22)
+
+1. Safari/WebKit storage partitioning: ruled R252 and documented in README. Nothing further found beyond VK-2 and VK-3. [The missing in-app note is F-23.]
+2. Passphrase derivation (PBKDF2-SHA256, 600,000 iterations, 16-byte salt, floor in code, 12-character minimum): matches spec 8.3.
+3. PBKDF2 iteration count not stored in the vault config: only a future-migration hazard.
+4. AES-GCM nonces: fresh 12-byte IV per encryption, AAD binds owner and kind (R50).
+5. AES-KW wrap/unwrap and HKDF from PRF output (R49): fine.
+6. Passkey registration fails closed without PRF (R52), UV required, allowCredentials pinned; orphan passkeys cosmetic.
+7. postMessage handshake, frame side: exact origin, `source === parent`, one port accepted once; no bypass.
+8. postMessage handshake, app side: port sent with exact targetOrigin; equivalent to or stronger than the spec's wording.
+9. Tokens on BroadcastChannel (`memToken`): readable only by vault-origin documents under `script-src 'self'` (R10).
+10. Nothing key-derived crosses to the app: status carries owner, login and kind only.
+11. Hash parameters on keys.html forged by a third-party link: only pre-fill, auto-close and the choice of validation PR. [The validation-PR effect is F-24.]
+12. Moving the system clock back extends the unlock window: needs device control (see F-4).
+13. TOCTOU in `getUnlocked` between tabs: very narrow, self-healing.
+14. Storage-mode switch with only frame-held memory keys skips the erase confirmation: rows stay labelled "this session only".
+15. A second Keys window does not re-route on `locked`: stale token not usable by any frame.
+16. WipeBlockedError path: delete completes when other tabs close; copy matches (R58).
+17. `persistClassic` has no UI: stricter than spec 7.1, not a defect for M1. [Spec-coverage reported this and the verifier confirmed it as F-38.]
+18. Vault CSP and assets config match 8.3, apart from keys.html framing (F-26).
+19. Cross-tab app sign-out not propagated: parked under R258 and belongs to the auth/gateway reviewer. [See F-5, F-6, F-8 and ledger 693.]
+20. Shared `vault` user key for recent PRs and prefs (R72): ruled; reported only where it compounds VK-3.
+21. Popup opened with noopener, so repeated Keys clicks open several windows: cosmetic (R55).
+22. No rate limit on passphrase attempts: guessing is offline anyway; PBKDF2 cost is the control.
+
+### render-injection (19)
+
+1. Script injection through Markdown, raw HTML and comment HTML: no reachable sink in the single DOMPurify config, text check and second address pass.
+2. URL schemes (`url.ts`): javascript, data, vbscript, control characters, backslashes, protocol-relative and scheme-only forms refused.
+3. DOM clobbering: id and name never kept; headings prefixed `user-content-`; data-* stripped from previews and comments.
+4. PR titles, paths, branches, logins: React text or textContent; the few href sinks are validated or encoded.
+5. Mermaid sandbox: `sandbox="allow-scripts"`, inert CSP, port transferred once, replies shape-checked, no window `message` listener.
+6. Mermaid directive and frontmatter overrides blocked by `secure`; securityLevel strict; mermaid 12.4.1 is above the pin.
+7. A Mermaid infinite loop freezing the tab where sandboxed frames run in-process: known and accepted (spike S8).
+8. A hostile sandbox sending an oversized reply: memory nuisance after script execution in the sandbox.
+9. Trusted Types report-only, and policy names differ from the spec: an M3 item; the inert policy stays private and ESLint bans `createPolicy` elsewhere. [Spec-text sync is in F-29.]
+10. App CSP lists GitHub image hosts no code path uses: spec 9.1 item 6 requires the list.
+11. Images on GitHub's own domains always show as placeholders: matches spec 7.12.
+12. Images inside comments replaced by "Image not shown" text: spec 7.12 covers document images only.
+13. Camo leaks view timing to the image host: same as github.com; accepted by spec 7.12.
+14. The `/sandbox/*` _headers block detaches and re-adds the CSP in one rule: Cloudflare applies unset before set. [check-deploy does not verify it; see F-55.]
+15. CSP on SPA deep links and `/sandbox/<other>` fallbacks: `/*` covers them; index.html under the sandbox CSP is inert.
+16. Document links to the app's own `/api/auth/login`: login and callback are state-bound. Handed to the auth reviewer, whose declined item 3 covers login-CSRF.
+17. The visible quote in file-level comments re-emits selected text as Markdown (`shared/metadata.ts:162`), including a lone-CR edge. Handed to the metadata or review-flow reviewer. [Not examined by any area; needs an owner.]
+18. Per-comment `sanitizeHtml` runs on the main thread without the Worker clearance used for document blocks: DoS-budget area, size caps exist; not examined in depth. [Not examined by any area; needs an owner.]
+19. When `sanitizeHtml` refuses a comment, the plain fallback shows the raw body including the hidden `<!-- reviewmd:anchor ... -->` marker: cosmetic and rare.
+
+### review-flow (21)
+
+1. Uncapped retry-after wait in the write queue: mandated by the Task 13 brief and spec 9. Only the cancel behaviour is reported (F-41).
+2. R171: after a push, every new comment in an older pending review becomes a file comment: a recorded ruling (depends on S2). Its side effect is F-39.
+3. Comments on the removed (LEFT) side shown as Outdated: spec 7.8 puts threads whose line no longer exists there.
+4. Prose line positions approximated by share of lines: known approximation (Tasks 15 and 20).
+5. Source-view comments on text with Markdown syntax highlight the whole line in Rendered: R162.
+6. The 1,000-character selection notice mentions the margin, which exists only in Source view (R161): copy nit.
+7. A lost response followed by a second press creates a duplicate comment: GitHub has no idempotency key; drafts can be deleted.
+8. Edits to a non-last comment not picked up by the digest below 100 threads: spec 7.15 promises new comments and resolution changes only.
+9. Threads with more than 100 comments show the first 100: extreme edge.
+10. A failed @mention search is cached as empty for the composer's life: participants still work (R165).
+11. Approve from an adopted review on an older commit records the approval against that commit: GitHub behaviour unconfirmed; the gate follows R185. [Depends on F-13's contract run.]
+12. `getPendingReview` throws `upstream` if GitHub returns a null commit: unconfirmed GitHub behaviour.
+13. Submit pressed while the first draft's `createPendingReview` is queued can show GitHub's conflict: narrow race, no data loss.
+14. A Comment review with stale draft cards and no summary can leave an empty pending review: narrow; the next action adopts it.
+15. `shared/diff/hunks.ts`: headers, blank lines, CRLF, no-newline marker, malformed headers checked; no wrong mapping.
+16. `routes.ts` and deep links: host anchoring, validation, encoding and the sign-in return path checked; no defect.
+17. Poller leadership, hand-over, hidden-tab delivery, back-off and the 100-thread cap: nothing beyond F-16.
+18. `usePendingReview` scope handling: nothing beyond F-42.
+19. Reply timing and draft edit/delete conflicts (R175, R177, R178, R182, R184): implemented as ruled.
+20. Resolve and Unresolve use GitHub's viewerCanResolve and viewerCanUnresolve: no defect.
+21. `canSubmit`, `unreviewedFiles` and the acknowledgement key: match R187, R188 and spec 7.9.
+
+### document-model (21)
+
+1. Bare `a&#10;b`, `&#13;`, `&#xA;`, `&NewLine;` refusal as the ledger words it: not reproduced. Only whitespace before a line ending fails (F-22).
+2. CRLF line mapping for paragraphs, lists, fenced code, front matter: correct.
+3. Single BOM, BOM plus front matter, CRLF front matter: correct; `+++` TOML front matter renders as a paragraph, as on GitHub. [The doubled BOM is F-48.]
+4. Tabs (tab-indented code, tab before a soft break): correct, nothing refused. [A tab before a decoded line ending is refused; see F-22.]
+5. Footnotes (referenced, unreferenced, duplicate, in-table): map correctly; a hoisted nested definition maps to the outer one, which is too rare to report.
+6. HTML blocks, comments, split details, tables, alerts, math, Mermaid, setext headings, lazy quotes: mapped as expected.
+7. Prose line positions are estimates rather than exact: spec 8.6 allows approximation.
+8. Quote runs missing for CRLF, quote and list paragraphs, escaped text: falls back to the block's range, which is conservative.
+9. `coversText`, `collectQuoteRuns`, `drawnWeight`, `checkDocJson`/`checkDocMap`, `analyzeSource`, blank-line indexing: linear or budgeted.
+10. `locateQuoteMatch` and `alignToSource` cost on one huge paragraph: bounded by the shared QuoteBudget.
+11. Long single lines (500 KiB paragraph): parsed in 0.36 s.
+12. 1 MiB of ordinary prose, headings, code, small tables: 0.5-1.3 s, inside the timer.
+13. `MAX_DOC_DEPTH` 80 and `nestingWork` 2,000,000: not reachable by ordinary documents.
+14. Page-side recount after the JSON round trip: no mismatch for any corpus or test document.
+15. The parse timer could fire before a queued `parsed` message if the main thread blocks for seconds: speculative.
+16. Recursive walks overflowing the stack on thousands of nesting levels: refused, which is right.
+17. Referenced footnotes drawn in place, inline HTML as text, emoji shortcodes as typed: ledgered or specified.
+18. CR characters kept in CRLF code block text: no visible difference.
+19. Source view uses CommonMark-only colouring: cosmetic.
+20. `shared/diff/hunks.ts` skipping zero-length patch lines: GitHub patches keep the leading space (ledger 178).
+21. `shared/metadata.ts` anchor JSON cap against a 1,000-character CJK quote with a long path: handed to review-flow. [Not examined by review-flow; needs an owner.]
+
+### spec-coverage (22)
+
+1. Section 7.8 gutter click to comment works only in Source view: settled by R161.
+2. Section 7.3 three-pane layout: the file list is a separate page; section 13 leaves structure to the builder.
+3. Section 7.1 mode-1 Sign out does not itself wipe keys: R71, with the `vault-keys-remain` notice. [Conflicts with F-5: the Keys window never asks to erase, and the vault stays unlocked.]
+4. `returnTo` carrying `/#/owner/repo/pull/n` in the login query string versus "private repo names never appear in request logs": ruled in Task 13; invocation logs are off.
+5. Section 9.1.7 GET without Origin when Sec-Fetch-Site is same-origin: browsers omit Origin on same-origin GET.
+6. Worker proxy with `minSpacingMs` 0: ruled in task-9-rulings.md; context for F-12 only.
+7. Proxy error envelope `{ ok:false, error, requestId }`: ruled in Task 9; generic messages.
+8. Trusted Types policy names differ from the spec: R91; spec-text update in F-29.
+9. XSS corpus built from DOMPurify bypass classes instead of its test vectors: R229.
+10. Images in comment bodies replaced by text: consistent with 9.1.13.
+11. S9 and the splice module moved to M2: stated at the top of the plan.
+12. S8 (Firefox, Safari) and S10 hardware rows still owner-to-run: recorded with Chrome results.
+13. Sections 7.5-7.7, proposals, image paste, Mermaid editing, split view, unsaved-edits store: M2.
+14. WAF, usage alert, Deploy button, custom domain: M3; mentioned in F-29.
+15. check-deploy not run by `npm run deploy` or CI: script exists and is README step 6; polish.
+16. Section 7.2 file list, removed/renamed handling, recent PRs cleared on sign-out: implemented. [True only for the app's own Sign out; see F-8. The file list loses later pages in GitHub mode; see F-1.]
+17. Section 7.9 submit rules: implemented.
+18. Sections 7.10, 7.11, 7.13, 7.14, 7.15, 7.16: implemented.
+19. Sections 8.1, 8.4, 9.1.8-10: implemented.
+20. Section 9.2 SECURITY.md contents, size cap, parse timeout, limiters: present. [SECURITY.md:23 accuracy is F-7.]
+21. No "PAT", "OAuth" or "hunk" in user-facing copy: confirmed by grep.
+22. Deep gateway, vault, sandbox, sanitizer and auth bugs: out of this pass's scope.
+
+### tests-ci-docs (17)
+
+1. Secrets in the repo: none; only fake fixtures and placeholders; `.dev.vars*` and `dist/` ignored.
+2. Lockfile integrity: all entries from registry.npmjs.org with integrity; exact direct versions; wrangler and the vite plugin within the pins. [Floors are not enforced by a test: F-27.]
+3. Install scripts: `.npmrc` sets `ignore-scripts=true`; README statement holds.
+4. `vault/public/_headers.template` not served: `.assetsignore` lists it.
+5. Stored GraphQL queries versus GitHub's schema: no invalid field found from memory; residual risk in F-13.
+6. SECURITY.md versus spec 9.2/9.3: all topics present. [`SECURITY.md:23` is inaccurate: F-7.]
+7. LICENSE: MIT present.
+8. Actions pinned by commit SHA with least permissions: matches 9.1(14); SHAs not verified offline.
+9. CI order (build, npm test, e2e): correct.
+10. Duplicate CI runs on push and pull_request, no concurrency group: cost only (ledger 151).
+11. `expectNoReports`' fixed 750 ms wait could miss a late report: too speculative.
+12. `vault-handshake.spec.ts` launches Playwright's Chromium in every project: redundant, CI installs it.
+13. XSS and Mermaid advisory corpora not running on WebKit: ruled R253; README says so.
+14. Contract workflow exposes six real tokens to `npm ci` dependencies: workflow_dispatch only, scripts off, throwaway org.
+15. `setup-github-app.mjs` and README step 5 match.
+16. Rate-limit namespace ids 1001-1003 being placeholders shared account-wide: handed to the Worker/Cloudflare reviewer. [Not examined by gateway-auth; needs an owner.]
+17. `ws` advisories: not re-checked without network; dev-only (ledger 396).
+
+### ledger-triage (12)
+
+1. Trusted Types still Report-Only on the app: enforcement is required before public launch, not for merging M1. [See F-29.]
+2. In vault mode, Sign out leaves the vault unlocked for up to 8 hours unless the user confirms in the Keys window: R71's design; folded into the 693 answer. [Conflicts with F-5, confirmed Important.]
+3. Worker-mode cross-tab account switch: deferred under 559 and 693. [Conflicts with F-6, confirmed Important.]
+4. `logoutEverywhere` returning 204 when it revoked nothing: folded into LG-699. [Now F-7, together with GW-2.]
+5. Ledger 457, 458, 459 (Source-view highlighting and timing): deferred. [457 is fixed in F-50.]
+6. Ledger 520 (coarse-clock date budget): deferred.
+7. Ledger 606 (compareHeads without a byte cap): fails closed.
+8. Ledger 173 (vault bind cache holding raw tokens): no cross-origin exposure. [Touch with F-40.]
+9. Ledger 203 (`serializeCookie` attribute injection): no untrusted caller; NaN maxAge impossible.
+10. Ledger 396 and 480 (`ws` advisory): dev-only; production audit 0.
+11. Ledger 696 (README placeholder deploy): transient, fails closed.
+12. LG-669's mechanism was not verified directly because a scratch test file was not allowed; LG-455 and LG-456 were confirmed with a remark-gfm probe. [DOC-1's verifier ran the probe; see F-22.]
+
+---
+
