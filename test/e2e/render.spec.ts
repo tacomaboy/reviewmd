@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 import { expect, test } from '@playwright/test';
 import { HEAD_OID } from '../mock-github/fixtures.ts';
-import { expectNoReports, reportingHeaders, serveBuilt, signIn, watch } from './built-app';
+import { expectNoReports, reportingHeaders, serveBuilt, serveFileText, signIn, watch } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
 // The built app under its real CSP (see built-app.ts; global-setup.ts builds it).
@@ -63,6 +63,50 @@ test('spec.md renders under the real policy: headings, table, callout, chips, hi
   expect(seen.enforced).toEqual([]);
   expect(seen.console).toEqual([]);
   // The trusted-types policy is report-only for now, and the document view (and its Worker) already satisfies it.
+  expect(seen.reportOnly).toEqual([]);
+  await expectNoReports(page, served);
+});
+
+// F-20: GitHub draws a task list item's box, ticked or not. Here the box is drawn by the stylesheet in front of the item's
+// first paragraph, with its state in words for screen readers; nothing is added to the document's text or DOM.
+test('F-20: task list items show their box, ticked or not, and say which to a screen reader', async ({ page }) => {
+  const served = await serveBuilt(page.context());
+  const seen = await watch(page);
+  await serveFileText(page.context(), () => '# Tasks\n\n- [ ] Rotate the signing key\n- [x] Write the release notes\n- A plain item\n\n'
+    + '1. [x] Ordered and done\n2. [ ] Ordered and open\n\n- [ ] Spread and open\n\n- [x] Spread and done\n');
+  await signIn(page);
+  await page.goto('/#/acme/docs/pull/1?file=docs%2Fspec.md');
+  const doc = page.locator('[data-role="doc-body"]');
+  await expect(doc.locator('h1')).toHaveText('Tasks');
+  const items = doc.locator('li[data-item-type="task"]');
+  await expect(items).toHaveCount(6);
+  const marks = await doc.locator('li').evaluateAll((lis) => lis.map((li) => {
+    const p = li.querySelector(':scope > p');
+    const before = p ? getComputedStyle(p, '::before') : null;
+    return {
+      text: li.textContent, checked: li.getAttribute('data-checked'), content: before?.content ?? 'none',
+      width: before ? parseFloat(before.width) : 0, background: before?.backgroundColor ?? '',
+    };
+  }));
+  const task = marks.filter((m) => m.checked !== null);
+  expect(task.map((m) => m.checked)).toEqual(['false', 'true', 'true', 'false', 'false', 'true']);
+  for (const m of task) {
+    expect(m.content, m.text ?? '').toMatch(m.checked === 'true' ? /\/\s*"Checked"$/ : /\/\s*"Not checked"$/);
+    expect(m.width, m.text ?? '').toBeGreaterThan(8); // a box is drawn
+  }
+  // ticked and open boxes look different
+  expect(new Set(task.map((m) => `${m.checked} ${m.background}`)).size).toBe(2);
+  // a plain item draws nothing in front of its text
+  expect(marks.find((m) => m.text === 'A plain item')?.content).toMatch(/^(none|normal)$/);
+  // The document's text is unchanged: the state is not part of it.
+  await expect(items.first()).toHaveText('Rotate the signing key');
+  const snapshot = await doc.locator('ul').first().ariaSnapshot();
+  expect(snapshot).toContain('Not checked Rotate the signing key');
+  expect(snapshot).toContain('Checked Write the release notes');
+  expect(snapshot).toContain('A plain item');
+  expect(snapshot).not.toContain('checked A plain item');
+  expect(seen.enforced).toEqual([]);
+  expect(seen.console).toEqual([]);
   expect(seen.reportOnly).toEqual([]);
   await expectNoReports(page, served);
 });

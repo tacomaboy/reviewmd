@@ -47,13 +47,33 @@ type PreviewImage = {
   imgLoaded: boolean | null;
   variantLoaded: boolean;
   fallback: { href: string; order: number } | null;
+  /** F-43: where a loaded address's placeholder leads (img originals first), if the browser still fails to load it. */
+  loadedFallback: { href: string; order: number } | null;
+  watchingErrors: boolean;
 };
 
 function wrapPreviewImage(element: Element, img: Element | null): PreviewImage {
   const wrapper = document.createElement('span');
   element.replaceWith(wrapper);
   wrapper.append(element);
-  return { element, img, wrapper, pending: 0, imgLoaded: null, variantLoaded: false, fallback: null };
+  return { element, img, wrapper, pending: 0, imgLoaded: null, variantLoaded: false, fallback: null, loadedFallback: null, watchingErrors: false };
+}
+
+/**
+ * F-43: a loaded address can still fail in the browser (camo answers 404). The image then shows what a placeholder shows:
+ * its description, with no address left on it or its sources, inside a link to the original. The listener is on the
+ * img, which reports the failure of whichever address it chose.
+ */
+function watchPreviewErrors(image: PreviewImage): void {
+  const { img, element } = image;
+  if (image.watchingErrors || img === null) return;
+  image.watchingErrors = true;
+  img.addEventListener('error', () => {
+    img.removeAttribute('src');
+    if (element !== img) for (const source of element.querySelectorAll('source')) source.removeAttribute('srcset');
+    const best = [image.loadedFallback, image.fallback].filter((f) => f !== null).sort((a, b) => a.order - b.order)[0];
+    if (best !== undefined) linkPreviewPlaceholder(image, best.href);
+  }, { once: true });
 }
 
 function linkPreviewPlaceholder(image: PreviewImage, href: string): void {
@@ -98,11 +118,14 @@ function loadPreviewImages(box: HTMLElement, addresses: ReadonlyArray<string | n
       const loaded = r.kind !== 'placeholder' && isImageAddress(r.url);
       if (el === image.img) image.imgLoaded = loaded;
       else if (loaded) image.variantLoaded = true;
+      // Prefer img originals over sources, in document order within each group.
+      const order = isSource ? addresses.length + index : index;
       if (loaded) {
+        if (typeof r.href === 'string' && isImagePlaceholderHref(r.href)
+          && (image.loadedFallback === null || order < image.loadedFallback.order)) image.loadedFallback = { href: r.href, order };
+        watchPreviewErrors(image);
         el.setAttribute(isSource ? 'srcset' : 'src', r.url);
       } else if (r.kind === 'placeholder' && r.href !== null && isImagePlaceholderHref(r.href)) {
-        // Prefer img originals over sources, in document order within each group.
-        const order = isSource ? addresses.length + index : index;
         if (image.fallback === null || order < image.fallback.order) image.fallback = { href: r.href, order };
       }
       if (--image.pending === 0 && !(image.imgLoaded ?? image.variantLoaded) && image.fallback !== null) {

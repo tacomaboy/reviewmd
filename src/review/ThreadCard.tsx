@@ -244,6 +244,21 @@ function ResolveControl({ actions, thread, onResolved }: { actions: CommentActio
   </>;
 }
 
+/**
+ * H3 (R272): a comment's HTML is sanitized on the main thread, one comment at a time, and the cost grows with its tags,
+ * faster than linearly when they nest. GitHub caps a comment at 65,536 characters, which can still come back as over
+ * 20,000 nested tags (about 1.3 s for one comment in Chromium here). A comment with more tags than this is shown as its
+ * text, as when its HTML cannot be shown; at this many, the slowest shape measured took 65-70 ms.
+ */
+export const MAX_COMMENT_TAGS = 4_096;
+
+/** Whether `html` has more than MAX_COMMENT_TAGS tags (every tag starts with `<`); stops counting past the cap. */
+function overTagCap(html: string): boolean {
+  let tags = 0;
+  for (let i = html.indexOf('<'); i !== -1; i = html.indexOf('<', i + 1)) if (++tags > MAX_COMMENT_TAGS) return true;
+  return false;
+}
+
 function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; first?: boolean }) {
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -251,9 +266,15 @@ function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prU
     return schedule(() => {
       const el = body.current;
       if (!el) return;
-      const html = sanitizeHtml(comment.bodyHtml);
+      const html = overTagCap(comment.bodyHtml) ? null : sanitizeHtml(comment.bodyHtml);
       for (const img of html?.querySelectorAll('img') ?? []) {
         img.replaceWith(document.createTextNode(imagePlaceholderText(img.getAttribute('alt') ?? '')));
+      }
+      // F-9: a card is narrow, and sizes written for GitHub's wide column only push its content out (the stylesheet
+      // confines whatever is left to the card); alignment stays.
+      for (const el of html?.querySelectorAll('[width], [height]') ?? []) {
+        el.removeAttribute('width');
+        el.removeAttribute('height');
       }
       el.replaceChildren(html ?? document.createTextNode(comment.body));
       el.dataset.body = html === null ? 'plain' : 'html';

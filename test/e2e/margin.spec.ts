@@ -104,3 +104,83 @@ test('2,000 threads on one line stay under the 1,500 ms main-thread bar in the b
   await page.getByRole('button', { name: 'Source', exact: true }).click();
   await expect(page.locator('.cm-earmark-gutter').getByLabel('8000 comments', { exact: true })).toBeVisible();
 });
+
+// F-9: comment HTML is drawn in a card beside the document. However a commenter sizes, aligns or fills it, nothing of it
+// may paint over the document or take its clicks, and the page must not scroll sideways because of it.
+const LAYOUT_BODIES = [
+  '<table align="right" width="2500"><tr><td height="3000"><a href="https://evil.example/">Click here</a> text</td></tr></table>',
+  `<table align="right"><tr><td>${'W'.repeat(400)}</td></tr></table><p>After a right-aligned table holding one long word.</p>`,
+  `<table><tr><td><pre><code>${'wide '.repeat(600)}</code></pre></td></tr></table>`,
+  `<hr width="5000"><p align="center">Centred</p><div align="right">${'Long-word-'.repeat(120)}</div>`,
+  `<table align="left" width="1800"><tr><td width="1800">${'cell '.repeat(50)}</td></tr></table>`,
+];
+
+test('F-9: nothing in a comment paints or takes clicks outside its card, however its HTML is sized or aligned', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 700 });
+  await serveBuilt(page.context());
+  const seen = await watch(page);
+  await serveFileText(page.context(), () => `# Guide\n\n${'The document under the cards keeps its own clicks. '.repeat(60)}\n\n${'More text. '.repeat(200)}\n`);
+  const pr = fixturePrs().find((p) => p.owner === 'acme' && p.repo === 'docs' && p.number === 1)!;
+  const base = pr.threads.find((t) => t.id === 'PRRT_line')!;
+  const threads = [LAYOUT_BODIES.slice(0, 3), LAYOUT_BODIES.slice(3)].map((bodies, t) => ({
+    ...base, id: `PRRT_layout_${t}`,
+    comments: { nodes: bodies.map((bodyHTML, i) => ({ ...base.comments[0], id: `PRRC_layout_${t}_${i}`, body: 'A comment.', bodyHTML })) },
+  }));
+  await page.context().route(`${E2E_APP_ORIGIN}/api/gh/op`, async (route) => {
+    const request = route.request().postDataJSON() as { op: string } | null;
+    if (request?.op !== 'listThreads') { await route.fallback(); return; }
+    const reviewThreads = { nodes: threads, pageInfo: { endCursor: null, hasNextPage: false } };
+    await route.fulfill({ json: { data: { repository: { pullRequest: { reviewThreads } } } }, headers: { 'X-RMD-Raw': '1' } });
+  });
+  await signIn(page);
+  await page.goto('/#/acme/docs/pull/1?file=docs%2Fguide.md');
+  const bodies = page.locator('[data-review-card^="PRRT_layout"] .rmd-comment-body[data-body="html"]');
+  await expect(bodies).toHaveCount(LAYOUT_BODIES.length);
+  await expect(page.locator('[data-review-card^="PRRT_layout"] .rmd-comment-body a', { hasText: 'Click here' })).toHaveCount(1);
+
+  // What each element of a comment can paint: its box, cut by every box above it (up to the card) that clips.
+  const escapes = await page.evaluate(() => {
+    const out: string[] = [];
+    for (const card of Array.from(document.querySelectorAll('[data-review-card^="PRRT_layout"]'))) {
+      const box = card.getBoundingClientRect();
+      for (const el of Array.from(card.querySelectorAll('.rmd-comment-body, .rmd-comment-body *'))) {
+        const r = el.getBoundingClientRect();
+        let [left, top, right, bottom] = [r.left, r.top, r.right, r.bottom];
+        for (let a = el.parentElement; a !== null && a !== card; a = a.parentElement) {
+          const style = getComputedStyle(a);
+          if (style.overflowX === 'visible' && style.overflowY === 'visible' && !/paint|strict|content/.test(style.contain)) continue;
+          const c = a.getBoundingClientRect();
+          [left, top, right, bottom] = [Math.max(left, c.left), Math.max(top, c.top), Math.min(right, c.right), Math.min(bottom, c.bottom)];
+        }
+        if (right <= left || bottom <= top) continue;
+        if (left < box.left - 0.5 || right > box.right + 0.5 || top < box.top - 0.5 || bottom > box.bottom + 0.5) {
+          out.push(`${card.getAttribute('data-review-card')} ${el.localName}: ${[left, top, right, bottom].map(Math.round).join(',')} outside ${[box.left, box.top, box.right, box.bottom].map(Math.round).join(',')}`);
+        }
+      }
+    }
+    return out;
+  });
+  expect(escapes).toEqual([]);
+
+  // The document beside each card still takes its own clicks, and the page does not scroll sideways.
+  for (const id of ['PRRT_layout_0', 'PRRT_layout_1']) {
+    const card = page.locator(`[data-review-card="${id}"]`);
+    await card.scrollIntoViewIfNeeded();
+    const hits = await card.evaluate((el) => {
+      const doc = document.querySelector('[data-role="doc-body"]')!.getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      const out: string[] = [];
+      for (let y = Math.max(box.top, 0) + 4; y < Math.min(box.bottom, window.innerHeight) - 4; y += 24) {
+        for (let x = doc.left + 4; x < doc.right - 4; x += 24) {
+          const hit = document.elementFromPoint(x, y);
+          if (hit?.closest('[data-review-card]')) out.push(`${Math.round(x)},${Math.round(y)} ${hit.localName}`);
+        }
+      }
+      return out;
+    });
+    expect(hits, id).toEqual([]);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+  expect(seen.enforced).toEqual([]);
+  expect(seen.console).toEqual([]);
+});

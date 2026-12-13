@@ -49,6 +49,48 @@ describe('htmlBlockView', () => {
     expect(dom.querySelector('a > picture')?.parentElement?.getAttribute('href')).toBe(href);
   });
 
+  // F-43: an address the loader made can still fail in the browser (camo answers 404). The preview image then shows its
+  // description, as a placeholder does, inside a link to the original; the wrapper is swapped, so the count stays.
+  test('a preview image that fails to load becomes a placeholder link to the original', async () => {
+    const doc = (await createDocParser())('<div><img src="https://ci.example/badge.svg" alt="build status"></div>\n');
+    const camo = 'https://camo.githubusercontent.com/badge';
+    const slots: ImageSlots = { watch: (_el, src, apply) => { apply({ kind: 'camo', url: camo, href: src }); } };
+    const dom = draw(htmlBlockView(undefined, () => true, undefined, slots), doc.child(0));
+    const img = dom.querySelector('img')!;
+    expect(img.getAttribute('src')).toBe(camo);
+    const nodes = dom.querySelectorAll('*').length;
+    img.dispatchEvent(new Event('error'));
+    expect(img.hasAttribute('src')).toBe(false);
+    const link = img.parentElement!;
+    expect(link.localName).toBe('a');
+    expect(link.getAttribute('href')).toBe('https://ci.example/badge.svg');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(dom.querySelectorAll('*').length).toBe(nodes);
+  });
+
+  test('a picture whose loaded source fails shows its img description inside a link, with no address left on it', async () => {
+    const doc = (await createDocParser())('<div><picture><source srcset="dark.png"><img src="fallback.png" alt="Logo"></picture></div>\n');
+    const slots: ImageSlots = { watch: (_el, src, apply) => {
+      apply({ kind: 'camo', url: `https://camo.githubusercontent.com/${src}`, href: `https://example.com/${src}` });
+    } };
+    const dom = draw(htmlBlockView(undefined, () => true, undefined, slots), doc.child(0));
+    dom.querySelector('img')!.dispatchEvent(new Event('error'));
+    expect(dom.querySelector('img')!.hasAttribute('src')).toBe(false);
+    expect(dom.querySelector('source')!.hasAttribute('srcset')).toBe(false);
+    // the img's own original is preferred, as for placeholders
+    expect(dom.querySelector('a > picture')?.parentElement?.getAttribute('href')).toBe('https://example.com/fallback.png');
+  });
+
+  test('a failed preview image inside a link keeps the author\'s link and only loses its address', async () => {
+    const doc = (await createDocParser())('<div><a href="https://example.com/ci"><img src="https://ci.example/badge.svg" alt="ci"></a></div>\n');
+    const slots: ImageSlots = { watch: (_el, src, apply) => { apply({ kind: 'camo', url: 'https://camo.githubusercontent.com/x', href: src }); } };
+    const dom = draw(htmlBlockView(undefined, () => true, undefined, slots), doc.child(0));
+    dom.querySelector('img')!.dispatchEvent(new Event('error'));
+    expect(dom.querySelector('img')!.hasAttribute('src')).toBe(false);
+    expect(dom.querySelectorAll('a')).toHaveLength(1);
+    expect(dom.querySelector('a')!.getAttribute('href')).toBe('https://example.com/ci');
+  });
+
   test('a preview placeholder gives the link a label and preserves missing and empty alt attributes', async () => {
     const doc = (await createDocParser())('<div><img src="missing.png"><img src="empty.png" alt=""></div>\n');
     const slots: ImageSlots = { watch: (_el, src, apply) => { apply({ kind: 'placeholder', href: `https://example.com/${src}` }); } };

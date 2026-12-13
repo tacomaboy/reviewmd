@@ -87,6 +87,38 @@ describe('image view', () => {
     expect(dom.hasAttribute('href')).toBe(false);
   });
 
+  // F-43: camo (or the browser) can still fail to deliver an address the loader made. The image then goes back to the
+  // placeholder, with the link to the original the loader handed over, and stays two nodes.
+  for (const [kind, url] of [['camo', `https://camo.githubusercontent.com/${'ab'.repeat(20)}/cd`], ['blob', 'blob:http://localhost:3000/abc']] as const) {
+    test(`a ${kind} image that fails to load becomes the placeholder that opens the original`, () => {
+      const { s, seen } = slots();
+      const dom = draw(node('https://ci.example/badge.svg', 'build status'), s);
+      seen[0]!.apply({ kind, url, href: 'https://ci.example/badge.svg' });
+      const img = dom.querySelector('img')!;
+      img.dispatchEvent(new Event('error'));
+      expect(dom.querySelector('img')).toBeNull();
+      expect(dom.textContent).toBe('Image not shown: build status');
+      expect(dom.getAttribute('href')).toBe('https://ci.example/badge.svg');
+      expect(dom.getAttribute('target')).toBe('_blank');
+      expect(dom.getAttribute('rel')).toBe('noopener noreferrer nofollow');
+      expect(count(dom)).toBe(DRAWN.image);
+      img.dispatchEvent(new Event('error')); // once only
+      expect(count(dom)).toBe(DRAWN.image);
+    });
+  }
+
+  test('a failed image inside a link, or with nothing to open, is the placeholder text with no address of its own', () => {
+    for (const [inLink, href] of [[true, 'https://ci.example/badge.svg'], [false, null], [false, 'javascript:alert(1)']] as const) {
+      const { s, seen } = slots();
+      const dom = draw(node('x.png', 'Badge', '', inLink), s);
+      seen[0]!.apply({ kind: 'camo', url: `https://camo.githubusercontent.com/${'ab'.repeat(20)}`, href });
+      dom.querySelector('img')!.dispatchEvent(new Event('error'));
+      expect(dom.textContent).toBe('Image not shown: Badge');
+      expect(dom.hasAttribute('href'), String(href)).toBe(false);
+      expect(count(dom)).toBe(DRAWN.image);
+    }
+  });
+
   test('without a loader nothing is fetched and the description is shown', () => {
     const dom = draw(node('img/a.png', 'A chart'));
     expect(dom.textContent).toBe('Image: A chart');

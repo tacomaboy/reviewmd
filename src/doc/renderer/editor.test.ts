@@ -21,6 +21,17 @@ async function open(markdown: string, o: { mermaid?: MermaidRenderer; links?: { 
 }
 const SPEC = ['---', 'title: t', '---', '', '# Heading', '', '| a | b |', '| - | - |', '| 1 | 2 |', '', '> [!NOTE]', '> careful', '', '```js', 'const x = 1;', '```', '', '<div onclick="alert(1)" class="x">raw <b>html</b></div>', '', '$$', 'x^2', '$$', '', 'text', ''].join('\n');
 
+/**
+ * Replaces URL.createObjectURL and URL.revokeObjectURL. The stand-in is still URL's constructor: happy-dom parses an
+ * image's address with it, and an address it cannot parse fails the image, which then shows its placeholder (F-43).
+ */
+function stubObjectUrls(create: () => string, revoke: (url: string) => void = () => {}): void {
+  vi.stubGlobal('URL', class extends URL {
+    static override createObjectURL = create;
+    static override revokeObjectURL = revoke;
+  });
+}
+
 describe('createReviewEditor', () => {
   test('renders headings, tables, alert callout, chips and highlighted code; nothing editable, nothing scripted', async () => {
     const { el, ed } = await open(SPEC);
@@ -210,7 +221,7 @@ ${deep}
       fakeIO();
       const made: string[] = [];
       const revoked: string[] = [];
-      vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => { const u = `blob:${location.origin}/${made.length + 1}`; made.push(u); return u; }, revokeObjectURL: (u: string) => revoked.push(u) }));
+      stubObjectUrls(() => { const u = `blob:${location.origin}/${made.length + 1}`; made.push(u); return u; }, (u) => { revoked.push(u); });
       const { gw, ops } = gateway();
       const el = document.createElement('div');
       document.body.append(el);
@@ -231,7 +242,7 @@ ${deep}
 
     test('the drawn weight is what the Worker counted, before and after images load', async () => {
       fakeIO();
-      vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => `blob:${location.origin}/x`, revokeObjectURL: () => {} }));
+      stubObjectUrls(() => `blob:${location.origin}/x`);
       const { gw, ops } = gateway();
       const el = document.createElement('div');
       document.body.append(el);
@@ -309,7 +320,7 @@ ${deep}
 
     test('Markdown, preview images and picture sources share the same 200 slots in document order', async () => {
       fakeIO();
-      vi.stubGlobal('URL', Object.assign(Object.create(URL), { createObjectURL: () => `blob:${location.origin}/x`, revokeObjectURL: () => {} }));
+      stubObjectUrls(() => `blob:${location.origin}/x`);
       const { gw, ops } = gateway();
       const el = document.createElement('div');
       document.body.append(el);

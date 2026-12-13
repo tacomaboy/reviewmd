@@ -15,7 +15,7 @@ export const IMAGE_SHA = '9'.repeat(40);
 export const IMAGE_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 export const IMAGE_PR = { owner: 'acme', repo: 'image-docs', number: 1 };
-export const IMAGE_DOCS = { formats: 'docs/images.md', cap: 'docs/image-cap.md', bomb: 'docs/image-bomb.md' };
+export const IMAGE_DOCS = { formats: 'docs/images.md', cap: 'docs/image-cap.md', bomb: 'docs/image-bomb.md', wide: 'docs/image-wide.md' };
 export const MAPPED_IMAGE = 'https://images.example.invalid/mapped.png';
 export const UNMAPPED_IMAGE = 'https://images.example.invalid/unmapped.png';
 export const CAMO_IMAGE = 'https://camo.githubusercontent.com/e2e-image';
@@ -32,6 +32,14 @@ const IMAGE_MD = [
   '<p><img alt="Missing preview image" src="assets/missing.png" width="48" height="48"></p>',
 ].join('\n\n') + '\n';
 
+/** F-21: a 3,000 px wide screenshot (in Markdown and in a preview) and an SVG that declares 60,000 px; F-44: an animated SVG. */
+const IMAGE_WIDE_MD = [
+  '![Wide screenshot](assets/wide.png)',
+  '![Huge drawing](assets/huge.svg)',
+  '<p><img alt="Wide preview image" src="assets/wide.png"></p>',
+  '![Animated drawing](assets/animated.svg)',
+].join('\n\n') + '\n';
+
 const IMAGE_CAP_MD = Array.from({ length: 201 }, (_, i) => {
   const name = i === 199 ? 'last-allowed.png' : i === 200 ? 'over-cap.png' : 'pixel.png';
   return `Before ![Slot ${i + 1}](assets/${name}) after.\n\n`;
@@ -43,6 +51,10 @@ let imageBlobs: Promise<ImageBlob[]> | undefined;
 /** The image PR's tree and git blobs share these bytes and sizes. Generate the compressed PNGs once on demand. */
 export function fixtureImageBlobs(): Promise<ImageBlob[]> {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="5" height="7" onload="void(0)"><script>void(0)</script><rect width="5" height="7"/></svg>';
+  const hugeSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="60000" height="60000"><rect width="60000" height="60000" fill="#0969da"/></svg>';
+  const animatedSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><style>.spin{fill:#cf222e;animation:spin 16ms infinite linear}'
+    + '@keyframes spin{to{transform:rotate(360deg)}}</style><rect class="spin" width="40" height="40">'
+    + '<animate attributeName="x" values="0;9" dur="16ms" repeatCount="indefinite"/></rect></svg>';
   const assets = [
     { name: 'pixel.png', sha: '1'.repeat(40), bytes: () => solidPng(2, 3) },
     { name: 'diagram.svg', sha: '2'.repeat(40), bytes: () => new TextEncoder().encode(svg) },
@@ -51,6 +63,9 @@ export function fixtureImageBlobs(): Promise<ImageBlob[]> {
     { name: 'last-allowed.png', sha: '5'.repeat(40), bytes: () => solidPng(5, 2) },
     { name: 'over-cap.png', sha: '6'.repeat(40), bytes: () => solidPng(6, 2) },
     { name: 'large.png', sha: BOMB_SHA, bytes: () => solidPng(8192, 4097) },
+    { name: 'wide.png', sha: '9'.repeat(40), bytes: () => solidPng(3000, 40) },
+    { name: 'huge.svg', sha: 'a1'.repeat(20), bytes: () => new TextEncoder().encode(hugeSvg) },
+    { name: 'animated.svg', sha: 'a2'.repeat(20), bytes: () => new TextEncoder().encode(animatedSvg) },
   ];
   return imageBlobs ??= Promise.all(assets.map(async ({ name, sha, bytes }) => {
     const data = Buffer.from(await bytes());
@@ -439,6 +454,7 @@ export function fixturePrs(): FixturePr[] {
     base({ ...IMAGE_PR, title: 'Review image loading', files: [
       imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
       imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),
+      imageDoc(IMAGE_DOCS.wide, IMAGE_WIDE_MD, 'd'),
     ] }),
     // Nothing to open: a source file and a removed Markdown file.
     base({ owner: 'acme', repo: 'docs', number: 2, title: 'Remove the old doc', files: [appFile(), oldFile()] }),

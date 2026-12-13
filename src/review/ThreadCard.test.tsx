@@ -8,7 +8,7 @@ import { sanitizeHtml } from '../doc/sanitize';
 import { getPrefs, setPrefs } from '../storage/prefs';
 import { renderedTops } from './geometry';
 import { Margin, useShowResolved, type ReviewGeometry } from './Margin';
-import { ThreadCard, type CommentActions } from './ThreadCard';
+import { MAX_COMMENT_TAGS, ThreadCard, type CommentActions } from './ThreadCard';
 import type { Placement, ReviewComment, ReviewThread } from './threads';
 
 vi.mock('../doc/sanitize', { spy: true });
@@ -193,6 +193,43 @@ test('GitHub emoji and user attachments become image placeholders', () => {
   const body = host.querySelector('.rmd-comment-body');
   expect([...body!.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['Hello Image not shown: :octocat:', 'Image not shown']);
   expect(body?.querySelector('img, [src], [srcset]')).toBeNull();
+});
+
+// F-9: a comment is drawn in a narrow card. Pixel sizes written for GitHub's wide column are dropped, so nothing in a
+// comment asks to be wider or taller than its card (the stylesheet confines what is left; test/e2e/margin.spec.ts).
+test('comment HTML keeps its alignment but no width or height', () => {
+  const bodyHtml = '<table align="right" width="2500"><tr><td height="3000" width="900"><a href="https://example.com/x">x</a> text</td></tr></table>'
+    + '<hr width="5000"><p align="center">Centred</p>';
+  const p = placement('first', [comment(0, { bodyHtml })]);
+  act(() => root.render(<Review placements={[p]}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  const body = host.querySelector('.rmd-comment-body')!;
+  expect(body.getAttribute('data-body')).toBe('html');
+  expect(body.querySelector('[width], [height]')).toBeNull();
+  expect(body.querySelector('table')?.getAttribute('align')).toBe('right');
+  expect(body.querySelector('p')?.getAttribute('align')).toBe('center');
+  expect(body.querySelector('td')?.textContent).toBe('x text');
+});
+
+// H3 (R272): sanitizing runs on the main thread and its cost grows with the tags (faster than linearly when they nest).
+// A comment whose HTML has more tags than MAX_COMMENT_TAGS is shown as its text, as when its HTML cannot be shown.
+test('a comment with more than MAX_COMMENT_TAGS tags is shown as its text', () => {
+  const at = '<p>' + '<b>a</b>'.repeat((MAX_COMMENT_TAGS - 2) / 2) + '</p>';
+  const over = at + '<br>';
+  expect(at.split('<').length - 1).toBe(MAX_COMMENT_TAGS);
+  const p = placement('first', [comment(0, { bodyHtml: at, body: 'At the cap' }), comment(1, { bodyHtml: over, body: '**Over** the cap' })]);
+  act(() => root.render(<Review placements={[p]}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  const [first, second] = Array.from(host.querySelectorAll('.rmd-comment-body'));
+  expect(first!.getAttribute('data-body')).toBe('html');
+  expect(first!.querySelectorAll('b')).toHaveLength((MAX_COMMENT_TAGS - 2) / 2);
+  expect(second!.getAttribute('data-body')).toBe('plain');
+  expect(second!.textContent).toBe('**Over** the cap');
+  expect(second!.childElementCount).toBe(0);
+  // the same HTML under the cap would have been shown
+  expect(sanitizeHtml(over)?.querySelectorAll('b, br')).toHaveLength((MAX_COMMENT_TAGS - 2) / 2 + 1);
 });
 
 test('the margin saves Show resolved and navigates with n and p outside text fields', () => {

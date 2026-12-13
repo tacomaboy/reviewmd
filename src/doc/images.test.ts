@@ -255,6 +255,54 @@ describe('svgToDataUrl', () => {
     expect(svg).toContain('<style>.st0{fill:#f00}</style>');
     expect(svg).toContain('class="st0"');
   });
+  // F-44 (R269): nothing in an SVG image moves. SMIL animation elements go, and so do the animation and transition
+  // properties and the @keyframes rules of its styles, wherever they are written; the rest of the styling stays.
+  test('SMIL animation elements are removed, whatever their case', () => {
+    const svg = decode(svgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1">'
+      + '<animate attributeName="x" values="0;9" dur="1s" repeatCount="indefinite"/>'
+      + '<animateTransform attributeName="transform" type="rotate" values="0;360" dur="1s"/>'
+      + '<animateMotion dur="1s" path="M0,0 L9,9"><mpath href="#p"/></animateMotion>'
+      + '<animateColor attributeName="fill" values="red;blue" dur="1s"/><set attributeName="fill" to="red"/>'
+      + '<ANIMATETRANSFORM attributeName="transform" type="scale" values="1;2" dur="1s"/>'
+      + '<discard begin="1s"/></rect><path id="p" d="M0,0"/></svg>')!);
+    expect(svg).not.toMatch(/<(animate|animateTransform|animateMotion|animateColor|set|mpath|discard)\b/i);
+    expect(svg).toContain('<rect width="1" height="1"');
+    expect(svg).toContain('<path id="p"');
+  });
+  test('@keyframes and animation or transition declarations leave a <style>; the other rules stay', () => {
+    const svg = decode(svgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg"><style>'
+      + '.st0{fill:#f00;animation:spin 16ms infinite linear}'
+      + '@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}'
+      + '@-webkit-keyframes spin{from{opacity:0}}'
+      + '@media (min-width:1px){.st1{stroke:#00f;-webkit-animation-name:spin;transition:fill 1s}@keyframes pulse{from{opacity:1}}}'
+      + '</style><rect class="st0" width="1" height="1"/><rect class="st1" width="1" height="1"/></svg>')!);
+    expect(svg).not.toMatch(/keyframes|animation|transition/i);
+    expect(svg).toMatch(/\.st0\s*\{\s*fill:/);
+    expect(svg).toMatch(/\.st1\s*\{\s*stroke:/);
+    expect(svg).toContain('class="st0"');
+  });
+  test('animation or transition in a style attribute is removed; the rest of the attribute stays', () => {
+    const svg = decode(svgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg">'
+      + '<rect style="fill: red; animation: spin 1s infinite" width="1" height="1"/>'
+      + '<circle style="transition: r 1s" r="1"/><g style="opacity: 0.5"/></svg>')!);
+    expect(svg).not.toMatch(/animation|transition/i);
+    expect(svg).toMatch(/<rect style="fill: red;?"/);
+    expect(svg).not.toMatch(/<circle[^>]*style=/);
+    expect(svg).toContain('style="opacity: 0.5"');
+  });
+  test('a style the CSS parser cannot take apart is dropped whole when it may animate', () => {
+    const real = globalThis.CSSStyleSheet;
+    vi.stubGlobal('CSSStyleSheet', undefined);
+    try {
+      const svg = decode(svgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:red;anim\\61tion:spin 1s}</style>'
+        + '<style>.b{fill:blue}</style><rect class="a" width="1" height="1" style="anim\\61tion:spin 1s"/></svg>')!);
+      expect(svg).not.toMatch(/anim|\\61/i);
+      expect(svg).toContain('<style>.b{fill:blue}</style>');
+      expect(svg).not.toContain('style="');
+    } finally {
+      vi.stubGlobal('CSSStyleSheet', real);
+    }
+  });
   test('case-sensitive SVG attributes, gradients and filters survive', () => {
     const url = svgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">'
       + '<defs><linearGradient id="g"><stop offset="0" stop-color="red"/></linearGradient>'
@@ -344,7 +392,9 @@ describe('ImageLoader', () => {
     const a = await loader.load('a.png');
     const b = await loader.load('./b.png');
     expect(a.kind).toBe('blob');
-    expect(b).toEqual(a);
+    // F-43: one blob for both paths, and each keeps its own GitHub page for when the image still fails to load
+    expect(a).toEqual({ kind: 'blob', url: (a as { url: string }).url, href: blobUrl('docs/a.png') });
+    expect(b).toEqual({ ...a, href: blobUrl('docs/b.png') });
     expect(types).toEqual(['image/png']);
     expect(g.calls.filter((c) => c.op === 'getImageBlob')).toHaveLength(1);
     expect(g.calls.every((c) => c.pr === PR)).toBe(true);
@@ -430,6 +480,7 @@ describe('ImageLoader', () => {
     const b = await loader.load('https://unmapped.example/b.png');
     expect(a.kind).toBe('camo');
     expectSafe(a);
+    expect(a).toEqual({ kind: 'camo', url: (a as { url: string }).url, href: 'https://example.com/a.png' }); // F-43: the original, if camo fails
     expect(b).toEqual({ kind: 'placeholder', href: 'https://unmapped.example/b.png' });
     const renders = g.calls.filter((c) => c.op === 'renderMarkdown');
     expect(renders).toHaveLength(1);

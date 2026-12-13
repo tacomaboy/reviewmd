@@ -25,7 +25,8 @@ export function setImagePlaceholderLink(link: HTMLAnchorElement, href: string): 
  * child. Until the loader has an answer the child is the description as text; then it is an img whose address is one the
  * loader made (a `blob:`, a sanitized SVG `data:` or a camo address, checked again here), or the description stays and
  * the wrapper becomes a link that opens the original in a new tab when clicked (none inside a link, or where there is
- * nothing to open). The document's own address is never put in the DOM. Without a loader nothing is fetched.
+ * nothing to open). An img whose address then fails to load becomes that placeholder, linked to what the loader named
+ * (F-43). The document's own address is never put in the DOM. Without a loader nothing is fetched.
  */
 export function imageView(slots?: ImageSlots): NodeViewConstructor {
   return (node) => {
@@ -37,18 +38,23 @@ export function imageView(slots?: ImageSlots): NodeViewConstructor {
     const label = document.createTextNode(alt === '' ? 'Image' : `Image: ${alt}`);
     dom.append(label);
     const inLink = node.marks.some((m) => m.type.name === 'link');
+    const placeholder = (href: string | null | undefined) => {
+      label.data = imagePlaceholderText(alt);
+      if (label.parentNode !== dom) dom.replaceChildren(label);
+      if (!inLink && typeof href === 'string') setImagePlaceholderLink(dom, href);
+    };
     const stopWatching = slots?.watch(dom, String(node.attrs.src), (r) => {
       if (r.kind !== 'placeholder' && isImageAddress(r.url)) {
         const img = document.createElement('img');
         img.setAttribute('alt', alt);
         if (title !== '') img.setAttribute('title', title);
+        // F-43: camo (or the browser) can still fail to deliver it; then it is the placeholder, with the loader's link.
+        img.addEventListener('error', () => placeholder(r.href), { once: true });
         img.setAttribute('src', r.url);
         dom.replaceChildren(img);
         return;
       }
-      label.data = imagePlaceholderText(alt);
-      const href = r.kind === 'placeholder' ? r.href : null;
-      if (!inLink && href !== null) setImagePlaceholderLink(dom, href);
+      placeholder(r.kind === 'placeholder' ? r.href : null);
     }, { key: node, index: 0 });
     return { dom, ignoreMutation: () => true, destroy: () => stopWatching?.() };
   };

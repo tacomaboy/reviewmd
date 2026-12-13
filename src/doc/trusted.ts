@@ -85,14 +85,17 @@ export function inertDocument(html: string): Document {
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const XML_ERROR_NS = 'http://www.mozilla.org/newlayout/xml/parsererror.xml';
 const SVG_TAG_ATTRS = 256;
+/** F-44 (R269): SVG's own (SMIL) animation elements. Nothing in an image may move: a filter-heavy animation repaints every frame. */
+const SMIL_TAGS = ['animate', 'animateColor', 'animateMotion', 'animateTransform', 'set', 'mpath', 'discard'];
 const SVG_CONFIG = Object.freeze({
   USE_PROFILES: Object.freeze({ svg: true, svgFilters: true }),
   RETURN_DOM: true,
   // Nothing in an image may name or reach the page; an SVG drawn as an image runs no script and loads nothing anyway.
-  // <style> stays (design tools colour shapes with classes); in an image it can load nothing.
+  // <style> stays (design tools colour shapes with classes); in an image it can load nothing. What in it moves is taken
+  // out below (stillStyles).
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
-  FORBID_TAGS: Object.freeze(['foreignObject', 'script']),
+  FORBID_TAGS: Object.freeze(['foreignObject', 'script', ...SMIL_TAGS]),
   // R228: DOMPurify imports the SVG into a `body` of its own and walks from there. A root its profile does not allow is
   // deep-cloned (KEEP_CONTENT) into `<html>` before it is dropped, which puts a copy of the unsanitized SVG into a
   // document under the page's inherited policy. Allowing `body` keeps the root; the loop below reads only its children.
@@ -101,8 +104,76 @@ const SVG_CONFIG = Object.freeze({
 });
 let svgPurify: ReturnType<typeof createDOMPurify> | null = null;
 
+/** F-44: a property that moves things: animation and transition, with their longhands and any vendor prefix. */
+const MOVING_PROPERTY = /^(?:-[a-z]+-)?(?:animation|transition)/i;
+const KEYFRAMES_RULE = 7;
+const KEYFRAMES = /^@(?:-[a-z]+-)?keyframes\b/i;
+/** CSS that may make something move. A backslash counts too: escapes can spell any name (`anim\61tion`). */
+const MAY_MOVE = /animation|transition|keyframes|\\/i;
+type RuleParent = { readonly cssRules: CSSRuleList; deleteRule(index: number): void };
+
+function stillDeclarations(style: CSSStyleDeclaration): void {
+  const moving: string[] = [];
+  for (let i = 0; i < style.length; i++) {
+    const name = style.item(i);
+    if (MOVING_PROPERTY.test(name)) moving.push(name);
+  }
+  for (const name of moving) style.removeProperty(name);
+}
+
+/** Deletes every @keyframes rule and every moving declaration, inside grouping and nested rules too. */
+function stillRules(parent: RuleParent): void {
+  for (let i = parent.cssRules.length - 1; i >= 0; i--) {
+    const rule = parent.cssRules[i]!;
+    if (rule.type === KEYFRAMES_RULE || KEYFRAMES.test(rule.cssText)) {
+      parent.deleteRule(i);
+      continue;
+    }
+    const style = (rule as Partial<CSSStyleRule>).style;
+    if (style) stillDeclarations(style);
+    const inner = rule as unknown as Partial<RuleParent>;
+    if (inner.cssRules && typeof inner.deleteRule === 'function') stillRules(inner as RuleParent);
+  }
+}
+
 /**
- * Parse SVG as inert XML, pass its root to DOMPurify's SVG profile, and serialize the sanitized SVG as XML.
+ * F-44 (R269): nothing in an SVG image moves. In each `<style>` and `style` attribute that may animate, the browser's
+ * own CSS parser (a stylesheet that is never applied to anything) takes the CSS apart: @keyframes rules and animation
+ * and transition declarations are deleted, and the rest is written back as the parser serializes it. The rest of the
+ * styling stays (design tools colour shapes with classes). Where there is no such parser, a style that may animate is
+ * dropped whole. CSS that cannot mention animation is left exactly as written.
+ */
+function stillStyles(root: Element): void {
+  const Sheet = (globalThis as { CSSStyleSheet?: typeof CSSStyleSheet }).CSSStyleSheet;
+  const parser = typeof Sheet === 'function' && typeof Sheet.prototype.replaceSync === 'function' ? Sheet : null;
+  for (const el of Array.from(root.getElementsByTagNameNS(SVG_NS, 'style'))) {
+    const text = el.textContent ?? '';
+    if (!MAY_MOVE.test(text)) continue;
+    if (parser === null) {
+      el.remove();
+      continue;
+    }
+    const sheet = new parser();
+    sheet.replaceSync(text);
+    stillRules(sheet);
+    el.textContent = Array.from(sheet.cssRules, (rule) => rule.cssText).join('\n');
+  }
+  for (const el of [root, ...Array.from(root.querySelectorAll('[style]'))]) {
+    const text = el.getAttribute('style');
+    if (text === null || !MAY_MOVE.test(text)) continue;
+    const style = parser === null ? undefined : (el as Partial<ElementCSSInlineStyle>).style;
+    if (style === undefined) {
+      el.removeAttribute('style');
+      continue;
+    }
+    stillDeclarations(style);
+    if (style.length === 0) el.removeAttribute('style');
+  }
+}
+
+/**
+ * Parse SVG as inert XML, pass its root to DOMPurify's SVG profile, take out everything that animates (F-44), and
+ * serialize the sanitized SVG as XML.
  * The sanitizer's default case-folded allowlist matches mixed-case SVG names without changing their spelling.
  * Null unless the result is exactly one SVG root. The tree is read through prototype getters. Never throws.
  */
@@ -136,6 +207,7 @@ export function sanitizeSvgMarkup(svg: string): string | null {
       root = c as Element;
     }
     if (root === null || localNameOf(root) !== 'svg' || namespaceOf(root) !== SVG_NS) return null;
+    stillStyles(root);
     return new XMLSerializer().serializeToString(root);
   } catch {
     return null;

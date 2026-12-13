@@ -249,3 +249,36 @@ test('a valid compressed PNG above the pixel cap becomes a placeholder before de
   expect(await objectUrls()).toBe(before);
   await nothingBlocked();
 });
+
+// F-21: as on GitHub, no image is wider than the document column: a 3,000 px screenshot, in Markdown or in a preview,
+// and an SVG that declares 60,000 x 60,000 px are drawn inside it, keep their shape, and the page does not scroll
+// sideways. F-44: nothing in an SVG image moves; its other styles stay.
+test('F-21, F-44: wide and huge images stay inside the document column; an animated SVG is drawn still', async () => {
+  const doc = await open(IMAGE_DOCS.wide);
+  const wide = doc.locator('img[alt="Wide screenshot"]');
+  await loaded(wide, BLOB, 3000, 40);
+  const huge = doc.locator('img[alt="Huge drawing"]');
+  await huge.scrollIntoViewIfNeeded();
+  await loaded(huge, /^data:image\/svg\+xml;base64,/, 60000, 60000);
+  const preview = doc.locator('[data-role="html-preview"] img[alt="Wide preview image"]');
+  await preview.scrollIntoViewIfNeeded();
+  await loaded(preview, BLOB, 3000, 40);
+  const column = (await page.locator('[data-role="doc-body"]').boundingBox())!;
+  for (const img of [wide, huge, preview]) {
+    const box = (await img.boundingBox())!;
+    expect(box.x, await img.getAttribute('alt') ?? '').toBeGreaterThanOrEqual(column.x - 0.5);
+    expect(box.x + box.width, await img.getAttribute('alt') ?? '').toBeLessThanOrEqual(column.x + column.width + 0.5);
+    expect(box.width).toBeGreaterThan(100);
+  }
+  const square = (await huge.boundingBox())!;
+  expect(Math.abs(square.height - square.width)).toBeLessThan(1.5);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+
+  const animated = doc.locator('img[alt="Animated drawing"]');
+  await animated.scrollIntoViewIfNeeded();
+  await loaded(animated, /^data:image\/svg\+xml;base64,/, 40, 40);
+  const markup = Buffer.from((await animated.getAttribute('src'))!.slice('data:image/svg+xml;base64,'.length), 'base64').toString('utf8');
+  expect(markup).not.toMatch(/keyframes|animation|transition|<animate|<set\b/i);
+  expect(markup).toMatch(/\.spin\s*\{\s*fill:/);
+  await nothingBlocked();
+});

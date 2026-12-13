@@ -36,7 +36,11 @@ export const SVG_DOC_BUDGET_MS = 1_000;
  */
 export const MAX_PIXELS = 32 * 1024 * 1024;
 
-export type ImageResult = { kind: 'blob' | 'data' | 'camo'; url: string } | { kind: 'placeholder'; href: string | null };
+/**
+ * What a view shows for an image. A loaded image also carries `href`, where its placeholder would lead (the original
+ * outside, GitHub's page for a repository file), for when the browser still fails to load the address (F-43).
+ */
+export type ImageResult = { kind: 'blob' | 'data' | 'camo'; url: string; href?: string | null } | { kind: 'placeholder'; href: string | null };
 /** A view watches `el` until it nears the viewport and can stop the watch on destroy. A slot counts once across redraws. */
 export type ImageSlots = {
   watch(el: Element, src: string, apply: (r: ImageResult) => void, slot?: { key: object; index: number }): (() => void) | void;
@@ -428,7 +432,9 @@ export class ImageLoader implements ImageSlots {
     const sha = d.blobSha.toLowerCase();
     let b = this.bySha.get(sha);
     if (b === undefined) this.bySha.set(sha, (b = this.fromBlob(sha)));
-    return (await b) ?? placeholder;
+    const loaded = await b;
+    // Blobs are shared between paths, so each path's own GitHub page is added here.
+    return loaded === null ? placeholder : { ...loaded, href: placeholder.href };
   }
 
   private async fromBlob(sha: string): Promise<ImageResult | null> {
@@ -463,7 +469,7 @@ export class ImageLoader implements ImageSlots {
     const map = await this.camo;
     if (this.destroyed) return placeholder;
     const url = map.get(src) ?? map.get(normalized(src));
-    return url !== undefined && isImageAddress(url) ? { kind: 'camo', url } : placeholder;
+    return url !== undefined && isImageAddress(url) ? { kind: 'camo', url, href: src } : placeholder;
   }
 
   /** The one renderMarkdown call: a Markdown list of just the external addresses (never the document's text). */

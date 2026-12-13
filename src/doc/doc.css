@@ -26,6 +26,10 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 .rmd-thread p { margin: 0.25rem 0; }
 .rmd-thread img { max-width: 100%; }
 .rmd-thread pre { overflow-x: auto; }
+/* F-9: like a preview (N2), a comment's HTML paints and takes clicks only inside its own box: a table a commenter aligns
+   to one side is not a float that spreads over the document, and wide content scrolls sideways inside the box. */
+.rmd-comment-body { max-width: 100%; overflow-x: auto; contain: paint; isolation: isolate; }
+.rmd-comment-body table { display: block; max-width: 100%; overflow-x: auto; float: none; }
 .rmd-file-comments, .rmd-margin-group > h3 { margin: 0 0 0.5rem; font-size: 1rem; }
 .rmd-margin-group, .rmd-margin-source { margin-block-end: 8px; }
 .rmd-margin-group > .rmd-thread + .rmd-thread { margin-block-start: 8px; }
@@ -87,6 +91,30 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 .doc .ProseMirror [data-align='right'] { text-align: right; }
 .doc .ProseMirror code { background: var(--surface); border-radius: 4px; padding: 0.1em 0.3em; font: 0.875em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .doc .ProseMirror li.task-list-item, .doc .ProseMirror li[data-item-type='task'] { list-style: none; }
+/* F-20: a task list item's box, ticked or not, as GitHub draws its disabled checkbox, in front of the item's first
+   paragraph. Its state is given in words to screen readers (the text after the slash; the first declaration is for a
+   browser that cannot read that form). Generated content is not part of the document's text or DOM. */
+.doc .ProseMirror li[data-item-type='task'] > p:first-child::before {
+  content: '';
+  content: '' / 'Not checked';
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-inline: -1.6em 0.6em;
+  vertical-align: -0.15em;
+  border: 1px solid var(--muted);
+  border-radius: 0.2em;
+  background: var(--bg);
+  color: var(--accent-fg);
+  font: 700 0.875em/0.9 system-ui, sans-serif;
+  text-align: center;
+}
+.doc .ProseMirror li[data-item-type='task'][data-checked='true'] > p:first-child::before {
+  content: '\2713';
+  content: '\2713' / 'Checked';
+  border-color: var(--accent);
+  background: var(--accent);
+}
 
 .rmd-code { margin: 1em 0; padding: 0.75rem 1rem; overflow-x: auto; overflow-wrap: normal; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
 .rmd-code code { background: none; padding: 0; white-space: pre; }
@@ -120,7 +148,9 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 .rmd-mermaid { margin: 1em 0; }
 /* The diagram frame's document declares no colour scheme. In the dark theme a frame whose scheme differs from the page's gets an opaque white backdrop, so it matches the document and stays transparent. */
 .rmd-mermaid iframe { color-scheme: normal; }
-.rmd-image { display: inline-block; padding: 0 0.4em; border: 1px dashed var(--border); border-radius: 4px; color: var(--muted); font-size: 0.85em; }
+.rmd-image { display: inline-block; max-width: 100%; padding: 0 0.4em; border: 1px dashed var(--border); border-radius: 4px; color: var(--muted); font-size: 0.85em; }
+/* F-21: as on GitHub, no image is wider than the column it is in (a screenshot, or an SVG that declares any size). */
+.doc .ProseMirror img { max-width: 100%; }
 
 /* Highlight.js token colours (lowlight classes), light and dark. */
 .hljs-comment, .hljs-quote { color: #59636e; font-style: italic; }
