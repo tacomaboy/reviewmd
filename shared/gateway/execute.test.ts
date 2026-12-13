@@ -250,6 +250,41 @@ describe('PR binding', () => {
     expect(calls).toHaveLength(2);
   });
 
+  test('F-40: a cached binding older than the head the page just loaded is read again once before refusing', async () => {
+    let headRefOid = OLD;
+    const { x, calls } = executor({
+      RMD_getPullRequest: () => gql(pullRequestData({ headRefOid })),
+      [`GET /repos/acme/docs/contents/a.md`]: () => json({ type: 'file', encoding: 'base64', size: 2, sha: 'd'.repeat(40), content: 'aGk=' }),
+      RMD_createPendingReview: () => gql({ addPullRequestReview: { pullRequestReview: { id: 'PRR_new' } } }),
+    });
+    expect((await x.bindPr(PR)).headOid).toBe(OLD);
+    headRefOid = HEAD; // the author pushes; the page reloads at the new head within 30 s
+    expect(await x.call(R('getFileText', { ref: HEAD, path: 'a.md' }))).toMatchObject({ ok: true, data: { text: 'hi' } });
+    expect(await x.call(R('createPendingReview', { commitOid: HEAD }))).toEqual({ ok: true, data: { reviewId: 'PRR_new' } });
+    // The fresh read is cached in turn: one extra read in all.
+    expect(calls.filter((c) => c.query === Q.RMD_getPullRequest)).toHaveLength(2);
+    // A head that really is not the PR's is still refused, after one fresh read.
+    expect(err(await x.call(R('getFileText', { ref: OLD, path: 'a.md' }))).code).toBe('forbidden');
+    expect(err(await x.call(R('createPendingReview', { commitOid: OLD }))).code).toBe('head_moved');
+    expect(calls.filter((c) => c.query === Q.RMD_getPullRequest)).toHaveLength(4);
+  });
+
+  test('ledger 173: an expired binding is dropped, and each account keeps its own', async () => {
+    let t = NOW;
+    let tok = 'one';
+    const { x, calls } = executor(PR_ROUTE, { now: () => t, getToken: async () => tok });
+    await x.bindPr(PR);
+    tok = 'two';
+    await x.bindPr(PR);
+    tok = 'one';
+    await x.bindPr(PR);
+    expect(calls).toHaveLength(2);
+    t += 31_000;
+    await x.bindPr({ ...PR, number: 8 });
+    await x.bindPr(PR);
+    expect(calls).toHaveLength(4);
+  });
+
   test('head repo and branch come from GitHub (fork PR), and fall back to the base repo if the fork is gone', async () => {
     const fork = executor({ RMD_getPullRequest: () => gql(pullRequestData({ headRepository: { name: 'docs-fork', owner: { login: 'zed' } }, isCrossRepository: true })) });
     expect((await fork.x.bindPr(PR)).headRepo).toEqual({ owner: 'zed', repo: 'docs-fork' });
@@ -450,7 +485,7 @@ describe('ownership (Own) checks', () => {
 
   test.each([false, true])('draft edits and deletes check live state with known IDs enabled: %s', async (cache) => {
     const commentId = 'PRRC_1';
-    const knownIds = cache ? { threads: new Set<string>(), reviews: new Set<string>(), comments: new Set([commentId]) } : undefined;
+    const knownIds = cache ? { threads: new Set<string>(), reviews: new Set<string>() } : undefined;
     let state = 'PENDING';
     const { x, calls } = executor({
       RMD_node: () => gql(nodeData('PullRequestReviewComment', { viewerDidAuthor: true, state })),
@@ -463,14 +498,13 @@ describe('ownership (Own) checks', () => {
     expect(await x.call(remove)).toEqual({ ok: true, data: {} });
     state = 'SUBMITTED';
     for (const request of [update, remove]) {
-      knownIds?.comments.add(commentId);
       expect(await x.call(request)).toEqual({ ok: false, error: gwError('conflict') });
     }
     expect(calls.map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_updateDraft, Q.RMD_node, Q.RMD_deleteDraft, Q.RMD_node, Q.RMD_node]);
   });
 
-  test('listThreads remembers drafts, but a draft submitted since that read cannot be edited or deleted', async () => {
-    const knownIds = { threads: new Set<string>(), reviews: new Set<string>(), comments: new Set<string>() };
+  test('listThreads remembers threads, and a draft submitted since that read cannot be edited or deleted', async () => {
+    const knownIds = { threads: new Set<string>(), reviews: new Set<string>() };
     const thread = (id: string, comments: { id: string; state: string }[]) => ({
       id, path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
       viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
@@ -483,14 +517,12 @@ describe('ownership (Own) checks', () => {
     }, { knownIds });
     await x.call(R('listThreads', { after: null }));
     expect([...knownIds.threads]).toEqual(['PRRT_1']);
-    expect([...knownIds.comments]).toEqual(['PRRC_pending']); // only drafts: they can only be the viewer’s own
     expect((await x.call(R('resolveThread', { threadId: 'PRRT_1' }))).ok).toBe(true);
     expect(calls.some((c) => c.query === Q.RMD_node)).toBe(false);
     const commentId = 'PRRC_pending';
     expect(err(await x.call(R('updateDraft', { commentId, body: 'x' }))).code).toBe('conflict');
     expect(err(await x.call(R('deleteDraft', { commentId }))).code).toBe('conflict');
     expect(calls.slice(2).map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_node]);
-    expect(knownIds.comments.has(commentId)).toBe(false);
   });
 
   test('a queued edit checks the draft after a preceding write has submitted it', async () => {
@@ -511,7 +543,7 @@ describe('ownership (Own) checks', () => {
   });
 
   test('the knownIds cache never carries IDs from one PR over to another', async () => {
-    const knownIds = { threads: new Set(['PRRT_from_pr7']), reviews: new Set<string>(), comments: new Set<string>() };
+    const knownIds = { threads: new Set(['PRRT_from_pr7']), reviews: new Set<string>() };
     const { x, calls } = executor({
       RMD_node: () => gql(nodeData('PullRequestReviewThread', {}, 'PR_other')),
       RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
@@ -523,7 +555,7 @@ describe('ownership (Own) checks', () => {
   });
 
   test('F1: a slow call on PR A cannot add its IDs to the cache that PR B trusts', async () => {
-    const knownIds = { threads: new Set<string>(), reviews: new Set<string>(), comments: new Set<string>() };
+    const knownIds = { threads: new Set<string>(), reviews: new Set<string>() };
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => { release = r; });
     const threadA = { id: 'PRRT_of_A', path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
@@ -548,7 +580,7 @@ describe('ownership (Own) checks', () => {
 
   test('F1: the cache is dropped when the token changes', async () => {
     let token = 'tok_one';
-    const knownIds = { threads: new Set(['PRRT_1']), reviews: new Set<string>(), comments: new Set<string>() };
+    const knownIds = { threads: new Set(['PRRT_1']), reviews: new Set<string>() };
     const { x, calls } = executor({
       RMD_node: () => gql(nodeData('PullRequestReviewThread', {}, 'PR_other')),
       RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),

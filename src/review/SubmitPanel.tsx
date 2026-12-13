@@ -37,6 +37,8 @@ const EVENTS: { value: ReviewEvent; label: string }[] = [
 /** New commits found from the page's head `from` to `head`. */
 type Moved = { from: string; head: string; compare: OpData['compareHeads'] | null };
 
+const NOTHING_TO_DISCARD = 'There was no pending review left to discard. It may have been submitted or discarded elsewhere.';
+
 const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
 const drafts = (n: number) => `${n} draft ${n === 1 ? 'comment' : 'comments'}`;
 
@@ -144,11 +146,22 @@ export function SubmitReview(p: SubmitReviewProps) {
     close();
   }
 
-  async function findReview(): Promise<{ ok: true; id: string | null } | { ok: false; message: string }> {
-    if (p.reviewId !== null) return { ok: true, id: p.reviewId };
+  /** The pending review as GitHub has it now. */
+  async function readReview(): Promise<{ ok: true; id: string | null } | { ok: false; message: string }> {
     const pending = await gateway.call({ op: 'getPendingReview', pr, vars: {} });
     return pending.ok ? { ok: true, id: pending.data?.reviewId ?? null } : { ok: false, message: pending.error.message };
   }
+
+  /** `undefined`: not known yet, so read. */
+  async function findReview(known: string | null | undefined) {
+    return known !== undefined ? { ok: true as const, id: known } : readReview();
+  }
+
+  /**
+   * F-18: GitHub answers `forbidden` (and sometimes `not_found`) for a review that was sent or deleted elsewhere. Reads
+   * the pending review again: the same one means the refusal is real.
+   */
+  const gone = (code: string) => code === 'forbidden' || code === 'not_found';
 
   async function submit() {
     if (inFlight.current || !check.ok) return;
@@ -159,6 +172,8 @@ export function SubmitReview(p: SubmitReviewProps) {
     const body = summary.trim() === '' ? '' : summary;
     let known = movedNow;
     let seenNow = seen;
+    let review: string | null | undefined = p.reviewId ?? undefined;
+    let recovered = false;
     try {
       for (let round = 0; ; round++) {
         // 1. The head as it is now.
@@ -181,7 +196,7 @@ export function SubmitReview(p: SubmitReviewProps) {
           return;
         }
         // 3. The pending review, or a new one on the head just read.
-        const found = await findReview();
+        const found = await findReview(review);
         if (!found.ok) { setError(found.message); return; }
         let reviewId = found.id;
         if (reviewId === null) {
@@ -196,8 +211,16 @@ export function SubmitReview(p: SubmitReviewProps) {
           return;
         }
         if (result.error.code === 'head_moved' && round + 1 < HEAD_ROUNDS) continue;
-        // The review the page knew may have been sent or deleted elsewhere: read it afresh next time.
-        if (result.error.code === 'not_found' && p.reviewId === reviewId) p.forget();
+        // The review may have been sent or deleted elsewhere: once per press, go on with what GitHub has now.
+        if (gone(result.error.code) && !recovered) {
+          const now = await readReview();
+          if (now.ok && now.id !== reviewId) {
+            recovered = true;
+            if (p.reviewId !== null) p.forget();
+            review = now.id;
+            continue;
+          }
+        }
         setError(result.error.message);
         return;
       }
@@ -216,11 +239,24 @@ export function SubmitReview(p: SubmitReviewProps) {
     setError(null);
     setAnnouncement('');
     try {
-      const found = await findReview();
+      const found = await findReview(p.reviewId ?? undefined);
       if (!found.ok) { setError(found.message); return; }
       if (found.id !== null) {
         const result = await gateway.call({ op: 'discardReview', pr, vars: { reviewId: found.id } });
-        if (!result.ok) { setError(result.error.message); return; }
+        if (!result.ok) {
+          const now = gone(result.error.code) ? await readReview() : null;
+          // F-18: nothing pending any more (sent or discarded elsewhere): there is nothing left to do.
+          if (now?.ok && now.id === null) { finish(NOTHING_TO_DISCARD); return; }
+          // A different pending review (started elsewhere) is never deleted unseen: the page shows it first.
+          if (now?.ok && now.id !== found.id) {
+            p.forget();
+            p.refreshThreads();
+            setError('Your pending review changed elsewhere. Check your draft comments, then try again.');
+            return;
+          }
+          setError(result.error.message);
+          return;
+        }
       }
       finish('Your pending review was discarded.');
     } catch {

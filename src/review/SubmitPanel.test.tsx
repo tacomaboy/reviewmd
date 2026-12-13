@@ -26,7 +26,7 @@ const compare: OpData['compareHeads'] = {
 };
 
 const ok = (data: unknown) => ({ ok: true, data }) as OpResult;
-const failed = (code: 'upstream' | 'head_moved' | 'not_found', message = 'GitHub is unavailable.') => ({ ok: false, error: { code, message } }) as OpResult;
+const failed = (code: 'upstream' | 'head_moved' | 'not_found' | 'forbidden', message = 'GitHub is unavailable.') => ({ ok: false, error: { code, message } }) as OpResult;
 type Answer = (req: OpRequest) => OpResult | Promise<OpResult>;
 
 function fakeGateway(answers: Partial<Record<OpName, Answer>>) {
@@ -476,4 +476,102 @@ test('the discard confirmation counts one draft in the singular and finds an unk
   await click(button('Discard'));
   expect(ops()).toEqual(['getPendingReview', 'discardReview']);
   expect(status()).toBe('Your pending review was discarded.');
+});
+
+const PERMISSION = 'GitHub says you do not have permission to do that.';
+
+test.each(['forbidden', 'not_found'] as const)('F-18: a review sent or deleted elsewhere (%s) is read afresh, and the submit goes on with a new one on the head just read', async (code) => {
+  let reviews = 0;
+  const { gateway, calls, ops } = fakeGateway({
+    getPullRequest: heads(HEAD), getPendingReview: () => ok(null), createPendingReview: () => ok({ reviewId: 'R2' }),
+    submitReview: () => (++reviews === 1 ? failed(code, PERMISSION) : ok({ state: 'COMMENTED' })),
+  });
+  const props = show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1 });
+  open();
+  await click(sendButton());
+  expect(ops()).toEqual(['getPullRequest', 'submitReview', 'getPendingReview', 'getPullRequest', 'createPendingReview', 'submitReview']);
+  expect(calls.at(-1)).toEqual({ op: 'submitReview', pr: PR, vars: { reviewId: 'R2', event: 'COMMENT', body: '', expectedHeadOid: HEAD } });
+  expect(props.forget).toHaveBeenCalled();
+  expect(status()).toBe('Your review was submitted.');
+});
+
+test('F-18: a pending review started elsewhere is the one sent after the known one is gone', async () => {
+  let reviews = 0;
+  const { gateway, calls, ops } = fakeGateway({
+    getPullRequest: heads(HEAD), getPendingReview: () => ok({ reviewId: 'R3', commitOid: HEAD, draftCount: 2 }),
+    submitReview: () => (++reviews === 1 ? failed('forbidden', PERMISSION) : ok({ state: 'COMMENTED' })),
+  });
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1 });
+  open();
+  await click(sendButton());
+  expect(ops()).toEqual(['getPullRequest', 'submitReview', 'getPendingReview', 'getPullRequest', 'submitReview']);
+  expect(calls.at(-1)).toMatchObject({ op: 'submitReview', vars: { reviewId: 'R3' } });
+  expect(status()).toBe('Your review was submitted.');
+});
+
+test('F-18: a refusal for the review that is still pending is shown, once, and nothing is forgotten', async () => {
+  const { gateway, ops } = fakeGateway({
+    getPullRequest: heads(HEAD), getPendingReview: () => ok({ reviewId: 'R1', commitOid: HEAD, draftCount: 1 }),
+    submitReview: () => failed('forbidden', PERMISSION),
+  });
+  const props = show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1 });
+  open();
+  type('Kept');
+  await click(sendButton());
+  expect(ops()).toEqual(['getPullRequest', 'submitReview', 'getPendingReview']);
+  expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe(PERMISSION);
+  expect(summary().value).toBe('Kept');
+  expect(props.forget).not.toHaveBeenCalled();
+});
+
+test('F-18: a submit recovers once; a second refusal on a new review is shown', async () => {
+  let reads = 0;
+  const { gateway, ops } = fakeGateway({
+    getPullRequest: heads(HEAD), getPendingReview: () => ok({ reviewId: `R${++reads + 1}`, commitOid: HEAD, draftCount: 1 }),
+    submitReview: () => failed('forbidden', PERMISSION),
+  });
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: 1 });
+  open();
+  await click(sendButton());
+  expect(ops()).toEqual(['getPullRequest', 'submitReview', 'getPendingReview', 'getPullRequest', 'submitReview']);
+  expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe(PERMISSION);
+});
+
+test.each(['forbidden', 'not_found'] as const)('F-18: Discard on a review already sent or deleted elsewhere (%s) says so and moves on', async (code) => {
+  const { gateway, ops } = fakeGateway({ getPendingReview: () => ok(null), discardReview: () => failed(code, PERMISSION) });
+  const props = show(gateway, { hasPending: true, reviewId: 'R1', draftCount: 2 });
+  open();
+  await click(button('Discard review'));
+  await click(button('Discard'));
+  expect(ops()).toEqual(['discardReview', 'getPendingReview']);
+  expect(status()).toBe('There was no pending review left to discard. It may have been submitted or discarded elsewhere.');
+  expect(props.forget).toHaveBeenCalledOnce();
+  expect(props.refreshThreads).toHaveBeenCalledOnce();
+  expect(dialog()).toBeNull();
+});
+
+test('F-18: Discard never deletes a different pending review it has not shown; it asks to check and try again', async () => {
+  const { gateway, ops } = fakeGateway({
+    getPendingReview: () => ok({ reviewId: 'R2', commitOid: HEAD, draftCount: 4 }), discardReview: () => failed('forbidden', PERMISSION),
+  });
+  const props = show(gateway, { hasPending: true, reviewId: 'R1', draftCount: 2 });
+  open();
+  await click(button('Discard review'));
+  await click(button('Discard'));
+  expect(ops()).toEqual(['discardReview', 'getPendingReview']);
+  expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe('Your pending review changed elsewhere. Check your draft comments, then try again.');
+  expect(props.forget).toHaveBeenCalledOnce();
+  expect(props.refreshThreads).toHaveBeenCalledOnce();
+});
+
+test('F-18: Discard refused for the review that is still pending shows the refusal', async () => {
+  const { gateway } = fakeGateway({
+    getPendingReview: () => ok({ reviewId: 'R1', commitOid: HEAD, draftCount: 2 }), discardReview: () => failed('forbidden', PERMISSION),
+  });
+  const props = show(gateway, { hasPending: true, reviewId: 'R1', draftCount: 2 });
+  open();
+  await click(button('Discard review'));
+  await click(button('Discard'));
+  expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe(PERMISSION);
+  expect(props.forget).not.toHaveBeenCalled();
 });

@@ -14,7 +14,7 @@ export const API_VERSION = '2026-03-10';
 const BIND_TTL_MS = 30_000;
 const MAX_INSTALLATION_PAGES = 10;
 
-export type KnownIds = { threads: Set<string>; reviews: Set<string>; comments: Set<string> };
+export type KnownIds = { threads: Set<string>; reviews: Set<string> };
 
 export type ExecutorOptions = {
   fetch: typeof fetch;
@@ -28,7 +28,7 @@ export type ExecutorOptions = {
   /**
    * Optional IDs already known to belong to the open PR, so the vault can skip cacheable `node(id)` checks.
    * The executor refreshes it from the results it decodes and drops it when the PR changes.
-   * Only the viewer's own drafts are recorded as comments. The Worker is stateless and passes none.
+   * Draft comments are never cached: their checks are live. The Worker is stateless and passes none.
    */
   knownIds?: KnownIds;
 };
@@ -172,22 +172,34 @@ export function createExecutor(o: ExecutorOptions): Executor {
 
   // ---------- PR binding ----------
 
-  const bindCache = new Map<string, { token: string; at: number; bound: BoundPr }>();
+  // Keyed by PR and by a hash of the token (ledger 173): a different account sees a different `viewerDidAuthor`, and the
+  // cache never holds a token. Expired entries are dropped whenever a PR is bound.
+  const bindCache = new Map<string, { at: number; bound: BoundPr }>();
   const prKey = (pr: PrRef) => `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
 
-  async function bind(pr: PrRef, token: string, fresh: boolean): Promise<BoundPr> {
-    const key = prKey(pr);
+  /** `cached`: the binding came from the cache, so it may be up to 30 s old. */
+  async function bind(pr: PrRef, token: string, account: string, fresh: boolean): Promise<{ bound: BoundPr; cached: boolean }> {
+    const key = `${prKey(pr)}\0${account}`;
+    const at = now();
+    for (const [k, entry] of bindCache) if (at - entry.at >= BIND_TTL_MS) bindCache.delete(k);
     const hit = bindCache.get(key);
-    // Keyed by token too: a different account sees a different `viewerDidAuthor`.
-    if (!fresh && hit && hit.token === token && now() - hit.at < BIND_TTL_MS) return hit.bound;
+    if (!fresh && hit) return { bound: hit.bound, cached: true };
     const req: OpRequest = { op: 'getPullRequest', pr, vars: {} };
     const res = await send(prepare(req, null, token), false);
     const r = decode('getPullRequest', res, { pr });
     if (!r.ok) throw new GatewayFailure(r.error);
     const data = (res.body as { data: unknown }).data;
     const { bound } = parsePullRequest(data, pr);
-    bindCache.set(key, { token, at: now(), bound });
-    return bound;
+    bindCache.set(key, { at: now(), bound });
+    return { bound, cached: false };
+  }
+
+  /** Ledger 173: caches are keyed on a SHA-256 of the token, never the token itself. */
+  async function accountOf(token: string): Promise<string> {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)));
+    let hex = '';
+    for (const b of digest) hex += b.toString(16).padStart(2, '0');
+    return hex;
   }
 
   async function requireToken(pr: PrRef): Promise<string> {
@@ -201,26 +213,27 @@ export function createExecutor(o: ExecutorOptions): Executor {
   // The cache is only valid for one PR and one account. Concurrent calls can switch the scope while another call is
   // awaiting, so every read and write of the cache re-checks that the scope is still the caller's.
   let knownFor: string | null = null;
-  let knownToken: string | null = null;
-  function scopeKnownIds(pr: PrRef, token: string): void {
+  let knownAccount: string | null = null;
+  function scopeKnownIds(pr: PrRef, account: string): void {
     if (!o.knownIds) return;
     const key = prKey(pr);
-    if ((knownFor !== null && knownFor !== key) || (knownToken !== null && knownToken !== token)) {
-      o.knownIds.threads.clear(); o.knownIds.reviews.clear(); o.knownIds.comments.clear();
+    if ((knownFor !== null && knownFor !== key) || (knownAccount !== null && knownAccount !== account)) {
+      o.knownIds.threads.clear(); o.knownIds.reviews.clear();
     }
     knownFor = key;
-    knownToken = token;
+    knownAccount = account;
   }
-  const inScope = (pr: PrRef, token: string) => knownFor === prKey(pr) && knownToken === token;
+  const inScope = (pr: PrRef, account: string) => knownFor === prKey(pr) && knownAccount === account;
 
   const KIND_TYPENAME = { review: 'PullRequestReview', thread: 'PullRequestReviewThread', comment: 'PullRequestReviewComment' } as const;
 
-  async function checkOwnership(req: OpRequest, token: string): Promise<void> {
+  async function checkOwnership(req: OpRequest, token: string, account: string): Promise<void> {
     const own = CATALOG[req.op].own;
     if (!own) return;
     const id = (req.vars as Record<string, string>)[own.field]!;
-    const known = o.knownIds?.[own.kind === 'review' ? 'reviews' : own.kind === 'thread' ? 'threads' : 'comments'];
-    if (!own.liveDraft && inScope(req.pr, token) && known?.has(id)) return;
+    // Draft comments (live checks) are never cached.
+    const known = own.kind === 'review' ? o.knownIds?.reviews : own.kind === 'thread' ? o.knownIds?.threads : undefined;
+    if (!own.liveDraft && inScope(req.pr, account) && known?.has(id)) return;
     const res = await send(graphql(Q.RMD_node, { id, ...prVars(req.pr) }, token), false);
     const ctx = { pr: req.pr, now: now() };
     const e = gqlEnvelopeError(res, false, ctx);
@@ -230,10 +243,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
     const samePr = n.prId !== null && n.prId === n.requestedPrId;
     const mine = !own.mine || n.viewerDidAuthor === true;
     if (!sameNode || !samePr || !mine || (own.kind === 'review' && n.state !== 'PENDING')) fail('forbidden');
-    if (own.liveDraft && n.state !== 'PENDING') {
-      if (inScope(req.pr, token)) known?.delete(id);
-      fail('conflict');
-    }
+    if (own.liveDraft && n.state !== 'PENDING') fail('conflict');
   }
 
   async function checkReplyTiming(pr: PrRef, token: string, expectedPending: boolean): Promise<void> {
@@ -244,25 +254,15 @@ export function createExecutor(o: ExecutorOptions): Executor {
     if ((pending.data !== null) !== expectedPending) fail('conflict');
   }
 
-  function remember(req: OpRequest, token: string, data: unknown): void {
+  function remember(req: OpRequest, account: string, data: unknown): void {
     const k = o.knownIds;
-    if (!k || !inScope(req.pr, token)) return;
+    if (!k || !inScope(req.pr, account)) return;
     switch (req.op) {
-      case 'listThreads':
-        for (const t of (data as OpData['listThreads']).threads) {
-          k.threads.add(t.id);
-          for (const c of t.comments) if (c.state === 'PENDING') k.comments.add(c.id);
-        }
-        break;
+      case 'listThreads': for (const t of (data as OpData['listThreads']).threads) k.threads.add(t.id); break;
       case 'getPendingReview': { const d = data as OpData['getPendingReview']; if (d) k.reviews.add(d.reviewId); break; }
       case 'createPendingReview': k.reviews.add((data as OpData['createPendingReview']).reviewId); break;
-      case 'addDraftThread': { const d = data as OpData['addDraftThread']; k.threads.add(d.threadId); k.comments.add(d.commentId); break; }
-      case 'replyToThread': { const d = data as OpData['replyToThread']; if (d.state === 'PENDING') k.comments.add(d.commentId); break; }
-      case 'deleteDraft': k.comments.delete((req.vars as OpVars['deleteDraft']).commentId); break;
-      case 'submitReview': case 'discardReview':
-        k.reviews.delete((req.vars as OpVars['discardReview']).reviewId);
-        k.comments.clear();
-        break;
+      case 'addDraftThread': k.threads.add((data as OpData['addDraftThread']).threadId); break;
+      case 'submitReview': case 'discardReview': k.reviews.delete((req.vars as OpVars['discardReview']).reviewId); break;
       default: break;
     }
   }
@@ -289,23 +289,32 @@ export function createExecutor(o: ExecutorOptions): Executor {
   // ---------- the full executor ----------
 
   /** Validate -> token -> bind -> ownership -> prepare. The one front half of both `call` and `callStream`. */
-  async function admit(raw: unknown, wantStream: boolean): Promise<{ ok: false; error: GatewayError } | { ok: true; req: OpRequest; token: string; up: UpstreamRequest }> {
+  async function admit(raw: unknown, wantStream: boolean): Promise<{ ok: false; error: GatewayError } | { ok: true; req: OpRequest; token: string; account: string; up: UpstreamRequest }> {
     const v = validateRequest(raw);
     if (!v.ok) return { ok: false, error: { code: 'invalid', message: v.message } };
     const req = v.req;
     const spec = CATALOG[req.op];
     if (wantStream && !spec.stream) return { ok: false, error: gwError('invalid') };
     const token = await requireToken(req.pr);
-    scopeKnownIds(req.pr, token);
-    const bound = spec.bind ? await bind(req.pr, token, req.op === 'submitReview' || req.op === 'compareHeads') : null;
-    if (!spec.own?.liveDraft) await checkOwnership(req, token);
-    return { ok: true, req, token, up: prepare(req, bound, token) };
+    const account = await accountOf(token);
+    scopeKnownIds(req.pr, account);
+    const binding = spec.bind ? await bind(req.pr, token, account, req.op === 'submitReview' || req.op === 'compareHeads') : null;
+    if (!spec.own?.liveDraft) await checkOwnership(req, token, account);
+    let up: UpstreamRequest;
+    try {
+      up = prepare(req, binding?.bound, token);
+    } catch (e) {
+      // F-40: a cached binding can be older than the head the page just loaded. Read the PR again once before refusing.
+      if (!binding?.cached || !(e instanceof GatewayFailure) || (e.code !== 'head_moved' && e.code !== 'forbidden')) throw e;
+      up = prepare(req, (await bind(req.pr, token, account, true)).bound, token);
+    }
+    return { ok: true, req, token, account, up };
   }
 
   async function run(raw: unknown): Promise<OpResult> {
     const a = await admit(raw, false);
     if (!a.ok) return a;
-    const { req, token, up } = a;
+    const { req, token, account, up } = a;
     const exchange = async (): Promise<OpResult> => {
       const res = await send(up, req.op === 'renderMarkdown');
       const r = decode(req.op, res, { pr: req.pr, vars: req.vars });
@@ -323,9 +332,9 @@ export function createExecutor(o: ExecutorOptions): Executor {
     // A preceding write can publish a draft or change whether a reply joins a pending review.
     const check = req.op === 'replyToThread'
       ? () => checkReplyTiming(req.pr, token, (req.vars as OpVars['replyToThread']).expectedPending)
-      : spec.own?.liveDraft ? () => checkOwnership(req, token) : undefined;
+      : spec.own?.liveDraft ? () => checkOwnership(req, token, account) : undefined;
     const result = spec.write ? await o.limiter.run(exchange, check) : await exchange();
-    if (result.ok) remember(req, token, result.data);
+    if (result.ok) remember(req, account, result.data);
     return result;
   }
 
@@ -369,7 +378,8 @@ export function createExecutor(o: ExecutorOptions): Executor {
       }
     },
     async bindPr(pr, opts) {
-      return bind(pr, await requireToken(pr), opts?.fresh === true);
+      const token = await requireToken(pr);
+      return (await bind(pr, token, await accountOf(token), opts?.fresh === true)).bound;
     },
     prepare,
     decode,
