@@ -242,7 +242,7 @@ async function expectNoSeriousAxe(page: Page, state: string): Promise<void> {
  * underline and the active card's outline need 3:1 against what is next to them. An earmark is measured against what is
  * painted under its middle (in the rendered view it sits in the gutter, `position: absolute`, outside its paragraph).
  */
-function measureContrast(root: Element): { highlights: number; threads: string[]; earmarks: number; earmarkThreads: string[]; outlines: number; failures: string[] } {
+function measureContrast(root: Element): { highlights: number; threads: string[]; textThreads: string[]; earmarks: number; earmarkThreads: string[]; outlines: number; failures: string[] } {
   const scope: ParentNode = root.shadowRoot ?? root;
   const up = (el: Element): Element | null => {
     const parent = el.parentNode;
@@ -295,8 +295,10 @@ function measureContrast(root: Element): { highlights: number; threads: string[]
 
   // Text on each highlight: the highlight itself and every element inside it that holds text.
   const highlights = [...scope.querySelectorAll('.rmd-hl')];
+  const measuredText = new Set<string>(); // threads on whose highlight at least one text sample was measured
   for (const hl of highlights) {
     const holders = [hl, ...hl.querySelectorAll('*')].filter((el) => [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.trim()));
+    if (holders.length > 0) measuredText.add(hl.getAttribute('data-thread') ?? '');
     for (const el of holders) {
       const fg = over(parse(getComputedStyle(el).color), backdrop(el));
       check(`text on the highlight of ${hl.getAttribute('data-thread') ?? '?'} ("${(el.textContent ?? '').trim().slice(0, 30)}")`, fg, backdrop(el), 4.5);
@@ -323,7 +325,7 @@ function measureContrast(root: Element): { highlights: number; threads: string[]
   const threads = [...new Set(highlights.map((h) => h.getAttribute('data-thread') ?? ''))].filter(Boolean);
   // Every earmark above was measured; these are the threads they belong to (an earmark carries its thread in data-earmark-thread).
   const earmarkThreads = [...new Set(earmarks.map((m) => m.getAttribute('data-earmark-thread') ?? ''))].filter(Boolean);
-  return { highlights: threads.length, threads, earmarks: earmarks.length, earmarkThreads, outlines, failures };
+  return { highlights: threads.length, threads, textThreads: [...measuredText].filter(Boolean), earmarks: earmarks.length, earmarkThreads, outlines, failures };
 }
 
 /** One step of the keyboard walk. `id` is 0 when the document itself has focus. */
@@ -575,7 +577,7 @@ function flow(makeMode: () => Mode): void {
         expect(found.outlines, `${what}, ${theme}: outlines measured`).toBeGreaterThanOrEqual(2);
         expect(found.failures, `${what}, ${theme}: contrast below the minimum`).toEqual([]);
         for (const id of draftIds) {
-          expect(found.threads, `${what}, ${theme}: highlight of draft ${id} measured`).toContain(id);
+          expect(found.textThreads, `${what}, ${theme}: text on the highlight of draft ${id} measured`).toContain(id);
           expect(found.earmarkThreads, `${what}, ${theme}: earmark of draft ${id} measured`).toContain(id);
         }
 
@@ -590,7 +592,7 @@ function flow(makeMode: () => Mode): void {
         expect(inSource.outlines, `${what}, ${theme}, Source: outlines measured`).toBeGreaterThanOrEqual(2);
         expect(inSource.failures, `${what}, ${theme}, Source: contrast below the minimum`).toEqual([]);
         for (const id of draftIds) {
-          expect(inSource.threads, `${what}, ${theme}, Source: highlight of draft ${id} measured`).toContain(id);
+          expect(inSource.textThreads, `${what}, ${theme}, Source: text on the highlight of draft ${id} measured`).toContain(id);
           expect(inSource.earmarkThreads, `${what}, ${theme}, Source: earmark of draft ${id} measured`).toContain(id);
         }
         await page.getByRole('button', { name: 'Rendered', exact: true }).click();

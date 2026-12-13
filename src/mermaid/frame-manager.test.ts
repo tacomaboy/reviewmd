@@ -37,8 +37,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal('IntersectionObserver', TestObserver);
   vi.stubGlobal('MessageChannel', TestChannel);
-  observe.mockClear();
-  unobserve.mockClear();
+  observe.mockReset(); // also drops an implementation a test gave the fake observer
+  unobserve.mockReset();
   disconnect.mockClear();
   channels = [];
   frames = new MermaidFrames({ sandboxUrl: SANDBOX, maxDiagrams: 50, timeoutMs: 10_000 });
@@ -455,16 +455,26 @@ test('a diagram still drawing when the theme changes finishes, then draws again 
 });
 
 test('a draw scrolled out of view before it finishes in the old theme waits for the view instead of starting a replacement (G3)', async () => {
+  // The fake observer tracks what is observed, so a report reaches only a host that is observed at that moment.
+  const watched = new Set<Element>();
+  observe.mockImplementation((target: Element) => { watched.add(target); });
+  unobserve.mockImplementation((target: Element) => { watched.delete(target); });
+  const reportIfObserved = (visible: boolean, host: HTMLElement) => { if (watched.has(host)) report(visible, host); };
   const { host, result } = render();
   const first = load(host);
-  expect(observe).toHaveBeenLastCalledWith(host); // observed again when its frame started, so visibility updates arrive during the draw
+  // Queueing stopped observing the host; starting its frame observed it again, so visibility updates arrive during the draw.
+  expect(watched.has(host), 'the host is observed while its frame draws').toBe(true);
+  const lastCallFor = (mock: typeof observe) => mock.mock.calls.flatMap((args, i) => (args[0] === host ? [mock.mock.invocationCallOrder[i]!] : [])).at(-1);
+  expect(lastCallFor(unobserve), 'the host was unobserved when it was queued').toBeDefined();
+  expect(lastCallFor(observe)!, 'the latest observe(host) comes after the latest unobserve(host)').toBeGreaterThan(lastCallFor(unobserve)!);
   frames.setTheme('light');
-  report(false, host); // the reader scrolls away while it is still drawing in dark
+  reportIfObserved(false, host); // the reader scrolls away while it is still drawing in dark
   answer(first.port1, first.id);
   await expect(result).resolves.toBe('rendered');
   expect(first.frame.isConnected).toBe(false);
   expect(host.querySelector('iframe')).toBeNull(); // no off-screen replacement
-  report(true, host);
+  expect(watched.has(host), 'the host is observed again while it waits for the view').toBe(true);
+  reportIfObserved(true, host);
   expect(host.querySelectorAll('iframe')).toHaveLength(1);
   expect(loadQuietly(host).theme).toBe('light');
 });
