@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 import { expect, test, type Cookie, type Locator, type Page } from '@playwright/test';
 import type { OpRequest, OpResult } from '../../shared/gateway/types.ts';
+import { MOCK_VIEWER } from '../mock-github/app.ts';
 import { COMMENT_FILE, COMMENT_PR, COMMENT_THREAD } from '../mock-github/fixtures.ts';
 import { serveBuilt, signIn } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
@@ -76,7 +77,8 @@ test.beforeEach(async ({ page }) => {
 
 test.afterEach(async ({ page }) => {
   // Removing the last draft leaves an empty pending review in the mock.
-  const headers = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1' };
+  // The Worker serves an op only for the account the caller names (X-RMD-Uid, F-6): the mock's signed-in user.
+  const headers = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1', 'X-RMD-Uid': String(MOCK_VIEWER.id) };
   const response = await page.request.post(GATEWAY_URL, {
     headers, data: { op: 'getPendingReview', pr: COMMENT_PR, vars: {} },
   });

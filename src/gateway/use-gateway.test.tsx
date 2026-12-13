@@ -13,12 +13,12 @@ const pr = (n: number) => ({ owner: 'a', repo: 'b', number: n });
 let host: HTMLElement;
 let root: Root;
 let state: GatewayState;
-let calls: Array<{ url: string; method: string }>;
+let calls: Array<{ url: string; method: string; headers: Headers }>;
 function Probe() { state = useGateway(); return null; }
 
 async function mount(handler: (url: string) => Response | Promise<Response>) {
   calls = [];
-  vi.stubGlobal('fetch', async (u: string, init?: RequestInit) => { calls.push({ url: u, method: init?.method ?? 'GET' }); return handler(u); });
+  vi.stubGlobal('fetch', async (u: string, init?: RequestInit) => { calls.push({ url: u, method: init?.method ?? 'GET', headers: new Headers(init?.headers) }); return handler(u); });
   await act(async () => { root.render(<Probe />); });
   await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 }
@@ -59,6 +59,13 @@ describe('useGateway (GitHub sign-in)', () => {
     expect(state).toMatchObject({ phase: 'signed-out', gateway: null, userKey: null, notice: null });
   });
 
+  test('sign out forgets an unfinished renewal, so a later sign-in reads a refused renewal as a takeover again (F-33)', async () => {
+    localStorage.setItem('rmd:renew-pending', '1');
+    await mount((u) => (u === '/api/session' ? json(200, SESSION) : new Response(null, { status: 204 })));
+    await act(async () => { await state.signOut(); });
+    expect(localStorage.getItem('rmd:renew-pending')).toBeNull();
+  });
+
   test('sign out when the server cannot be reached still clears local data, and says so', async () => {
     seed();
     await mount((u) => { if (u === '/api/session') return json(200, SESSION); throw new TypeError('offline'); });
@@ -67,13 +74,22 @@ describe('useGateway (GitHub sign-in)', () => {
     expect(state).toMatchObject({ phase: 'signed-out', notice: 'server-unreachable' });
   });
 
-  test('"Sign out everywhere" uses its own route and clears the same data', async () => {
+  test('"Sign out everywhere" uses its own route, names the account, and clears the same data', async () => {
     seed();
-    await mount((u) => (u === '/api/session' ? json(200, SESSION) : new Response(null, { status: 204 })));
+    await mount((u) => (u === '/api/session' ? json(200, SESSION) : json(200, { revoked: true })));
     await act(async () => { await state.signOutEverywhere(); });
-    expect(calls.some((c) => c.url === '/api/auth/logout-everywhere' && c.method === 'POST')).toBe(true);
+    const sent = calls.find((c) => c.url === '/api/auth/logout-everywhere' && c.method === 'POST');
+    expect(sent?.headers.get('x-rmd-uid')).toBe('7');
     expect(RecentPrs.list('gh:7')).toEqual([]);
-    expect(state.phase).toBe('signed-out');
+    expect(state).toMatchObject({ phase: 'signed-out', notice: null });
+  });
+
+  test('"Sign out everywhere" that GitHub did not confirm signs out here and says the access may remain (F-7)', async () => {
+    seed();
+    await mount((u) => (u === '/api/session' ? json(200, SESSION) : json(200, { revoked: false })));
+    await act(async () => { await state.signOutEverywhere(); });
+    expect(RecentPrs.list('gh:7')).toEqual([]);
+    expect(state).toMatchObject({ phase: 'signed-out', gateway: null, notice: 'not-revoked' });
   });
 
   test('401 is signed out, and a stale worker mode is dropped', async () => {
@@ -156,5 +172,73 @@ describe('useGateway (slow-down banner)', () => {
     expect(state.slowDownUntil).toBeNull();
     expect(writes).toBeGreaterThanOrEqual(1);
     void write;
+  });
+});
+
+/** Lets the other tab's message arrive inside act, then checks; retried until it holds. */
+async function settle(check: () => void) {
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    check();
+  });
+}
+
+describe('useGateway (other tabs, F-6)', () => {
+  let other: BroadcastChannel;
+  let heard: unknown[];
+  beforeEach(() => {
+    other = new BroadcastChannel('rmd-auth');
+    heard = [];
+    other.onmessage = (e) => { heard.push(e.data); };
+  });
+  afterEach(() => other.close());
+  const signedIn = (u: string) => (u === '/api/session' ? json(200, SESSION) : u === '/api/auth/logout' ? new Response(null, { status: 204 }) : json(404, {}));
+
+  test('a page that is signed in tells the other tabs which account it is', async () => {
+    await mount(signedIn);
+    await vi.waitFor(() => expect(heard).toContainEqual({ type: 'signed-in', uid: 7 }));
+  });
+
+  test('another tab signing in as someone else drops this one to the sign-in page and stops its gateway', async () => {
+    await mount(signedIn);
+    const gateway = state.gateway!;
+    other.postMessage({ type: 'signed-in', uid: 7 }); // the same account (a new tab, a reload): nothing happens
+    other.postMessage({ type: 'signed-in', uid: 8 });
+    await settle(() => expect(state.phase).toBe('signed-out'));
+    expect(state).toMatchObject({ phase: 'signed-out', mode: null, gateway: null, userKey: null, login: null, notice: 'account-changed' });
+    // A write still holding the old gateway (one waiting in the queue) never reaches the server.
+    const before = calls.length;
+    expect(await gateway.call({ op: 'replyToThread', pr: pr(1), vars: { threadId: 'T', body: 'b', expectedPending: false } }))
+      .toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(calls.length).toBe(before);
+    expect(calls.some((c) => c.url.startsWith('/api/auth/'))).toBe(false);
+  });
+
+  test('the same account in another tab, or a junk message, leaves this tab as it is', async () => {
+    await mount(signedIn);
+    other.postMessage({ type: 'signed-in', uid: 7 });
+    other.postMessage({ type: 'signed-in', uid: '8' });
+    other.postMessage({ type: 'signed-out', extra: 1 });
+    const probe = new BroadcastChannel('rmd-auth');
+    const done = new Promise<void>((r) => { probe.onmessage = () => r(); });
+    other.postMessage({ type: 'probe' });
+    await act(async () => { await done; await new Promise((r) => setTimeout(r, 0)); });
+    probe.close();
+    expect(state).toMatchObject({ phase: 'ready', userKey: 'gh:7' });
+  });
+
+  test('another tab signing out drops this one too, without a sign-out request of its own', async () => {
+    seed();
+    await mount(signedIn);
+    other.postMessage({ type: 'signed-out' });
+    await settle(() => expect(state.phase).toBe('signed-out'));
+    expect(state).toMatchObject({ gateway: null, notice: 'signed-out-elsewhere' });
+    expect(calls.some((c) => c.url.startsWith('/api/auth/'))).toBe(false);
+  });
+
+  test('signing out here tells the other tabs', async () => {
+    await mount(signedIn);
+    await act(async () => { await state.signOut(); });
+    await vi.waitFor(() => expect(heard).toContainEqual({ type: 'signed-out' }));
   });
 });

@@ -120,17 +120,31 @@ describe('sign out', () => {
     expect(localStorage.getItem('rmd:theme')).toBe('dark'); // storage is back for the other tests
   });
 
-  test('worker sign out POSTs the logout route with X-ReviewMD; everywhere uses its own route', async () => {
+  test('worker sign out POSTs the logout route with X-ReviewMD; everywhere uses its own route and names the account', async () => {
     const seen: Array<{ url: string; method?: string; h: Headers }> = [];
-    const f = (async (u: string, init?: RequestInit) => { seen.push({ url: u, method: init?.method, h: new Headers(init?.headers) }); return new Response(null, { status: 204 }); }) as typeof fetch;
-    expect(await sendSignOut('logout', f)).toBe(true);
-    expect(await sendSignOut('logout-everywhere', f)).toBe(true);
+    const f = (async (u: string, init?: RequestInit) => {
+      seen.push({ url: u, method: init?.method, h: new Headers(init?.headers) });
+      return u === '/api/auth/logout' ? new Response(null, { status: 204 }) : Response.json({ revoked: true });
+    }) as typeof fetch;
+    expect(await sendSignOut('logout', f)).toBe('done');
+    expect(await sendSignOut('logout-everywhere', f, 7)).toBe('done');
     expect(seen.map((s) => [s.url, s.method])).toEqual([['/api/auth/logout', 'POST'], ['/api/auth/logout-everywhere', 'POST']]);
     expect(seen[0]!.h.get('x-reviewmd')).toBe('1');
+    expect(seen[1]!.h.get('x-rmd-uid')).toBe('7');
   });
 
-  test('a failed request reports false (the caller still clears local data)', async () => {
-    expect(await sendSignOut('logout', (async () => { throw new TypeError('x'); }) as typeof fetch)).toBe(false);
-    expect(await sendSignOut('logout', (async () => new Response(null, { status: 500 })) as typeof fetch)).toBe(false);
+  test('a failed request reports unreachable (the caller still clears local data)', async () => {
+    expect(await sendSignOut('logout', (async () => { throw new TypeError('x'); }) as typeof fetch)).toBe('unreachable');
+    expect(await sendSignOut('logout', (async () => new Response(null, { status: 500 })) as typeof fetch)).toBe('unreachable');
+    expect(await sendSignOut('logout-everywhere', (async () => new Response(null, { status: 503 })) as typeof fetch)).toBe('unreachable');
+  });
+
+  test('"Sign out everywhere" is done only when the Worker says GitHub removed the access (F-7)', async () => {
+    const answer = (res: () => Response) => (async () => res()) as typeof fetch;
+    expect(await sendSignOut('logout-everywhere', answer(() => Response.json({ revoked: false })))).toBe('not_revoked');
+    for (const odd of [() => Response.json({}), () => Response.json({ revoked: 'yes' }), () => new Response('not json'), () => new Response(null, { status: 204 })]) {
+      expect(await sendSignOut('logout-everywhere', answer(odd))).toBe('not_revoked');
+    }
+    expect(await sendSignOut('logout-everywhere', answer(() => Response.json({ revoked: true })))).toBe('done');
   });
 });

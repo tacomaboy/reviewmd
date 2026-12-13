@@ -3,7 +3,7 @@ import type { PrRef } from '../shared/gateway/types';
 import { SignIn } from './auth/SignIn';
 import { readConfig, signinNotice, stripSigninParam } from './auth/session';
 import { VAULT_ORIGIN } from './config';
-import { AUTHORIZATIONS_URL, TAKEN_OVER_MESSAGE } from './gateway/worker-gateway';
+import { AUTHORIZATIONS_URL, RENEW_INTERRUPTED_MESSAGE, TAKEN_OVER_MESSAGE } from './gateway/worker-gateway';
 import { openKeysWindow } from './gateway/vault-client';
 import { useGateway, type Notice } from './gateway/use-gateway';
 import { PrPage } from './pr/PrPage';
@@ -20,14 +20,23 @@ const hhmm = (ms: number) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 };
 
+/** Shown when GitHub did not confirm that "Sign out everywhere" removed Review-MD's access (F-7). Ends with the address. */
+const NOT_REVOKED_MESSAGE =
+  `You're signed out on this device, but GitHub didn't confirm that Review-MD's access to your account was removed everywhere. To be sure, remove it at ${AUTHORIZATIONS_URL}`;
+
+/** A sentence that ends with GitHub's authorizations address, with that address shown as a real link. */
+function EndsWithAuthorizationsLink({ text }: { text: string }) {
+  return <>{text.slice(0, text.indexOf(AUTHORIZATIONS_URL))}<a href={AUTHORIZATIONS_URL} target="_blank" rel="noopener noreferrer">{AUTHORIZATIONS_URL}</a></>;
+}
+
 function NoticeText({ notice }: { notice: Notice }) {
   switch (notice) {
-    case 'taken-over': {
-      // TAKEN_OVER_MESSAGE ends with the address; show that part as a real link.
-      const text = TAKEN_OVER_MESSAGE.slice(0, TAKEN_OVER_MESSAGE.indexOf(AUTHORIZATIONS_URL));
-      return <>{text}<a href={AUTHORIZATIONS_URL} target="_blank" rel="noopener noreferrer">{AUTHORIZATIONS_URL}</a></>;
-    }
+    case 'taken-over': return <EndsWithAuthorizationsLink text={TAKEN_OVER_MESSAGE} />;
+    case 'renew-interrupted': return <EndsWithAuthorizationsLink text={RENEW_INTERRUPTED_MESSAGE} />;
+    case 'not-revoked': return <EndsWithAuthorizationsLink text={NOT_REVOKED_MESSAGE} />;
     case 'expired': return <>Your GitHub sign-in ended. Please sign in again.</>;
+    case 'account-changed': return <>Another Review-MD tab signed in with a different GitHub account, so this tab stopped before doing anything under the wrong name. Reload this page to continue as that account.</>;
+    case 'signed-out-elsewhere': return <>You signed out of Review-MD in another tab.</>;
     case 'vault-keys-remain': return <>To erase the keys saved on this device, confirm Sign out in the Keys window.</>;
     case 'server-unreachable': return <>You're signed out here, but Review-MD couldn't reach the server to end the sign-in. Try signing out again later.</>;
   }

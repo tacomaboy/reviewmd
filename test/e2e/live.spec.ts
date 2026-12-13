@@ -1,13 +1,14 @@
 /// <reference lib="dom" />
 import { expect, test, type Cookie, type Page } from '@playwright/test';
 import type { OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types.ts';
-import { MOCK_GITHUB_ORIGIN } from '../mock-github/app.ts';
+import { MOCK_GITHUB_ORIGIN, MOCK_VIEWER } from '../mock-github/app.ts';
 import { LIVE_FILE, LIVE_PR, LIVE_THREAD } from '../mock-github/fixtures.ts';
 import { serveBuilt, signIn } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
 const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
-const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1' };
+// The Worker serves an op only for the account the caller names (X-RMD-Uid, F-6): the mock's signed-in user.
+const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1', 'X-RMD-Uid': String(MOCK_VIEWER.id) };
 const NEW_HEAD = 'f'.repeat(40);
 const DOC_TEXT = 'The status page shows the latest build.';
 const INTERVAL_MS = 30_000;

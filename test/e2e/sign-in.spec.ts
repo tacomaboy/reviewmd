@@ -124,3 +124,69 @@ test('the theme choice applies at once and survives a reload', async ({ page }) 
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 });
+
+// F-6 and F-7. The sign-in is faked per page (each page's /api/session answers for its own account), so two tabs of one
+// browser can show two accounts, as they would after one tab signed out and in again as someone else.
+const session = (uid: number, login: string) => ({ login, uid, exp: Date.now() + 6 * 3600_000, gen: 1 });
+
+test('another tab signing in with a different GitHub account stops this one before it acts as that account', async ({ context }) => {
+  const first = await context.newPage();
+  await first.route('**/api/session', (route) => route.fulfill({ json: session(7, 'alice-e2e') }));
+  await first.goto('/');
+  await expect(first.locator('[data-role="who"]')).toHaveText('Signed in as alice-e2e');
+  const authCalls: string[] = [];
+  first.on('request', (r) => { if (new URL(r.url()).pathname.startsWith('/api/auth/')) authCalls.push(r.url()); });
+
+  const second = await context.newPage();
+  await second.route('**/api/session', (route) => route.fulfill({ json: session(8, 'bob-e2e') }));
+  await second.goto('/');
+  await expect(second.locator('[data-role="who"]')).toHaveText('Signed in as bob-e2e');
+
+  await expect(first.getByRole('alert')).toContainText('Another Review-MD tab signed in with a different GitHub account');
+  await expect(first.locator('[data-role="who"]')).toHaveCount(0);
+  // The sign-in page asks the real Worker's /api/config, which now runs the same request checks as every /api route (F-30).
+  await expect(first.getByRole('link', { name: 'Sign in with GitHub' })).toBeVisible();
+  expect(authCalls).toEqual([]); // it signed nobody out: the cookies are the other tab's now
+  await expect(second.locator('[data-role="who"]')).toHaveText('Signed in as bob-e2e');
+
+  // A tab opened later for the same account as the second leaves the second alone.
+  const third = await context.newPage();
+  await third.route('**/api/session', (route) => route.fulfill({ json: session(8, 'bob-e2e') }));
+  await third.goto('/');
+  await expect(third.locator('[data-role="who"]')).toHaveText('Signed in as bob-e2e');
+  await expect(second.locator('[data-role="who"]')).toHaveText('Signed in as bob-e2e');
+});
+
+test('signing out in one tab signs the other tabs out too', async ({ context }) => {
+  const pages = [await context.newPage(), await context.newPage()];
+  for (const page of pages) {
+    await page.route('**/api/session', (route) => route.fulfill({ json: session(7, 'alice-e2e') }));
+    await page.route('**/api/auth/logout', (route) => route.fulfill({ status: 204, body: '' }));
+    await page.goto('/');
+    await expect(page.locator('[data-role="who"]')).toHaveText('Signed in as alice-e2e');
+  }
+  const [stays, leaves] = pages as [typeof pages[0], typeof pages[0]];
+  const outFromStays: string[] = [];
+  stays.on('request', (r) => { if (new URL(r.url()).pathname.startsWith('/api/auth/')) outFromStays.push(r.url()); });
+  await leaves.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(leaves.locator('[data-role="who"]')).toHaveCount(0);
+  await expect(stays.getByRole('alert')).toHaveText('You signed out of Review-MD in another tab.');
+  await expect(stays.locator('[data-role="who"]')).toHaveCount(0);
+  expect(outFromStays).toEqual([]);
+});
+
+test('"Sign out everywhere" that GitHub did not confirm says so, with a link to remove the access by hand', async ({ page }) => {
+  await page.route('**/api/session', (route) => route.fulfill({ json: session(7, 'alice-e2e') }));
+  let named: string | undefined;
+  await page.route('**/api/auth/logout-everywhere', (route) => {
+    named = route.request().headers()['x-rmd-uid'];
+    return route.fulfill({ json: { revoked: false } });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Sign out everywhere' }).click();
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText("You're signed out on this device, but GitHub didn't confirm");
+  await expect(alert.getByRole('link', { name: 'https://github.com/settings/apps/authorizations' })).toHaveAttribute('href', 'https://github.com/settings/apps/authorizations');
+  await expect(page.locator('[data-role="who"]')).toHaveCount(0);
+  expect(named).toBe('7');
+});

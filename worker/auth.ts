@@ -17,19 +17,38 @@ import { USER_AGENT } from './version';
 export interface AuthDeps {
   fetch: typeof fetch;
   now: () => number;
-  /** Per-call limit for outbound GitHub requests; tests shorten it. */
+  /** Per-call limit for outbound GitHub requests other than the token endpoint; tests shorten it. */
   timeoutMs?: number;
+  /** Limit for the token endpoint (redeem); tests shorten it. */
+  redeemTimeoutMs?: number;
 }
 const defaultDeps: AuthDeps = { fetch: (...a) => fetch(...a), now: () => Date.now() };
 
 const SESSION_MAX_AGE = 28800;
 const OAUTH_MAX_AGE = 600;
 const REFRESH_CAP_MS = 30 * 86_400_000;
-const GITHUB_TIMEOUT_MS = 5000;
+export const GITHUB_TIMEOUT_MS = 5000;
+/**
+ * The token endpoint gets much longer (F-33). A refresh token works once: if GitHub rotates it but answers after we gave
+ * up, the cookie keeps the spent token and the next refresh looks like a takeover. Waiting is cheaper than that.
+ */
+export const REDEEM_TIMEOUT_MS = 25_000;
 const API_VERSION = '2026-03-10';
+/** Shown when GitHub would not say who signed in; looked up again at the next refresh (F-34). */
+const UNKNOWN_LOGIN = 'unknown';
 
 /** Every outbound GitHub call carries this signal, so a stalled GitHub never hangs a request. */
 const timeout = (deps: AuthDeps) => AbortSignal.timeout(deps.timeoutMs ?? GITHUB_TIMEOUT_MS);
+
+/**
+ * X-RMD-Uid: the GitHub user id the calling tab was loaded for (F-6). A tab still showing one account must never act on,
+ * renew or revoke another account's sign-in that a different tab put in the shared cookies. Absent means the tab does
+ * not know yet (a page load), which only a refresh and sign-out allow; the proxy requires it.
+ */
+export const uidMatches = (req: Request, uid: number): boolean => {
+  const said = req.headers.get('x-rmd-uid');
+  return said === null || said === String(uid);
+};
 
 const enc = new TextEncoder();
 const b64u = (bytes: Uint8Array) => {
@@ -106,7 +125,7 @@ async function redeem(env: Env, deps: AuthDeps, c: Creds, params: Record<string,
       },
       body: new URLSearchParams({ client_id: c.id, client_secret: c.secret, ...params }),
       redirect: 'manual',
-      signal: timeout(deps),
+      signal: AbortSignal.timeout(deps.redeemTimeoutMs ?? REDEEM_TIMEOUT_MS),
     });
   } catch {
     return { ok: false, kind: 'upstream' };
@@ -158,10 +177,10 @@ async function fetchUser(env: Env, deps: AuthDeps, token: string): Promise<{ uid
   }
 }
 
-/** Revocation calls: results are ignored by callers, the cookies are cleared regardless. */
-async function appDelete(env: Env, deps: AuthDeps, c: Creds, what: 'token' | 'grant', accessToken: string) {
+/** A revocation call: GitHub's status (204 means done), or null when GitHub could not be reached in time. */
+async function appDelete(env: Env, deps: AuthDeps, c: Creds, what: 'token' | 'grant', accessToken: string): Promise<number | null> {
   try {
-    await deps.fetch(`${env.GITHUB_API_ORIGIN}/applications/${encodeURIComponent(c.id)}/${what}`, {
+    const res = await deps.fetch(`${env.GITHUB_API_ORIGIN}/applications/${encodeURIComponent(c.id)}/${what}`, {
       method: 'DELETE',
       headers: {
         Authorization: `Basic ${btoa(`${c.id}:${c.secret}`)}`,
@@ -174,8 +193,9 @@ async function appDelete(env: Env, deps: AuthDeps, c: Creds, what: 'token' | 'gr
       redirect: 'manual',
       signal: timeout(deps),
     });
+    return res.status;
   } catch {
-    /* ignored */
+    return null;
   }
 }
 
@@ -189,7 +209,8 @@ async function issueSession(
   const exp = now + t.expiresIn * 1000;
   const rexp = now + t.refreshExpiresIn * 1000;
   const s: SessionPayload = { at: t.accessToken, exp, uid: who.uid, login: who.login, sid: who.sid, gen: who.gen };
-  const r: RefreshPayload = { rt: t.refreshToken, rexp, uid: who.uid, sid: who.sid, gen: who.gen, cap: who.cap };
+  // The login rides in the refresh cookie too, so a failed GitHub lookup at refresh time can fall back on it (F-34).
+  const r: RefreshPayload = { rt: t.refreshToken, rexp, uid: who.uid, login: who.login, sid: who.sid, gen: who.gen, cap: who.cap };
   const refreshMaxAge = Math.max(0, (Math.min(rexp, who.cap) - now) / 1000);
   res.headers.append(
     'Set-Cookie',
@@ -269,6 +290,8 @@ async function refresh(req: Request, env: Env, deps: AuthDeps, c: Creds, err: Er
   const reauth = () => withClearedSession(err(401, 'reauth', 'Please sign in again.'));
   const rt = await openCookie(c.ring, req, 'refresh', COOKIE_REFRESH, parseRefreshPayload);
   if (!rt) return reauth();
+  // A tab still showing another account: refuse, and leave the cookies (the other tab's sign-in) alone.
+  if (!uidMatches(req, rt.uid)) return err(401, 'signed_out', 'You are not signed in.');
   const now = deps.now();
   if (now >= rt.rexp || now >= rt.cap) return reauth();
 
@@ -292,18 +315,19 @@ async function refresh(req: Request, env: Env, deps: AuthDeps, c: Creds, err: Er
 
   // The old refresh token is spent now, so never fail past this point: fall back rather than lock the user out.
   let login = access?.login;
-  if (!login) {
+  if (!login || login === UNKNOWN_LOGIN) {
     const user = await fetchUser(env, deps, r.t.accessToken);
     if (user && user.uid !== rt.uid) {
       await appDelete(env, deps, c, 'token', r.t.accessToken);
       return reauth();
     }
-    login = user?.login ?? 'unknown';
+    login = user?.login ?? rt.login ?? UNKNOWN_LOGIN;
   }
   const gen = rt.gen + 1;
   const res = new Response(null, { status: 200 });
   const { exp } = await issueSession(c.ring, res, now, r.t, { uid: rt.uid, login, sid: rt.sid, gen, cap: rt.cap });
-  const out = Response.json({ exp, gen });
+  // The uid lets the tab check the renewed sign-in is still the account it shows (F-6).
+  const out = Response.json({ exp, gen, uid: rt.uid });
   for (const sc of res.headers.getSetCookie()) out.headers.append('Set-Cookie', sc);
   return out;
 }
@@ -323,17 +347,26 @@ async function logout(req: Request, env: Env, deps: AuthDeps, c: Creds): Promise
   return withClearedSession(new Response(null, { status: 204 }));
 }
 
+/**
+ * Deletes the grant, which ends Review-MD's access on every device. Always clears this browser's cookies, and answers
+ * `{ revoked }`: true only when GitHub confirmed the delete with a 204 (F-7). Anything else (GitHub down or slow, no token
+ * left to ask with) is false, and the app tells the person to check GitHub's settings themselves.
+ */
 async function logoutEverywhere(req: Request, env: Env, deps: AuthDeps, c: Creds): Promise<Response> {
+  const done = (revoked: boolean) => withClearedSession(Response.json({ revoked }));
   const access = await openCookie(c.ring, req, 'session', COOKIE_SESSION, parseSessionPayload);
   const rt = await openCookie(c.ring, req, 'refresh', COOKIE_REFRESH, parseRefreshPayload);
+  // A tab still showing another account: sign this browser out, but never revoke the account it did not mean (F-6).
+  if ((access && !uidMatches(req, access.uid)) || (rt && !uidMatches(req, rt.uid))) return done(false);
   const now = deps.now();
-  let token: string | null = access && now < access.exp ? access.at : null;
-  if (!token && rt && now < rt.rexp && now < rt.cap) {
+  if (access && now < access.exp && (await appDelete(env, deps, c, 'grant', access.at)) === 204) return done(true);
+  // The access token can be dead while the grant lives (a refresh elsewhere rotated it), so a refusal proves nothing:
+  // try once more with a fresh token from the refresh cookie.
+  if (rt && now < rt.rexp && now < rt.cap) {
     const r = await redeem(env, deps, c, { grant_type: 'refresh_token', refresh_token: rt.rt });
-    if (r.ok) token = r.t.accessToken;
+    if (r.ok && (await appDelete(env, deps, c, 'grant', r.t.accessToken)) === 204) return done(true);
   }
-  if (token) await appDelete(env, deps, c, 'grant', token);
-  return withClearedSession(new Response(null, { status: 204 }));
+  return done(false);
 }
 
 async function session(req: Request, c: Creds, deps: AuthDeps, err: ErrFn): Promise<Response> {

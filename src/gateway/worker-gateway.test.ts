@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { CAMO_HTML_CHARS } from '../../shared/gateway/catalog';
-import { createMemoryLocks, createWorkerGateway, TAKEN_OVER_MESSAGE } from './worker-gateway';
+import { createMemoryLocks, createWorkerGateway, RENEW_INTERRUPTED_MESSAGE, TAKEN_OVER_MESSAGE } from './worker-gateway';
+import { withWriteQueue } from './write-queue';
 
 const REQ = { op: 'getViewer' as const, pr: { owner: 'a', repo: 'b', number: 1 }, vars: {} };
 const NOW = 1_000_000_000_000;
@@ -293,7 +294,7 @@ describe('restore: refresh failures at page load (R75)', () => {
 
   test('refresh answering 401 is signed out; 409 is signed out and taken over', async () => {
     expect(await start(withRefresh(() => json(401, { code: 'reauth', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out' });
-    expect(await start(withRefresh(() => json(409, { code: 'taken_over', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out', takenOver: true });
+    expect(await start(withRefresh(() => json(409, { code: 'taken_over', message: 'x', requestId: 'r' }))).restore({ tryRefresh: true })).toEqual({ kind: 'out', why: 'taken_over' });
   });
 
   test('a session that turns out good inside the lock (another tab refreshed) is not refreshed again', async () => {
@@ -354,5 +355,186 @@ describe('memory locks', () => {
     const locks = createMemoryLocks();
     await expect(locks.request('x', { mode: 'exclusive' }, async () => { throw new Error('x'); })).rejects.toThrow('x');
     await expect(locks.request('x', { mode: 'exclusive' }, async () => 'ok')).resolves.toBe('ok');
+  });
+});
+
+/** A Storage held in memory: the gateway remembers an unfinished renewal there (F-33). */
+function memoryStorage(): Storage {
+  const m = new Map<string, string>();
+  return {
+    get length() { return m.size; },
+    clear: () => m.clear(),
+    getItem: (k) => m.get(k) ?? null,
+    key: (i) => [...m.keys()][i] ?? null,
+    removeItem: (k) => { m.delete(k); },
+    setItem: (k, v) => { m.set(k, String(v)); },
+  };
+}
+
+/**
+ * A Worker that, like the real one, refuses an op whose X-RMD-Uid is not the cookie's account (F-6). `cookieUid` is whose
+ * sign-in the browser's cookies hold right now; another tab signing in as someone else changes it.
+ */
+function accountWorker(o: { cookieUid: number }) {
+  const log: string[] = [];
+  const sent: Array<{ op: string; uid: string | null }> = [];
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const h = new Headers(init?.headers);
+    if (url === '/api/session') { log.push('session'); return json(200, { login: `user${o.cookieUid}`, uid: o.cookieUid, exp: FAR, gen: 1 }); }
+    if (url === '/api/auth/refresh') { log.push('refresh'); return json(200, { exp: FAR, gen: 2, uid: o.cookieUid }); }
+    if (url === '/api/gh/op') {
+      const op = (JSON.parse(String(init?.body)) as { op: string }).op;
+      log.push(`op:${op}`);
+      sent.push({ op, uid: h.get('x-rmd-uid') });
+      if (h.get('x-rmd-uid') !== String(o.cookieUid)) return json(401, { ok: false, error: { code: 'signed_out', message: 'x' }, requestId: 'r' });
+      return json(200, { ok: true, data: { threadId: 'T', commentId: 'C' }, requestId: 'r' });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  return { fetch, log, sent };
+}
+const REPLY = { op: 'replyToThread' as const, pr: REQ.pr, vars: { threadId: 'T', body: 'b', expectedPending: false } };
+
+describe('bound to the account the page loaded for (F-6)', () => {
+  test('every op says which account it is for (X-RMD-Uid), and so does a refresh once that is known', async () => {
+    const f = fakeWorker();
+    const gw = start(f);
+    expect((await gw.call(REQ)).ok).toBe(true);
+    const ops = f.w.headers.filter((_h, i) => f.log[i] === 'op');
+    expect(ops.length).toBe(2);
+    for (const h of ops) expect(h['x-rmd-uid']).toBe('7');
+    expect(f.w.headers[f.log.indexOf('refresh')]!['x-rmd-uid']).toBe('7');
+  });
+
+  test('a session that turns out to be another account ends the page: signed out, account_changed, no refresh, no retry', async () => {
+    let uid = 7;
+    const f = fakeWorker({
+      session: () => json(200, { login: 'x', uid, exp: FAR, gen: 1 }),
+      // The Worker refuses an op naming another account than the cookie's.
+      opBody: () => (uid === 7 ? json(200, OK) : json(401, { ok: false, error: { code: 'signed_out', message: 'x' }, requestId: 'r' })),
+    });
+    const gw = start(f);
+    const lost: string[] = [];
+    gw.onAuthLost((why) => lost.push(why));
+    expect((await gw.call(REQ)).ok).toBe(true);
+    uid = 8; // another tab signed in as someone else
+    f.log.length = 0;
+    expect(await gw.call(REQ)).toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(lost).toEqual(['account_changed']);
+    expect(f.log).toEqual(['op', 'session']); // the refused op, then the read that shows the other account: nothing more
+  });
+
+  test('a refresh that renews another account\'s sign-in is account_changed, and the op is not sent again', async () => {
+    let gen = 1;
+    const f = fakeWorker({
+      session: () => (gen === 1 ? json(200, { login: 'x', uid: 7, exp: FAR, gen: 1 }) : json(401, { code: 'signed_out', message: 'x', requestId: 'r' })),
+      refresh: () => json(200, { exp: FAR, gen: 2, uid: 8 }),
+      opBody: () => { gen = 2; return json(401, EXPIRED); },
+    });
+    const gw = start(f);
+    const lost: string[] = [];
+    gw.onAuthLost((why) => lost.push(why));
+    expect(await gw.call(REQ)).toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(lost).toEqual(['account_changed']);
+    expect(f.log.filter((x) => x === 'op')).toHaveLength(1);
+  });
+
+  test('after the sign-in is lost, every later call answers signed_out without a request', async () => {
+    const f = fakeWorker({ refresh: () => json(401, { code: 'reauth', message: 'x', requestId: 'r' }) });
+    const gw = start(f);
+    await gw.call(REQ);
+    const before = f.log.length;
+    expect(await gw.call(REQ)).toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(f.log.length).toBe(before);
+  });
+
+  test('a write waiting in the queue when another tab signs in as someone else is refused, never sent as that account', async () => {
+    const account = { cookieUid: 7 };
+    const w = accountWorker(account);
+    const gw = createWorkerGateway({ fetch: w.fetch, locks: createMemoryLocks(), now: () => NOW });
+    const lost: string[] = [];
+    gw.onAuthLost((why) => lost.push(why));
+    let release!: () => void;
+    let waiting!: () => void;
+    const isWaiting = new Promise<void>((r) => { waiting = r; });
+    const spacing = new Promise<void>((r) => { release = r; });
+    let clock = NOW;
+    const queued = withWriteQueue(gw, {
+      onSlowDown: () => {}, now: () => clock,
+      sleep: async (ms) => { if (ms > 0) { waiting(); await spacing; clock += ms; } },
+    });
+    expect((await queued.call(REPLY)).ok).toBe(true);
+    const second = queued.call(REPLY); // waits out the 1 s spacing behind the first
+    await isWaiting;
+    w.log.length = 0;
+    account.cookieUid = 8; // another tab signs in as account 8: the shared cookies now hold that sign-in
+    release();
+    expect(await second).toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(lost).toEqual(['account_changed']);
+    // Sent once, still naming account 7, which the Worker refused; never re-sent after reading the new account.
+    expect(w.sent.filter((s) => s.op === 'replyToThread')).toEqual([{ op: 'replyToThread', uid: '7' }, { op: 'replyToThread', uid: '7' }]);
+    expect(w.log).not.toContain('refresh');
+  });
+
+  test('end(): a write waiting in the queue never goes out, and nothing else does either', async () => {
+    const w = accountWorker({ cookieUid: 7 });
+    const gw = createWorkerGateway({ fetch: w.fetch, locks: createMemoryLocks(), now: () => NOW });
+    let release!: () => void;
+    let waiting!: () => void;
+    const isWaiting = new Promise<void>((r) => { waiting = r; });
+    const spacing = new Promise<void>((r) => { release = r; });
+    let clock = NOW;
+    const queued = withWriteQueue(gw, {
+      onSlowDown: () => {}, now: () => clock,
+      sleep: async (ms) => { if (ms > 0) { waiting(); await spacing; clock += ms; } },
+    });
+    expect((await queued.call(REPLY)).ok).toBe(true);
+    const second = queued.call(REPLY);
+    await isWaiting;
+    const before = w.log.length;
+    gw.end();
+    release();
+    expect(await second).toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(await gw.call(REQ)).toMatchObject({ ok: false, error: { code: 'signed_out' } });
+    expect(w.log.length).toBe(before);
+  });
+});
+
+describe('a renewal cut off earlier is not reported as a takeover (F-33)', () => {
+  const conflict = () => json(409, { code: 'refresh_reused', message: 'x', requestId: 'r' });
+
+  test('a 409 after this browser\'s previous renewal ended in an error gets the gentler message', async () => {
+    const storage = memoryStorage();
+    let n = 0;
+    const f = fakeWorker({ exp: NOW + 60_000, refresh: () => (++n === 1 ? json(502, {}) : conflict()), opBody: () => json(200, OK) });
+    // The renewal ahead of expiry fails (GitHub slow); the call still goes through on the old token.
+    expect((await start(f, { storage }).call(REQ)).ok).toBe(true);
+    // A later page, same browser: the next renewal is refused because the slow one had in fact used the token.
+    const later = start(f, { storage });
+    const lost: string[] = [];
+    later.onAuthLost((why) => lost.push(why));
+    expect(await later.call(REQ)).toMatchObject({ ok: false, error: { code: 'signed_out', message: RENEW_INTERRUPTED_MESSAGE } });
+    expect(lost).toEqual(['renew_interrupted']);
+    expect(RENEW_INTERRUPTED_MESSAGE).toContain('https://github.com/settings/apps/authorizations');
+    expect(RENEW_INTERRUPTED_MESSAGE).not.toMatch(/taken over/);
+  });
+
+  test('so does a 409 after a renewal whose answer never arrived (the tab closed, or the network dropped)', async () => {
+    const storage = memoryStorage();
+    const f = fakeWorker({ session: () => json(401, { code: 'signed_out', message: 'x', requestId: 'r' }), refresh: () => { throw new TypeError('offline'); } });
+    expect(await start(f, { storage }).restore({ tryRefresh: true })).toEqual({ kind: 'error' });
+    const g = fakeWorker({ session: () => json(401, { code: 'signed_out', message: 'x', requestId: 'r' }), refresh: conflict });
+    expect(await start(g, { storage }).restore({ tryRefresh: true })).toEqual({ kind: 'out', why: 'renew_interrupted' });
+  });
+
+  test('a 409 with no earlier failure is still "taken over", and a successful renewal forgets an old failure', async () => {
+    const storage = memoryStorage();
+    expect(await start(fakeWorker({ session: () => json(401, {}), refresh: conflict }), { storage }).restore({ tryRefresh: true })).toEqual({ kind: 'out', why: 'taken_over' });
+    let n = 0;
+    const f = fakeWorker({ exp: NOW + 60_000, refresh: () => (++n === 1 ? json(502, {}) : json(200, { exp: FAR, gen: 3, uid: 7 })), opBody: () => json(200, OK) });
+    await start(f, { storage }).call(REQ); // fails
+    await start(f, { storage }).call(REQ); // succeeds
+    expect(await start(fakeWorker({ session: () => json(401, {}), refresh: conflict }), { storage }).restore({ tryRefresh: true })).toEqual({ kind: 'out', why: 'taken_over' });
   });
 });

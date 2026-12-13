@@ -6,7 +6,7 @@ import type { GatewayError, OpRequest } from '../shared/gateway/types';
 import { githubOriginsOk, type Env } from './config';
 import { COOKIE_SESSION, readCookies, type SessionPayload } from './cookies';
 import { checkApiRequest } from './guards';
-import { apiError, withApiHeaders } from './headers';
+import { apiError, MAX_LINK_CHARS } from './headers';
 import { parseSessionPayload } from './payloads';
 import { loadKeyRing, unseal } from './seal';
 import { USER_AGENT } from './version';
@@ -77,6 +77,10 @@ export async function handleProxy(
   if (!raw) return signedOut();
   const access: SessionPayload | null = parseSessionPayload(await unseal<unknown>(ring, 'session', COOKIE_SESSION, raw));
   if (!access) return signedOut();
+  // X-RMD-Uid: the account the tab was loaded for. The cookies are shared by every tab, and another tab may have signed in
+  // as someone else since, so an op for any other account (or none named) is refused (F-6). This comes before the expiry
+  // check, so such a tab is told it is signed out instead of being invited to refresh the other account's sign-in.
+  if (req.headers.get('x-rmd-uid') !== String(access.uid)) return signedOut();
   if (deps.now() >= access.exp) return expired();
 
   if (!(await env.PROXY_LIMITER.limit({ key: String(access.uid) })).success) {
@@ -131,12 +135,12 @@ export async function handleProxy(
     if (spec.stream) {
       const r = await exec.callStream(opReq);
       if (!r.ok) return failed(r.error);
-      const res = withApiHeaders(new Response(r.response.body, { status: 200 }));
-      res.headers.set('X-RMD-Raw', '1');
-      // The app decodes the page itself, and listPrFiles' next page comes from Link: nothing else crosses over.
-      const link = r.response.headers.get('link');
-      if (link !== null && link.length <= 2048) res.headers.set('Link', link);
-      return res;
+      // Only our own two headers: index.ts rebuilds every /api response's headers once (withApiHeaders), keeping these.
+      // The app decodes the page itself, and listPrFiles' next page comes from Link: nothing else of GitHub's crosses over.
+      const headers = new Headers({ 'X-RMD-Raw': '1' });
+      const link = opReq.op === 'listPrFiles' ? r.response.headers.get('link') : null;
+      if (link !== null && link.length <= MAX_LINK_CHARS) headers.set('Link', link);
+      return new Response(r.response.body, { status: 200, headers });
     }
     const r = await exec.call(opReq);
     return r.ok ? Response.json({ ...r, requestId }) : failed(r.error);

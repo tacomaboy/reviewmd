@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { version } from '../package.json';
+import { decodeResponse } from '../shared/gateway/decode';
+import type { OpResult } from '../shared/gateway/types';
 import type { Env } from './config';
 import { COOKIE_SESSION, type SessionPayload } from './cookies';
 import worker from './index';
@@ -43,7 +45,7 @@ async function post(body: unknown, opts: { cookie?: string | null; headers?: Rec
   return new Request(`${APP}/api/gh/op?callback=evil&x=1`, {
     method: 'POST',
     headers: {
-      Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json',
+      Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', 'X-RMD-Uid': '42',
       ...(c ? { Cookie: c } : {}),
       ...opts.headers,
     },
@@ -63,6 +65,16 @@ function stub(respond: (c: Call) => Response | Promise<Response>) {
     },
   };
   return { deps, calls };
+}
+
+/** Through worker.fetch, as the app receives it: index.ts adds the lockdown headers (the one withApiHeaders wrap). */
+async function viaWorker(req: Request, deps: ProxyDeps, env = makeEnv()): Promise<Response> {
+  vi.stubGlobal('fetch', deps.fetch);
+  try {
+    return await worker.fetch(req, env, {} as ExecutionContext);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 }
 
 const gqlViewer = () =>
@@ -108,7 +120,7 @@ describe('request guards on /api/gh/op', () => {
     });
     const streamed = new Request(`${APP}/api/gh/op`, {
       method: 'POST', body: chunks, duplex: 'half',
-      headers: { Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', Cookie: await cookie() },
+      headers: { Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', 'X-RMD-Uid': '42', Cookie: await cookie() },
     } as RequestInit);
     expect((await handleProxy(streamed, env, RID, deps)).status).toBe(413);
 
@@ -176,7 +188,7 @@ describe('responses', () => {
         headers: { 'content-type': 'text/html', 'access-control-allow-origin': '*', 'set-cookie': 'evil=1', 'x-ratelimit-remaining': '9' },
       });
     });
-    const res = await handleProxy(await post(FILES), makeEnv(), RID, deps);
+    const res = await viaWorker(await post(FILES), deps);
     expect(pulled).toBe(false); // the Worker did not read it
     expect(res.status).toBe(200);
     expect(res.headers.get('x-rmd-raw')).toBe('1');
@@ -195,13 +207,28 @@ describe('responses', () => {
   test('a stream op forwards the upstream Link header (and nothing else), only when it is at most 2,048 characters', async () => {
     const link = '<https://api.gh.test/repositories/1/pulls/1/files?page=2>; rel="next"';
     const { deps } = stub(() => new Response('[]', { status: 200, headers: { link, 'set-cookie': 'evil=1', 'x-github-request-id': 'abc' } }));
-    const res = await handleProxy(await post(FILES), makeEnv(), RID, deps);
+    const res = await viaWorker(await post(FILES), deps);
     expect(res.headers.get('link')).toBe(link);
     expect(res.headers.get('set-cookie')).toBeNull();
     expect(res.headers.get('x-github-request-id')).toBeNull();
     expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
     const long = stub(() => new Response('[]', { status: 200, headers: { link: `<https://x/${'a'.repeat(2100)}>; rel="next"` } }));
-    expect((await handleProxy(await post(FILES), makeEnv(), RID, long.deps)).headers.get('link')).toBeNull();
+    expect((await viaWorker(await post(FILES), long.deps)).headers.get('link')).toBeNull();
+  });
+
+  test('handleProxy sets only X-RMD-Raw and Link on a stream answer: the one withApiHeaders wrap is in index.ts (ledger 258 M3)', async () => {
+    const link = '<https://api.gh.test/repositories/1/pulls/1/files?page=2>; rel="next"';
+    const { deps } = stub(() => new Response('[]', { status: 200, headers: { link, 'content-type': 'text/html', 'set-cookie': 'evil=1', 'x-github-request-id': 'abc' } }));
+    const res = await handleProxy(await post(FILES), makeEnv(), RID, deps);
+    expect([...res.headers.keys()].sort()).toEqual(['link', 'x-rmd-raw']);
+  });
+
+  test('Link is passed on for listPrFiles only, the one op that pages by it', async () => {
+    const link = '<https://api.gh.test/x?page=2>; rel="next"';
+    const { deps } = stub(() => new Response(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: 'h', updatedAt: 'u', reviewThreads: { nodes: [], pageInfo: { endCursor: null, hasNextPage: false } } } } } }), { status: 200, headers: { link } }));
+    const res = await viaWorker(await post({ op: 'pollPr', pr: PR, vars: {} }), deps);
+    expect(res.headers.get('x-rmd-raw')).toBe('1');
+    expect(res.headers.get('link')).toBeNull();
   });
 
   test('a non-stream op returns a JSON OpResult', async () => {
@@ -314,6 +341,53 @@ describe('through worker.fetch', () => {
     expect(all).not.toContain('discardReview');
   });
 
+  test('listPrFiles keeps the Link header all the way out of worker.fetch, with the lockdown headers and only those', async () => {
+    const link = '<https://api.gh.test/repositories/1/pulls/7/files?per_page=100&page=2>; rel="next"';
+    vi.stubGlobal('fetch', async () => new Response('[]', { status: 200, headers: { link, 'set-cookie': 'evil=1', 'x-github-request-id': 'abc' } }));
+    let res: Response;
+    try {
+      res = await worker.fetch(await post(FILES), makeEnv(), {} as ExecutionContext);
+    } finally { vi.unstubAllGlobals(); }
+    expect(res.status).toBe(200);
+    expect(res.headers.get('link')).toBe(link);
+    expect(res.headers.get('x-rmd-raw')).toBe('1');
+    expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(res.headers.get('x-github-request-id')).toBeNull();
+  });
+
+  test('a pull request with 250 changed files is read in full: pages 2 and 3 are asked for, and the last page ends the list', async () => {
+    const pages = new Map<number, unknown[]>([[1, []], [2, []], [3, []]]);
+    for (let i = 0; i < 250; i++) {
+      pages.get(Math.floor(i / 100) + 1)!.push({ filename: `docs/f${i}.md`, status: 'modified', sha: String(i).padStart(40, '0'), patch: '@@ -1 +1 @@', additions: 1, deletions: 1 });
+    }
+    const asked: number[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const page = Number(new URL(String(input instanceof Request ? input.url : input)).searchParams.get('page'));
+      asked.push(page);
+      const next = page < 3 ? `<https://api.gh.test/repositories/1/pulls/7/files?per_page=100&page=${page + 1}>; rel="next", ` : '';
+      const link = `${next}<https://api.gh.test/repositories/1/pulls/7/files?per_page=100&page=1>; rel="first"`;
+      return new Response(JSON.stringify(pages.get(page) ?? []), { status: 200, headers: { link } });
+    });
+    // What the app does with each answer (src/gateway/worker-gateway.ts, src/pr/use-pull-request.ts readFiles).
+    const files: string[] = [];
+    let page: number | null = 1;
+    try {
+      while (page !== null) {
+        const res = await worker.fetch(await post({ ...FILES, vars: { page } }), makeEnv(), {} as ExecutionContext);
+        expect(res.headers.get('x-rmd-raw')).toBe('1');
+        const r: OpResult<'listPrFiles'> = decodeResponse('listPrFiles', { status: 200, headers: res.headers, body: await res.json() }, { pr: PR, vars: { page }, now: NOW });
+        if (!r.ok) throw new Error(r.error.code);
+        files.push(...r.data.files.map((f) => f.path));
+        page = r.data.nextPage;
+      }
+    } finally { vi.unstubAllGlobals(); }
+    expect(asked).toEqual([1, 2, 3]);
+    expect(files).toHaveLength(250);
+    expect(new Set(files).size).toBe(250);
+  });
+
   test('an authenticated request logs the op as well, and nothing else', async () => {
     vi.stubGlobal('fetch', async () => gqlViewer());
     try {
@@ -334,7 +408,7 @@ describe('check order (R45): the body is only read for an authenticated caller u
     }, { highWaterMark: 0 });
     const req = new Request(`${APP}/api/gh/op`, {
       method: 'POST', body, duplex: 'half',
-      headers: { Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', ...(c ? { Cookie: c } : {}) },
+      headers: { Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', 'X-RMD-Uid': '42', ...(c ? { Cookie: c } : {}) },
     } as RequestInit);
     return { req, wasPulled: () => pulled };
   }
@@ -468,5 +542,58 @@ describe('the GitHub timeout bounds time-to-headers only (M1)', () => {
     const deps: ProxyDeps = { now: () => NOW, timeoutMs: 40, fetch: async (_i, init) => { seen.push(init?.signal ?? undefined); return gqlViewer(); } };
     await handleProxy(await post(VIEWER), makeEnv(), RID, deps);
     expect(seen[0]).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe('every op is bound to the account the tab was loaded for (F-6)', () => {
+  const signedOutBody = { ok: false, error: { code: 'signed_out' }, requestId: RID };
+
+  test('X-RMD-Uid naming another account is 401 signed_out: nothing reaches GitHub and the body is never read', async () => {
+    const { deps, calls } = stub(gqlViewer);
+    for (const uid of ['7', '', '042', '4.2e1', '42,42']) {
+      let pulled = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(ctl) { pulled = true; ctl.enqueue(new TextEncoder().encode(JSON.stringify(WRITE))); ctl.close(); },
+      }, { highWaterMark: 0 });
+      const req = new Request(`${APP}/api/gh/op`, {
+        method: 'POST', body, duplex: 'half',
+        headers: { Origin: APP, 'X-ReviewMD': '1', 'Content-Type': 'application/json', 'X-RMD-Uid': uid, Cookie: await cookie() },
+      } as RequestInit);
+      const res = await handleProxy(req, makeEnv(), RID, deps);
+      expect(res.status, JSON.stringify(uid)).toBe(401);
+      expect(await res.json()).toMatchObject(signedOutBody);
+      expect(pulled).toBe(false);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a request without X-RMD-Uid is refused the same way: the app always says who it expects', async () => {
+    const { deps, calls } = stub(gqlViewer);
+    const req = await post(WRITE);
+    const headers = new Headers(req.headers);
+    headers.delete('X-RMD-Uid');
+    const res = await handleProxy(new Request(req, { headers }), makeEnv(), RID, deps);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject(signedOutBody);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('another account\'s expired cookie is signed_out, not token_expired: the tab must not refresh it', async () => {
+    const { deps, calls } = stub(gqlViewer);
+    const res = await handleProxy(await post(VIEWER, { cookie: await cookie(session({ uid: 43, exp: NOW })) }), makeEnv(), RID, deps);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject(signedOutBody);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('the matching uid goes through, and the uid never reaches GitHub or the log', async () => {
+    const { deps, calls } = stub(gqlViewer);
+    const res = await handleProxy(await post(VIEWER), makeEnv(), RID, deps);
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.headers['x-rmd-uid']).toBeUndefined();
+    const logged = await worker.fetch(await post(VIEWER, { headers: { 'X-RMD-Uid': '7' } }), makeEnv(), {} as ExecutionContext);
+    expect(logged.status).toBe(401);
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/"7"|x-rmd-uid/i);
   });
 });

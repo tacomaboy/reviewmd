@@ -1,15 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Gateway } from '../../shared/gateway/types';
 import type { VaultStatus } from '../../shared/vault-protocol';
+import { announceAuth, onAuthMessage } from '../auth/broadcast';
 import { clearUserData, sendSignOut, userKeyFor } from '../auth/session';
 import { VAULT_ORIGIN } from '../config';
 import { getMode, setMode, type Mode, type UserKey } from '../storage/prefs';
 import { createVaultGateway, type VaultGateway } from './vault-client';
-import { createWorkerGateway } from './worker-gateway';
+import { createWorkerGateway, forgetUnfinishedRenewal, type AuthLostReason, type WorkerGateway } from './worker-gateway';
 import { withWriteQueue } from './write-queue';
 
 export type Phase = 'checking' | 'ready' | 'signed-out' | 'check-failed' | 'vault-unavailable';
-export type Notice = 'taken-over' | 'expired' | 'vault-keys-remain' | 'server-unreachable';
+export type Notice =
+  | 'taken-over'
+  | 'renew-interrupted'
+  | 'expired'
+  | 'account-changed'
+  | 'signed-out-elsewhere'
+  | 'not-revoked'
+  | 'vault-keys-remain'
+  | 'server-unreachable';
 
 export type GatewayState = {
   phase: Phase;
@@ -36,13 +45,24 @@ export type GatewayState = {
 type Core = Pick<GatewayState, 'phase' | 'mode' | 'gateway' | 'userKey' | 'login' | 'vault' | 'notice'>;
 const START: Core = { phase: 'checking', mode: null, gateway: null, userKey: null, login: null, vault: null, notice: null };
 
+const LOST_NOTICE: Record<AuthLostReason, Notice> = {
+  expired: 'expired',
+  taken_over: 'taken-over',
+  renew_interrupted: 'renew-interrupted',
+  account_changed: 'account-changed',
+};
+
 export function useGateway(): GatewayState {
   const [useVault, setUseVault] = useState(() => getMode() === 'vault');
   const [attempt, setAttempt] = useState(0);
   const [core, setCore] = useState<Core>(START);
   const [slowDownUntil, setSlowDownUntil] = useState<number | null>(null);
-  const userKeyRef = useRef<UserKey | null>(null);
-  userKeyRef.current = core.userKey;
+  const coreRef = useRef<Core>(core);
+  coreRef.current = core;
+  /** GitHub sign-in only: this page's gateway, so it can be stopped when the sign-in ends elsewhere (F-6). */
+  const workerRef = useRef<WorkerGateway | null>(null);
+  /** GitHub sign-in only: the GitHub user id this page was loaded for. */
+  const uidRef = useRef<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -73,18 +93,26 @@ export function useGateway(): GatewayState {
       );
     } else {
       const wg = createWorkerGateway();
+      workerRef.current = wg;
+      cleanups.push(() => {
+        wg.end();
+        if (workerRef.current === wg) workerRef.current = null;
+      });
       cleanups.push(wg.onAuthLost((why) => {
         if (!cancelled) setSlowDownUntil(null);
-        set({ phase: 'signed-out', mode: null, gateway: null, userKey: null, login: null, notice: why === 'taken_over' ? 'taken-over' : 'expired' });
+        set({ phase: 'signed-out', mode: null, gateway: null, userKey: null, login: null, notice: LOST_NOTICE[why] });
       }));
       void wg.restore({ tryRefresh: getMode() === 'worker' }).then((r) => {
         if (cancelled) return;
         if (r.kind === 'in') {
           setMode('worker');
+          uidRef.current = r.session.uid;
           set({ phase: 'ready', mode: 'worker', gateway: queue(wg), userKey: userKeyFor('worker', r.session.uid), login: r.session.login, notice: null });
+          // Any other tab still showing a different account stops (F-6). One showing this account ignores it.
+          announceAuth({ type: 'signed-in', uid: r.session.uid });
         } else if (r.kind === 'out') {
           if (getMode() === 'worker') setMode(null);
-          set({ phase: 'signed-out', ...(r.takenOver ? { notice: 'taken-over' as const } : {}) });
+          set({ phase: 'signed-out', ...(r.why ? { notice: LOST_NOTICE[r.why] } : {}) });
         } else {
           // Could not check: never treated as signed out, and nothing is cleared.
           set({ phase: 'check-failed' });
@@ -97,18 +125,41 @@ export function useGateway(): GatewayState {
   const chooseVault = useCallback(() => { setMode('vault'); setUseVault(true); setAttempt((n) => n + 1); }, []);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
-  const finishSignOut = useCallback((notice: Notice | null) => {
-    const key = userKeyRef.current;
-    if (key) clearUserData(key);
-    setMode(null);
+  /**
+   * This page stops: its gateway answers signed_out from now on (so a write waiting in the queue never goes out), and
+   * the sign-in page shows with `notice`. Nothing is sent and nothing stored is touched.
+   */
+  const stopHere = useCallback((notice: Notice | null) => {
+    workerRef.current?.end();
+    uidRef.current = null;
     setSlowDownUntil(null);
     setUseVault(false);
     setCore({ ...START, phase: 'signed-out', notice });
   }, []);
 
+  // Another tab ended the GitHub sign-in, or signed in as someone else: the sign-in cookies are shared, so this page must
+  // not go on acting for the account it shows (F-6). Only GitHub sign-in is concerned; "Your own key" never uses them.
+  useEffect(() => onAuthMessage((m) => {
+    const c = coreRef.current;
+    if (c.phase !== 'ready' || c.mode !== 'worker') return;
+    if (m.type === 'signed-out') stopHere('signed-out-elsewhere');
+    else if (m.uid !== uidRef.current) stopHere('account-changed');
+  }), [stopHere]);
+
+  const finishSignOut = useCallback((notice: Notice | null) => {
+    const key = coreRef.current.userKey;
+    if (key) clearUserData(key);
+    forgetUnfinishedRenewal();
+    setMode(null);
+    stopHere(notice);
+  }, [stopHere]);
+
   const signOutWorker = useCallback(async (kind: 'logout' | 'logout-everywhere') => {
-    const ok = await sendSignOut(kind);
-    finishSignOut(ok ? null : 'server-unreachable');
+    // Nothing more goes out under this sign-in while it is being ended.
+    workerRef.current?.end();
+    const result = await sendSignOut(kind, undefined, uidRef.current ?? undefined);
+    finishSignOut(result === 'unreachable' ? 'server-unreachable' : result === 'not_revoked' ? 'not-revoked' : null);
+    announceAuth({ type: 'signed-out' });
   }, [finishSignOut]);
 
   return {

@@ -16,9 +16,10 @@ export function parseSessionPayload(v: unknown): SessionPayload | null {
 
 export function parseRefreshPayload(v: unknown): RefreshPayload | null {
   if (!isObj(v)) return null;
-  const { rt, rexp, uid, sid, gen, cap } = v;
+  const { rt, rexp, uid, login, sid, gen, cap } = v;
   if (!str(rt) || !num(rexp) || !num(uid) || !str(sid) || !num(gen) || !num(cap)) return null;
-  return { rt, rexp, uid, sid, gen, cap };
+  if (login !== undefined && !str(login)) return null;
+  return login === undefined ? { rt, rexp, uid, sid, gen, cap } : { rt, rexp, uid, login, sid, gen, cap };
 }
 
 export function parseOauthPayload(v: unknown): OauthPayload | null {

@@ -6,6 +6,9 @@ import { clearPrefs, type Mode, type UserKey } from '../storage/prefs';
 export type Session = { login: string; uid: number; exp: number; gen: number };
 export type SessionRead = { kind: 'in'; session: Session } | { kind: 'out' } | { kind: 'error' };
 
+/** The header naming the GitHub account (numeric user id) a tab was loaded for. The Worker refuses ops for any other (F-6). */
+export const UID_HEADER = 'X-RMD-Uid';
+
 /** Every request to /api/* carries this; the Worker refuses the rest. */
 const apiHeaders = (json: boolean): Record<string, string> => (json ? { 'X-ReviewMD': '1', 'Content-Type': 'application/json' } : { 'X-ReviewMD': '1' });
 const callFetch = (f: typeof fetch | undefined, url: string, init: RequestInit) => (f ?? ((u, i) => globalThis.fetch(u, i)))(url, init);
@@ -42,16 +45,33 @@ export async function readConfig(f?: typeof fetch): Promise<{ githubApp: boolean
   }
 }
 
-export async function postJson(f: typeof fetch | undefined, url: string, body: string = '{}'): Promise<Response> {
-  return callFetch(f, url, { method: 'POST', headers: apiHeaders(true), credentials: 'same-origin', body });
+/** `extra` adds headers of our own (X-RMD-Uid); it can never drop X-ReviewMD or the JSON type. */
+export async function postJson(f: typeof fetch | undefined, url: string, body: string = '{}', extra: Record<string, string> = {}): Promise<Response> {
+  return callFetch(f, url, { method: 'POST', headers: { ...extra, ...apiHeaders(true) }, credentials: 'same-origin', body });
 }
 
-/** True when the Worker answered; the caller clears local data either way. */
-export async function sendSignOut(kind: 'logout' | 'logout-everywhere', f?: typeof fetch): Promise<boolean> {
+/**
+ * `done`: the Worker ended the sign-in (and, for logout-everywhere, GitHub confirmed Review-MD's access is gone).
+ * `not_revoked`: signed out here, but GitHub did not confirm removing the access everywhere (F-7).
+ * `unreachable`: no answer from the Worker. The caller clears local data in every case.
+ */
+export type SignOutResult = 'done' | 'not_revoked' | 'unreachable';
+
+/** `uid`: the account this tab shows, so the Worker never revokes another account's access by mistake (F-6). */
+export async function sendSignOut(kind: 'logout' | 'logout-everywhere', f?: typeof fetch, uid?: number): Promise<SignOutResult> {
+  let res: Response;
   try {
-    return (await postJson(f, `/api/auth/${kind}`)).ok;
+    res = await postJson(f, `/api/auth/${kind}`, '{}', uid === undefined ? {} : { [UID_HEADER]: String(uid) });
   } catch {
-    return false;
+    return 'unreachable';
+  }
+  if (!res.ok) return 'unreachable';
+  if (kind === 'logout') return 'done';
+  try {
+    const b: unknown = await res.json();
+    return isRecord(b) && b['revoked'] === true ? 'done' : 'not_revoked';
+  } catch {
+    return 'not_revoked';
   }
 }
 

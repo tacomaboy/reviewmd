@@ -10,7 +10,7 @@ import { expect, test, type BrowserContext, type Locator, type Page } from '@pla
 import { decodeResponse } from '../../shared/gateway/decode.ts';
 import { RMD_listThreads } from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types.ts';
-import { MOCK_GITHUB_ORIGIN } from '../mock-github/app.ts';
+import { MOCK_GITHUB_ORIGIN, MOCK_VIEWER } from '../mock-github/app.ts';
 import {
   M1_EXTERNAL_IMAGE, M1_GUIDE, M1_IMAGE, M1_OUTSIDE_PHRASE, M1_PATCHED_PHRASE, M1_PR, M1_SPEC, m1Number, m1ThreadId,
 } from '../mock-github/fixtures.ts';
@@ -20,7 +20,8 @@ import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
 import { OWN_KEY, signInWithOwnKey } from './own-key';
 
 const GATEWAY_URL = `${E2E_APP_ORIGIN}/api/gh/op`;
-const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1' };
+// The Worker serves an op only for the account the caller names (X-RMD-Uid, F-6): the mock's signed-in user.
+const GATEWAY_HEADERS = { Origin: E2E_APP_ORIGIN, 'X-ReviewMD': '1', 'X-RMD-Uid': String(MOCK_VIEWER.id) };
 const DIAGRAM = '[data-node="mermaid"]';
 
 /**

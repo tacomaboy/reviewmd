@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { version } from '../package.json';
 import { USER_AGENT } from './version';
-import { handleAuth, isSafeReturnTo, type AuthDeps } from './auth';
+import { GITHUB_TIMEOUT_MS, handleAuth, isSafeReturnTo, REDEEM_TIMEOUT_MS, type AuthDeps } from './auth';
 import type { Env } from './config';
 import { COOKIE_OAUTH, COOKIE_REFRESH, COOKIE_SESSION, type RefreshPayload, type SessionPayload } from './cookies';
 import { loadKeyRing, seal, unseal } from './seal';
@@ -57,6 +57,7 @@ function hanging(): AuthDeps {
   return {
     now: () => NOW,
     timeoutMs: 20,
+    redeemTimeoutMs: 20,
     fetch: (_input, init) =>
       new Promise<Response>((_resolve, reject) => {
         const sig = init?.signal;
@@ -425,7 +426,7 @@ describe('refresh', () => {
     const { deps, calls } = stub([tokenOk(), json({ id: 5, login: 'ada' })]);
     const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ exp: NOW + 28800_000, gen: 4 });
+    expect(await res.json()).toEqual({ exp: NOW + 28800_000, gen: 4, uid: 5 });
     const form = new URLSearchParams(calls[0]!.body);
     expect(form.get('grant_type')).toBe('refresh_token');
     expect(form.get('refresh_token')).toBe('ghr_old');
@@ -558,9 +559,9 @@ describe('logout', () => {
   test('stalled GitHub calls do not stop logout or logout-everywhere clearing the cookies', async () => {
     const env = makeEnv();
     const cookie = await cookieHeader(env);
-    for (const p of ['/api/auth/logout', '/api/auth/logout-everywhere']) {
+    for (const [p, status] of [['/api/auth/logout', 204], ['/api/auth/logout-everywhere', 200]] as const) {
       const res = await handleAuth(guarded(p, { method: 'POST', cookie }), env, hanging());
-      expect(res.status, p).toBe(204);
+      expect(res.status, p).toBe(status);
       expect(findCookie(res, COOKIE_SESSION), p).toContain('Max-Age=0');
       expect(findCookie(res, COOKIE_REFRESH), p).toContain('Max-Age=0');
     }
@@ -607,7 +608,8 @@ describe('logout-everywhere', () => {
     const cookie = await cookieHeader(env);
     const { deps, calls } = stub([new Response(null, { status: 204 })]);
     const res = await handleAuth(guarded('/api/auth/logout-everywhere', { method: 'POST', cookie }), env, deps);
-    expect(res.status).toBe(204);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ revoked: true });
     expect(calls.map((c) => [c.method, c.url])).toEqual([
       ['DELETE', 'https://api.gh.test/applications/Iv1.abc/grant'],
     ]);
@@ -710,5 +712,188 @@ describe('request ids and the User-Agent', () => {
     const { deps, calls } = stub([tokenOk(), new Response(null, { status: 204 })]);
     await handleAuth(guarded('/api/auth/logout', { method: 'POST', cookie: await cookieHeader(env) }), env, deps);
     expect(calls.map((c) => c.headers['user-agent'])).toEqual([USER_AGENT, USER_AGENT]);
+  });
+});
+
+describe('sign out everywhere reports whether the grant was removed (F-7)', () => {
+  const everywhere = async (env: Env, cookie: string | undefined, deps: AuthDeps, headers: Record<string, string> = {}) =>
+    handleAuth(guarded('/api/auth/logout-everywhere', { method: 'POST', headers, ...(cookie ? { cookie } : {}) }), env, deps);
+  const cleared = (res: Response) => {
+    expect(findCookie(res, COOKIE_SESSION)).toContain('Max-Age=0');
+    expect(findCookie(res, COOKIE_REFRESH)).toContain('Max-Age=0');
+  };
+  const revoked = async (res: Response) => {
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { revoked: unknown }).revoked;
+  };
+
+  test('GitHub answering 204 to the grant delete is revoked: true', async () => {
+    const env = makeEnv();
+    const { deps, calls } = stub([new Response(null, { status: 204 })]);
+    const res = await everywhere(env, await cookieHeader(env), deps);
+    expect(await revoked(res)).toBe(true);
+    cleared(res);
+    expect(calls.map((c) => [c.method, c.url])).toEqual([['DELETE', 'https://api.gh.test/applications/Iv1.abc/grant']]);
+  });
+
+  test('GitHub 5xx or 429 on every try is revoked: false, after also trying a token from the refresh cookie', async () => {
+    for (const status of [500, 502, 429]) {
+      const env = makeEnv();
+      const { deps, calls } = stub([new Response('x', { status }), tokenOk(), new Response('x', { status })]);
+      const res = await everywhere(env, await cookieHeader(env), deps);
+      expect(await revoked(res), String(status)).toBe(false);
+      cleared(res);
+      expect(calls.map((c) => c.method)).toEqual(['DELETE', 'POST', 'DELETE']);
+      expect(JSON.parse(calls[2]!.body)).toEqual({ access_token: 'ghu_new' });
+    }
+  });
+
+  test('a GitHub that never answers (the timeout) is revoked: false, and the cookies are still cleared', async () => {
+    const env = makeEnv();
+    const res = await everywhere(env, await cookieHeader(env), hanging());
+    expect(await revoked(res)).toBe(false);
+    cleared(res);
+  });
+
+  test('no token to revoke with (no cookies, or an expired access cookie and a refresh GitHub refuses) is revoked: false', async () => {
+    const env = makeEnv();
+    const none = stub([]);
+    const a = await everywhere(env, undefined, none.deps);
+    expect(await revoked(a)).toBe(false);
+    cleared(a);
+    expect(none.calls).toEqual([]);
+    const refused = stub([json({ error: 'bad_refresh_token' })]);
+    const b = await everywhere(env, await cookieHeader(env, { exp: NOW - 1 }), refused.deps);
+    expect(await revoked(b)).toBe(false);
+    cleared(b);
+    expect(refused.calls.map((c) => c.method)).toEqual(['POST']);
+  });
+
+  test('a 404 for the access token is not taken as "already gone": the refresh path is tried, and its 204 counts', async () => {
+    const env = makeEnv();
+    const { deps, calls } = stub([new Response(null, { status: 404 }), tokenOk(), new Response(null, { status: 204 })]);
+    expect(await revoked(await everywhere(env, await cookieHeader(env), deps))).toBe(true);
+    expect(calls.map((c) => c.method)).toEqual(['DELETE', 'POST', 'DELETE']);
+  });
+
+  test('a 404 for the access token and a spent refresh token (someone else refreshed it) is revoked: false', async () => {
+    const env = makeEnv();
+    const { deps } = stub([new Response(null, { status: 404 }), json({ error: 'bad_refresh_token' })]);
+    expect(await revoked(await everywhere(env, await cookieHeader(env), deps))).toBe(false);
+  });
+
+  test('only a 204 counts: a 404 even for a token GitHub has just issued is revoked: false (the app asks the person to check)', async () => {
+    const env = makeEnv();
+    for (const status of [404, 422, 200]) {
+      const { deps } = stub([new Response(null, { status }), tokenOk(), new Response(null, { status })]);
+      expect(await revoked(await everywhere(env, await cookieHeader(env), deps)), String(status)).toBe(false);
+    }
+  });
+
+  test('a tab still showing another account (X-RMD-Uid differs) revokes nothing, clears the cookies and says so (F-6)', async () => {
+    const env = makeEnv();
+    const { deps, calls } = stub([]);
+    const res = await everywhere(env, await cookieHeader(env), deps, { 'X-RMD-Uid': '6' });
+    expect(await revoked(res)).toBe(false);
+    cleared(res);
+    expect(calls).toEqual([]);
+    const same = stub([new Response(null, { status: 204 })]);
+    expect(await revoked(await everywhere(env, await cookieHeader(env), same.deps, { 'X-RMD-Uid': '5' }))).toBe(true);
+  });
+
+  test('the answer is plain JSON, never a GitHub detail', async () => {
+    const env = makeEnv();
+    const { deps } = stub([json({ message: 'secret upstream detail' }, 500), tokenOk(), json({ message: 'secret upstream detail' }, 500)]);
+    const text = await (await everywhere(env, await cookieHeader(env), deps)).text();
+    expect(JSON.parse(text)).toEqual({ revoked: false });
+  });
+});
+
+describe('refresh is bound to the account the tab expects (F-6)', () => {
+  test('X-RMD-Uid naming another account: 401 signed_out, no GitHub call, and the cookies are left alone', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env, null);
+    const { deps, calls } = stub([]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie, headers: { 'X-RMD-Uid': '6' } }), env, deps);
+    expect(res.status).toBe(401);
+    expect(Object.keys((await res.json()) as object).sort()).toEqual(['code', 'message', 'requestId']);
+    expect(setCookies(res)).toEqual([]); // the other tab's sign-in is not touched
+    expect(calls).toEqual([]);
+  });
+
+  test('a matching X-RMD-Uid, or none at all (page load), refreshes; the answer carries the uid', async () => {
+    const env = makeEnv();
+    for (const headers of [{ 'X-RMD-Uid': '5' }, {}] as Array<Record<string, string>>) {
+      const { deps } = stub([tokenOk()]);
+      const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie: await cookieHeader(env), headers }), env, deps);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ exp: NOW + 28800_000, gen: 4, uid: 5 });
+    }
+  });
+});
+
+describe('the token endpoint gets a longer timeout: a refresh token is single-use (F-33)', () => {
+  test('a slow but successful refresh is kept, not cut off at the other calls\' timeout', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env);
+    const deps: AuthDeps = {
+      now: () => NOW,
+      timeoutMs: 20,
+      redeemTimeoutMs: 5000,
+      fetch: (_input, init) => new Promise<Response>((resolve, reject) => {
+        // GitHub takes longer than the short timeout to answer the token request.
+        const t = setTimeout(() => resolve(tokenOk()), 120);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); reject(init.signal!.reason); });
+      }),
+    };
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(200);
+    expect(await openCookie<RefreshPayload>(env, res, COOKIE_REFRESH, 'refresh')).toMatchObject({ rt: 'ghr_new' });
+  });
+
+  test('the default redeem timeout is several times the other calls\'', () => {
+    expect(REDEEM_TIMEOUT_MS).toBeGreaterThanOrEqual(4 * GITHUB_TIMEOUT_MS);
+  });
+});
+
+describe('the login survives a failed /user during refresh (F-34)', () => {
+  test('sign-in stores the login in the refresh cookie too', async () => {
+    const env = makeEnv();
+    const { oauth } = await startLogin(env);
+    const sealed = await seal((await loadKeyRing(env))!, 'oauth', COOKIE_OAUTH, oauth);
+    const { deps } = stub([tokenOk(), json({ id: 42, login: 'ada' })]);
+    const res = await handleAuth(new Request(`${APP}/api/auth/callback?code=c&state=${oauth.state}`, { headers: { Cookie: `${COOKIE_OAUTH}=${sealed}` } }), env, deps);
+    expect(await openCookie<RefreshPayload>(env, res, COOKIE_REFRESH, 'refresh')).toMatchObject({ uid: 42, login: 'ada' });
+  });
+
+  test('with no access cookie and a failing /user, the refresh cookie\'s login is used, not "unknown"', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env, null, { login: 'ada' });
+    const { deps } = stub([tokenOk(), new Response('x', { status: 500 })]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(200);
+    expect(await openCookie<SessionPayload>(env, res, COOKIE_SESSION, 'session')).toMatchObject({ uid: 5, login: 'ada' });
+    expect(await openCookie<RefreshPayload>(env, res, COOKIE_REFRESH, 'refresh')).toMatchObject({ login: 'ada' });
+  });
+
+  test('a stored "unknown" is looked up again at the next refresh', async () => {
+    const env = makeEnv();
+    const cookie = await cookieHeader(env, { login: 'unknown' }, { login: 'unknown' });
+    const { deps, calls } = stub([tokenOk(), json({ id: 5, login: 'ada' })]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(200);
+    expect(calls.map((c) => c.url)).toContain('https://api.gh.test/user');
+    expect(await openCookie<SessionPayload>(env, res, COOKIE_SESSION, 'session')).toMatchObject({ login: 'ada' });
+  });
+
+  test('a refresh cookie written before the login was stored in it still works', async () => {
+    const env = makeEnv();
+    const ring = (await loadKeyRing(env))!;
+    const old = { rt: 'ghr_old', rexp: NOW + 1e9, uid: 5, sid: 'sid1', gen: 3, cap: NOW + 1e9 };
+    const cookie = `${COOKIE_REFRESH}=${await seal(ring, 'refresh', COOKIE_REFRESH, old)}`;
+    const { deps } = stub([tokenOk(), json({ id: 5, login: 'ada' })]);
+    const res = await handleAuth(guarded('/api/auth/refresh', { method: 'POST', cookie }), env, deps);
+    expect(res.status).toBe(200);
+    expect(await openCookie<SessionPayload>(env, res, COOKIE_SESSION, 'session')).toMatchObject({ login: 'ada' });
   });
 });

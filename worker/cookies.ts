@@ -3,7 +3,8 @@ export const COOKIE_REFRESH = '__Host-rmd_r';
 export const COOKIE_OAUTH = '__Host-rmd_oauth';
 
 export type SessionPayload = { at: string; exp: number; uid: number; login: string; sid: string; gen: number };
-export type RefreshPayload = { rt: string; rexp: number; uid: number; sid: string; gen: number; cap: number };
+/** `login` is absent from refresh cookies written before it was added. */
+export type RefreshPayload = { rt: string; rexp: number; uid: number; login?: string; sid: string; gen: number; cap: number };
 
 /**
  * Parses the Cookie header. A name that appears twice yields 'duplicate': a sibling subdomain

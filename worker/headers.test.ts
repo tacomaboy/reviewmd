@@ -27,6 +27,22 @@ describe('withApiHeaders', () => {
   });
 });
 
+describe('withApiHeaders and Link', () => {
+  test('keeps a Link header of at most 2,048 characters, the stream op\'s next page (F-1)', () => {
+    const link = '<https://api.github.com/repositories/1/pulls/1/files?page=2>; rel="next"';
+    expect(withApiHeaders(new Response('[]', { headers: { link } })).headers.get('link')).toBe(link);
+    const edge = `<https://x/${'a'.repeat(2048 - 24)}>; rel="next"`;
+    expect(edge).toHaveLength(2048);
+    expect(withApiHeaders(new Response('[]', { headers: { link: edge } })).headers.get('link')).toBe(edge);
+  });
+
+  test('drops a longer Link header', () => {
+    const long = `<https://x/${'a'.repeat(2048 - 23)}>; rel="next"`;
+    expect(long).toHaveLength(2049);
+    expect(withApiHeaders(new Response('[]', { headers: { link: long } })).headers.get('link')).toBeNull();
+  });
+});
+
 describe('apiError', () => {
   test('is { code, message, requestId }', async () => {
     const res = apiError(404, 'not_found', 'Not found.');
