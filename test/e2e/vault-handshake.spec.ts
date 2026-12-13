@@ -59,7 +59,9 @@ test('openKeys opens the vault keys page with from=app', async ({ page }) => {
 
 // A made-up page on another localhost port frames the vault. Chrome's local-network check would otherwise refuse
 // to load the frame at all, which would make the silence below prove nothing, so this one test launches its own browser with that check off.
-test('a page on another origin that frames gateway.html gets nothing back', async () => {
+// F-14: that browser is always Chromium (with a Chromium flag), so the test runs once, in the Chromium project.
+test('a page on another origin that frames gateway.html gets nothing back', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', 'launches its own Chromium with a Chromium-only flag; one run is enough');
   const browser = await chromium.launch({ args: ['--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests'] });
   try {
   const page = await browser.newPage();

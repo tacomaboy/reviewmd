@@ -405,8 +405,16 @@ async function record(input: string, phase: string): Promise<number> {
   return Math.max(lt, loaf, gap);
 }
 
+/**
+ * F-14: browser tracing (layoutsDuring) and long-animation-frame entries are Chromium's alone: in Firefox and WebKit
+ * playwright-core throws on tracing, and no long-animation-frame entry ever arrives. A test that needs either skips in the
+ * other browsers. (The stall limit itself, R123, still holds there: the heartbeat gap works in every browser.)
+ */
+const CHROMIUM_ONLY = 'needs a Chromium-only measurement (browser tracing or long-animation-frame entries)';
+
 /** Runs `work` under a Chromium trace and gives back how long each full Layout took, longest first (R115). */
 async function layoutsDuring(work: () => Promise<unknown>): Promise<number[]> {
+  test.skip(theBrowser.browserType().name() !== 'chromium', CHROMIUM_ONLY); // a backstop for a test that forgot its gate
   await theBrowser.startTracing(page, { categories: ['devtools.timeline'] });
   try { await work(); } finally { await page.waitForTimeout(300); }
   const trace = JSON.parse((await theBrowser.stopTracing()).toString('utf8')) as { traceEvents: Array<{ name: string; ph: string; dur?: number }> };
@@ -518,7 +526,8 @@ for (const [how, start] of [
 // Carried from Task 16: Chromium delivers a long animation frame's entry when the frame is presented, after it ends. A
 // frame that ends just before the next phase's reset used to be charged to that phase (a CJK fence's 3.6 s frame failed
 // the next test 1 time in 3). Here the reset runs inside the frame itself, so its entry certainly arrives after the reset.
-test('a long animation frame that ended before a reset is not charged to the next phase (late delivery)', async () => {
+test('a long animation frame that ended before a reset is not charged to the next phase (late delivery)', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', CHROMIUM_ONLY);
   await page.evaluate(() => {
     const w = window as unknown as { __lateSeen: number };
     w.__lateSeen = 0;
@@ -1013,7 +1022,8 @@ for (const name of ['residual: a 64,000-character mixed-direction paragraph', 'r
 // page, the open of this paragraph held two full layouts of about the same length (ProseMirror's selection read, then
 // Milkdown moving the view and the observer's selection read). The trace must show one: no second Layout comes near
 // the longest.
-test('R115: opening the residual mixed-direction paragraph lays the document out once', async () => {
+test('R115: opening the residual mixed-direction paragraph lays the document out once', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', CHROMIUM_ONLY);
   const name = 'residual: a 64,000-character mixed-direction paragraph';
   current = INPUTS[name]();
   await page.goto(LIST);
@@ -1109,7 +1119,8 @@ test('R115: a 750-cell colspan table is previewed within the bar', async () => {
 
 // R108(c): one layout of these is GitHub's cost too (it draws the same table and the same <pre>), and for both that one
 // layout is close to the limit by itself. Recorded; each must be one layout, with nothing added on top of it.
-test('R115/R126: an 850-cell colspan table is laid out once (recorded, not held to the limit); Source and back cost no second layout', async () => {
+test('R115/R126: an 850-cell colspan table is laid out once (recorded, not held to the limit); Source and back cost no second layout', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', CHROMIUM_ONLY);
   const name = 'an 850-cell colspan table';
   const { layouts } = await openLaidOutOnce(name);
   await expect(page.locator('[data-role="html-preview"] td')).toHaveCount(850);
@@ -1117,7 +1128,8 @@ test('R115/R126: an 850-cell colspan table is laid out once (recorded, not held 
   await nothingBlocked();
 });
 
-test('R115/R126: a 400 KB single-line CJK fence is laid out once (recorded, not held to the limit); Source and back cost no second layout', async () => {
+test('R115/R126: a 400 KB single-line CJK fence is laid out once (recorded, not held to the limit); Source and back cost no second layout', async ({ browserName }) => {
+  test.skip(browserName !== 'chromium', CHROMIUM_ONLY);
   const name = 'a 400 KB single-line CJK fence';
   const { layouts } = await openLaidOutOnce(name);
   await expect(page.locator('[data-role="doc-body"] pre code')).toHaveCount(1);
@@ -1484,7 +1496,8 @@ for (const [name, selector, count] of [
   ['a 1,175-cell colspan table', '[data-role="html-preview"] td', 1_175],
   ['a 780 KB single-line CJK fence', '[data-role="doc-body"] pre code', 1],
 ] as const) {
-  test(`R129/R115: ${name} is laid out once (recorded, not held to the limit)`, async () => {
+  test(`R129/R115: ${name} is laid out once (recorded, not held to the limit)`, async ({ browserName }) => {
+    test.skip(browserName !== 'chromium', CHROMIUM_ONLY);
     test.setTimeout(240_000);
     await openLaidOutOnce(name);
     await expect(page.locator(selector)).toHaveCount(count);
