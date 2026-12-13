@@ -98,6 +98,16 @@ describe('startComment', () => {
     expect(commentTooLong(start(true, { body, quote: long }))).toBe(true);
     expect(commentTooLong(start(true, { body: 'y'.repeat(100), quote: long }))).toBe(false);
   });
+
+  test('H1: a short comment on a 1,000-character CJK quote in a long CJK path is not too long, and is sent with its anchor', async () => {
+    const path = `docs/${'文档'.repeat(300)}.md`;
+    const cjk = { exact: '日本語'.repeat(333) + '本', prefix: '語'.repeat(32), suffix: '言'.repeat(32) };
+    expect(commentTooLong(start(false, { path, quote: cjk, body: 'Short' }))).toBe(false);
+    const { gw, calls } = gateway({ addDraftThread: () => draft });
+    expect((await startComment(gw, PR, start(false, { path, quote: cjk, body: 'Short' }))).ok).toBe(true);
+    const sent = (calls[0] as OpRequest<'addDraftThread'>).vars.body;
+    expect(parseReviewMdMeta(sent, path)).toMatchObject({ kind: 'anchor', meta: { path, quote: cjk } });
+  });
 });
 
 describe('ensurePendingReview', () => {

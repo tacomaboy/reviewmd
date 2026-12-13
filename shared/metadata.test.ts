@@ -233,7 +233,7 @@ describe('metadata', () => {
     expect((parsed?.meta as AnchorMeta | undefined)?.quote.exact).toBe('café — 日本語 🎉 "quoted"');
   });
 
-  test('11. caps: quote.exact of 1000 chars accepted, 1001 rejected (encode throws); prefix of 32 accepted, 33 throws; decoded anchor JSON of 4097 bytes crafted via marker -> null; whole comment over 65536 chars -> parse null', () => {
+  test('11. caps: quote.exact of 1000 chars accepted, 1001 rejected (encode throws); prefix of 32 accepted, 33 throws; decoded anchor JSON over the 32768-byte cap crafted via marker -> null; whole comment over 65536 chars -> parse null', () => {
     // 1000 chars accepted
     const quote1000: AnchorQuote = {
       exact: 'x'.repeat(1000),
@@ -294,11 +294,13 @@ describe('metadata', () => {
     };
     expect(() => encodeAnchorComment('body', meta33, { visibleQuote: false })).toThrow();
 
-    // decoded anchor JSON 4097 bytes -> null
-    const bigQuote = 'x'.repeat(4097);
-    const bigAnchorObj = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote: { exact: bigQuote, prefix: '', suffix: '' } };
-    const bigAnchorMarker = marker('anchor', bigAnchorObj);
-    expect(parseReviewMdMeta(bigAnchorMarker, 'x.md')).toBeNull();
+    // decoded anchor JSON over 32768 bytes -> null (H1: the cap fits the worst case the app can write, see 17b)
+    const bigPath = 'x'.repeat(32_700) + '.md';
+    const bigAnchorObj = { v: 1, path: bigPath, line: 1, blobSha: 'a'.repeat(40), quote: { exact: 'x', prefix: '', suffix: '' } };
+    expect(new TextEncoder().encode(JSON.stringify(bigAnchorObj)).length).toBeGreaterThan(32_768);
+    expect(parseReviewMdMeta(marker('anchor', bigAnchorObj), bigPath)).toBeNull();
+    const fitPath = 'x'.repeat(32_600) + '.md';
+    expect(parseReviewMdMeta(marker('anchor', { ...bigAnchorObj, path: fitPath }), fitPath)).toMatchObject({ kind: 'anchor' });
 
     // whole comment over 65536 chars -> parse null
     const hugeBody = 'x'.repeat(65537);
@@ -372,7 +374,7 @@ describe('metadata', () => {
     }
   });
 
-  test('15. a proposal whose JSON exceeds the 4096-byte anchor cap still round-trips (proposal cap is 60000)', () => {
+  test('15. a proposal whose JSON exceeds 4096 bytes round-trips (proposals have their own cap, 60000)', () => {
     const original = Array.from({ length: 200 }, (_, i) => `const line${i} = ${i};`).join('\n');
     const meta: ProposalMeta = {
       v: 1,
@@ -403,14 +405,23 @@ describe('metadata', () => {
     expect(parseReviewMdMeta(marker('proposal', meta), 'x.ts')).toBeNull();
   });
 
-  test('17. encode refuses an anchor whose JSON exceeds 4096 bytes (control chars escape to 6 bytes each), so parse can always read it back', () => {
-    const quote: AnchorQuote = {
-      exact: '\u0001'.repeat(1000),
-      prefix: '',
-      suffix: '',
-    };
-    const meta: AnchorMeta = { v: 1, path: 'x.md', line: 1, blobSha: 'a'.repeat(40), quote };
-    expect(() => encodeAnchorComment('body', meta, { visibleQuote: false })).toThrow();
+  test('17. H1: a 1,000-character CJK quote on a long CJK path, with CJK context, round-trips without a cut character', () => {
+    const path = `docs/${'文档'.repeat(300)}.md`;
+    const quote: AnchorQuote = { exact: '日本語'.repeat(333) + '本', prefix: '語'.repeat(32), suffix: '言'.repeat(32) };
+    expect(quote.exact).toHaveLength(1000);
+    const meta: AnchorMeta = { v: 1, path, line: 12, blobSha: 'a'.repeat(40), quote };
+    expect(new TextEncoder().encode(JSON.stringify(meta)).length).toBeGreaterThan(4096);
+    const encoded = encodeAnchorComment('Comment', meta, { visibleQuote: false });
+    expect(parseReviewMdMeta(encoded, path)).toEqual({ kind: 'anchor', meta });
+  });
+
+  test('17b. H1: the worst case fits: 1,000 characters that JSON escapes to 6 bytes each, full context, and a 4,096-character path', () => {
+    // Control characters and lone surrogates are the longest JSON escapes; 4,096 is the longest path the gateway accepts.
+    const path = 'a/' + '\u0001'.repeat(4094);
+    const quote: AnchorQuote = { exact: '\u0001'.repeat(500) + '\ud800'.repeat(500), prefix: '\u001f'.repeat(32), suffix: '\udfff'.repeat(32) };
+    const meta: AnchorMeta = { v: 1, path, line: Number.MAX_SAFE_INTEGER, blobSha: 'a'.repeat(40), quote };
+    const encoded = encodeAnchorComment('Comment', meta, { visibleQuote: false });
+    expect(parseReviewMdMeta(encoded, path)).toEqual({ kind: 'anchor', meta });
   });
   test('a replacement containing a backtick fence round-trips consistent and the diff fence is longer', () => {
     const meta: ProposalMeta = {

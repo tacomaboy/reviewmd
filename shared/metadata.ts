@@ -5,7 +5,12 @@ export type AnchorMeta = { v: 1; path: string; line: number; blobSha: string; qu
 export type ProposalMeta = { v: 1; path: string; startLine: number; endLine: number; blobSha: string; original: string; replacement: string };
 
 const MAX_COMMENT_CHARS = 65536;
-const MAX_ANCHOR_JSON_BYTES = 4096;
+/**
+ * H1: the largest anchor the app can write must always be read back. Worst case, as JSON escapes it: a 4,096-character
+ * path (the gateway's limit) and a 1,000-character quote with 32 characters of context each side, every character
+ * escaped to 6 bytes (control characters, lone surrogates): about 31,100 bytes with the keys and the line.
+ */
+const MAX_ANCHOR_JSON_BYTES = 32768;
 const MAX_PROPOSAL_JSON_BYTES = 60000;
 const MAX_CONTEXT_CHARS = 32;
 const MAX_EXACT_CHARS = 1000;
