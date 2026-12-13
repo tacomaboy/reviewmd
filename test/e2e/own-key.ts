@@ -4,13 +4,15 @@ import { createMockGitHub, type MockGitHub } from '../mock-github/handlers.ts';
 import { E2E_VAULT_ORIGIN } from './origins';
 import { routeMockGitHub } from './mock-routes';
 
-/** A made-up fine-grained key: the in-process mock accepts any token, and nothing real ever sees it. */
+/** A made-up fine-grained key: nothing real ever sees it. The in-process mock takes it only for the owner it was saved for (F-56). */
 export const OWN_KEY = 'github_pat_11E2ETESTKEY0_abcdefghijklmnop';
 export const OWN_KEY_PASSPHRASE = 'a long passphrase for the tests';
 
 export type OwnKeyOptions = {
   /** The owner the key is saved for. */
   owner?: string;
+  /** F-56: keys the test saves later, by owner. The mock takes each key only for its owner, and OWN_KEY only for `owner`. */
+  moreKeys?: Record<string, string>;
   /** Runs on the app page before its first navigation (for example `watch(page)`, which must be in place first). */
   prepare?: (app: Page) => Promise<void>;
 };
@@ -25,7 +27,7 @@ export async function signInWithOwnKey(context: BrowserContext, options: OwnKeyO
   test.fixme(context.browser()?.browserType().name() === 'webkit',
     "\"Your own key\" in WebKit: the vault frame's IndexedDB and BroadcastChannel are partitioned by the top-level origin, so it never sees the saved key (Task 25 R252)");
   const owner = options.owner ?? 'acme';
-  const mock = createMockGitHub();
+  const mock = createMockGitHub({ ownerTokens: { ...options.moreKeys, [owner]: OWN_KEY } });
   await routeMockGitHub(context, mock);
   const app = await context.newPage();
   await app.route('**/api/config', (route) => route.fulfill({ json: { githubApp: false, appSlug: null, vaultOrigin: E2E_VAULT_ORIGIN } }));

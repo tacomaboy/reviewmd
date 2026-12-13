@@ -93,8 +93,18 @@ export function commentableHunk(patch: string | undefined, line: number): number
   return null;
 }
 
-export function createMockGitHub(): MockGitHub {
+export type MockGitHubOptions = {
+  /**
+   * F-56, "your own key" runs: each owner's key. A request for a pull request, review, thread or comment of one owner is
+   * answered 401 unless it carries that owner's key, and a request that names no owner (who am I, Markdown) unless it
+   * carries one of these keys. Without a map (GitHub mode) any key but the refused ones is taken.
+   */
+  ownerTokens?: Record<string, string>;
+};
+
+export function createMockGitHub(options: MockGitHubOptions = {}): MockGitHub {
   const prs: FixturePr[] = fixturePrs();
+  const ownerKeys = options.ownerTokens ? new Map(Object.entries(options.ownerTokens).map(([o, t]) => [o.toLowerCase(), t])) : null;
   const requests: RecordedRequest[] = [];
   const movedHeads = new Map<FixturePr, HeadMove>();
   const submitted = new Map<FixturePr, MockSubmittedReview[]>();
@@ -487,6 +497,23 @@ export function createMockGitHub(): MockGitHub {
 
   // ---------- entry point ----------
 
+  /** F-56: whether `token` is the key saved for `owner` (or, with no owner named, any saved key). */
+  function keyFits(token: string, owner: string | null): boolean {
+    if (!ownerKeys) return true;
+    if (owner === null) return [...ownerKeys.values()].includes(token);
+    return ownerKeys.get(owner.toLowerCase()) === token;
+  }
+
+  /** The owner a GraphQL request is about: named outright, or the owner of the PR, review, thread or comment it names. */
+  function ownerNamedBy(v: Record<string, unknown>): string | null {
+    if (typeof v['owner'] === 'string') return v['owner'];
+    const id = (k: string) => (typeof v[k] === 'string' ? v[k] : undefined);
+    const [pr, review, threadId, commentId] = [id('prId'), id('reviewId'), id('threadId'), id('commentId')];
+    const p = prs.find((x) => (pr !== undefined && prId(x) === pr) || (review !== undefined && x.pendingReview?.id === review)
+      || x.threads.some((t) => t.id === threadId || t.comments.some((c) => c.id === commentId)));
+    return p?.owner ?? null;
+  }
+
   function tokenOf(req: Request): string | null {
     const h = req.headers.get('authorization') ?? '';
     const m = /^(?:Bearer|token)\s+(\S+)$/i.exec(h);
@@ -501,6 +528,8 @@ export function createMockGitHub(): MockGitHub {
 
     const token = tokenOf(req);
     if (token === null) return /^\/(user|graphql|repos|markdown)/.test(url.pathname) ? badCredentials() : notFound();
+    const repoOwner = /^\/repos\/([^/]+)\//.exec(url.pathname)?.[1];
+    if (!keyFits(token, repoOwner === undefined ? null : decodeURIComponent(repoOwner))) return badCredentials();
 
     if (req.method === 'POST' && url.pathname === '/graphql') {
       let body: unknown;
@@ -510,6 +539,7 @@ export function createMockGitHub(): MockGitHub {
       const name = /^(?:query|mutation)\s+(Rmd\w+)/.exec(body['query'])?.[1];
       if (!name || QUERIES.get(name) !== body['query']) return notFound();
       note.op = opNameOf(name);
+      if (!keyFits(token, ownerNamedBy(body['variables']))) return badCredentials();
       const result = await handleGql(name, body['variables'], token, note);
       return json(200, result);
     }

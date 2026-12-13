@@ -8,14 +8,14 @@ import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
 import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
-import { commentableHunk, createMockGitHub } from './handlers.ts';
+import { commentableHunk, createMockGitHub, type MockGitHubOptions } from './handlers.ts';
 
 const API = 'https://api.github.com';
 const WEB = 'https://github.com';
 const b64u = (b: Buffer) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
-function setup(token: string | null = 'github_pat_mock', appMode = false) {
-  const mock = createMockGitHub();
+function setup(token: string | null = 'github_pat_mock', appMode = false, options?: MockGitHubOptions) {
+  const mock = createMockGitHub(options);
   const exec = createExecutor({
     fetch: (u, i) => mock.handle(new Request(u as string, i)),
     getToken: async () => token,
@@ -419,6 +419,61 @@ describe('mock GitHub: one M1 pull request per browser project, and putting one 
 
     expect((await control(mock, '/__pr', 'DELETE', {})).status).toBe(400);
     expect((await control(mock, '/__pr', 'DELETE', { owner: 'nobody', repo: 'nothing', number: 1 })).status).toBe(404);
+  });
+});
+
+// F-56: in "your own key" runs the mock knows which key belongs to which owner, so a page that sent one owner's key for
+// another owner's pull request fails instead of passing.
+describe('mock GitHub: each owner\'s key works only for that owner (F-56)', () => {
+  const KEYS = { acme: 'github_pat_11ACMEKEY0_one', outsider: 'github_pat_11OUTSIDERKEY0_two' };
+  const OUTSIDER_PR: PrRef = { owner: 'outsider', repo: 'public-docs', number: 1 };
+  const unauthorized = { ok: false, error: { code: 'unauthorized' } };
+
+  test('reads go through only with the key saved for the pull request\'s owner', async () => {
+    const acme = setup(KEYS.acme, false, { ownerTokens: KEYS });
+    expect(await acme.call('getPullRequest', {})).toMatchObject({ ok: true });
+    expect(await acme.call('listPrFiles', { page: 1 })).toMatchObject({ ok: true });
+    expect(await acme.call('listThreads', { after: null })).toMatchObject({ ok: true });
+    expect(await acme.call('getViewer', {})).toMatchObject({ ok: true, data: { login: 'octo-e2e' } });
+    expect(await acme.call('getPullRequest', {}, OUTSIDER_PR)).toMatchObject(unauthorized);
+    expect(await acme.call('listPrFiles', { page: 1 }, OUTSIDER_PR)).toMatchObject(unauthorized);
+
+    const outsider = setup(KEYS.outsider, false, { ownerTokens: KEYS });
+    expect(await outsider.call('getPullRequest', {}, OUTSIDER_PR)).toMatchObject({ ok: true, data: { title: 'A public change' } });
+    expect(await outsider.call('getPullRequest', {})).toMatchObject(unauthorized);
+    // the owner's name is matched as GitHub does, without regard to case
+    expect(await outsider.call('getPullRequest', {}, { ...OUTSIDER_PR, owner: 'Outsider' })).toMatchObject({ ok: true });
+  });
+
+  test('a key nobody saved is refused everywhere, even for the signed-in user', async () => {
+    const other = setup('github_pat_11SOMEONEELSE0_three', false, { ownerTokens: KEYS });
+    expect(await other.call('getViewer', {})).toMatchObject(unauthorized);
+    expect(await other.call('getPullRequest', {})).toMatchObject(unauthorized);
+    expect(other.mock.requests.map((r) => r.status)).toEqual([401, 401]);
+  });
+
+  test('writes are matched to the owner of the review, thread or comment they name', async () => {
+    const acme = setup(KEYS.acme, false, { ownerTokens: KEYS });
+    const pending = await acme.call('getPendingReview', {});
+    if (!pending.ok || !pending.data) throw new Error('pending');
+    const { reviewId } = pending.data;
+    // The same mock, reached with the other owner's key, as a page that mixed up its keys would.
+    const wrong = createExecutor({
+      fetch: (u, i) => acme.mock.handle(new Request(u as string, i)), getToken: async () => KEYS.outsider,
+      apiOrigin: API, userAgent: 'Review-MD/test', limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 100 }), appMode: false,
+    });
+    const before = await acme.call('listThreads', { after: null });
+    if (!before.ok) throw new Error('threads');
+    expect(await wrong.call({ op: 'addDraftThread', pr: MAIN_PR, vars: { reviewId, path: 'docs/guide.md', body: 'x', subjectType: 'LINE', line: 2 } })).toMatchObject(unauthorized);
+    expect(await wrong.call({ op: 'resolveThread', pr: MAIN_PR, vars: { threadId: 'PRRT_line' } })).toMatchObject(unauthorized);
+    const after = await acme.call('listThreads', { after: null });
+    if (!after.ok) throw new Error('threads');
+    expect(after.data.threads).toEqual(before.data.threads);
+    expect(await acme.call('addDraftThread', { reviewId, path: 'docs/guide.md', body: 'x', subjectType: 'LINE', line: 2 })).toMatchObject({ ok: true });
+  });
+
+  test('without a key map (GitHub mode, and the other unit tests), any key but the refused ones is taken', async () => {
+    expect(await setup('github_pat_anything').call('getPullRequest', {}, OUTSIDER_PR)).toMatchObject({ ok: true });
   });
 });
 
