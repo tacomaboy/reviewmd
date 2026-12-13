@@ -7,7 +7,7 @@ import { WriteLimiter } from '../../shared/gateway/limiter.ts';
 import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
-import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, MAIN_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
+import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, MAIN_PR, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
 import { createMockGitHub } from './handlers.ts';
 
 const API = 'https://api.github.com';
@@ -120,6 +120,21 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect(threads.data.threads.map((t) => [t.id, t.isResolved, t.viewerCanResolve])).toEqual([[SUBMIT_THREAD, false, true]]);
     expect(await call('resolveThread', { threadId: SUBMIT_THREAD }, SUBMIT_PR)).toMatchObject({ ok: true });
     expect(await call('unresolveThread', { threadId: SUBMIT_THREAD }, SUBMIT_PR)).toMatchObject({ ok: true });
+  });
+
+  test('the live spec PR is separate: one file, one open thread, and a poll that sees a reply', async () => {
+    const { call } = setup();
+    const files = await call('listPrFiles', { page: 1 }, LIVE_PR);
+    if (!files.ok) throw new Error('files');
+    expect(files.data.files.map((f) => f.path)).toEqual([LIVE_FILE]);
+    const before = await call('pollPr', {}, LIVE_PR);
+    if (!before.ok) throw new Error('poll');
+    expect(before.data.headOid).toBe(HEAD_OID);
+    expect(before.data.threads.map((t) => [t.id, t.isResolved, t.commentCount])).toEqual([[LIVE_THREAD, false, 1]]);
+    expect(await call('replyToThread', { threadId: LIVE_THREAD, body: 'A reply.', expectedPending: false }, LIVE_PR)).toMatchObject({ ok: true });
+    const after = await call('pollPr', {}, LIVE_PR);
+    if (!after.ok) throw new Error('poll');
+    expect(after.data.threads.map((t) => t.commentCount)).toEqual([2]);
   });
 
   test('file text keeps CRLF in docs/guide.md, and is LF in spec.md', async () => {

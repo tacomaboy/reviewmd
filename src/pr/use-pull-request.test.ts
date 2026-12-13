@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
-import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PollDigest, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
 import { encodeAnchorComment } from '../../shared/metadata';
 import { placeThreads } from '../review/threads';
 import { loadPullRequest, MAX_FILE_PAGES, usePullRequest } from './use-pull-request';
@@ -326,5 +326,102 @@ describe('usePullRequest thread refresh', () => {
     await act(async () => { finish(page([fresh], 'NEXT')); refreshOld(); });
     expect(current.load).toBe(updated);
     expect(calls.filter((c) => c.op === 'listThreads' && c.pr.number === PR.number)).toHaveLength(2);
+  });
+});
+
+describe('usePullRequest live updates (R204)', () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  let root: Root;
+  let current: ReturnType<typeof usePullRequest>;
+  let renders = 0;
+  const path = 'docs/a.md';
+  const loaded = thread('t1', path, 1); // its one comment's updatedAt is ''
+  const same: PollDigest = { headOid: info.headOid, updatedAt: 'U1', threads: [{ id: 't1', isResolved: false, commentCount: 1, lastUpdated: '' }] };
+
+  function Probe({ gw }: { gw: Gateway }) {
+    current = usePullRequest(gw, PR, undefined, false, 'gh:1');
+    renders++;
+    return null;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // No Web Locks and no other tabs: this tab leads. The tab is visible.
+    vi.stubGlobal('navigator', { userAgent: 'test', language: 'en-US', languages: ['en-US'] });
+    vi.stubGlobal('BroadcastChannel', undefined);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    root = createRoot(document.createElement('div'));
+    renders = 0;
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    Reflect.deleteProperty(document, 'visibilityState');
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const render = (gw: Gateway) => act(async () => { root.render(createElement(Probe, { gw })); });
+  const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  test('a changed digest refreshes the threads once; an equal one does not', async () => {
+    let digest = same;
+    let reads = 0;
+    const { gw, calls } = gateway({
+      ...base,
+      listThreads: () => { reads++; return ok<'listThreads'>({ threads: [loaded], endCursor: null, hasNextPage: false }); },
+      pollPr: () => ok<'pollPr'>(digest),
+    });
+    await render(gw);
+    expect(reads).toBe(1);
+    await wait(29_999);
+    expect(calls.filter((c) => c.op === 'pollPr')).toHaveLength(0);
+    await wait(1);
+    expect(calls.filter((c) => c.op === 'pollPr')).toEqual([{ op: 'pollPr', pr: PR, vars: {} }]);
+    expect(reads).toBe(1); // equal to what loaded
+
+    digest = { ...same, threads: [{ id: 't1', isResolved: false, commentCount: 2, lastUpdated: 'T2' }] };
+    await wait(30_000);
+    expect(reads).toBe(2);
+    // The baseline moved forward: the same digest again (the refresh still shows one comment) is no change.
+    await wait(30_000);
+    expect(calls.filter((c) => c.op === 'pollPr')).toHaveLength(3);
+    expect(reads).toBe(2);
+    expect(current.newHead).toBeNull();
+    expect(calls.filter((c) => c.op === 'getPullRequest')).toHaveLength(1);
+  });
+
+  test('a new head is reported once, and reload clears it', async () => {
+    const moved = 'f'.repeat(40);
+    let head = info.headOid;
+    const { gw, calls } = gateway({
+      ...base,
+      getPullRequest: () => ok<'getPullRequest'>({ ...info, headOid: head }),
+      listThreads: () => ok<'listThreads'>({ threads: [loaded], endCursor: null, hasNextPage: false }),
+      pollPr: () => ok<'pollPr'>({ ...same, headOid: moved }),
+    });
+    await render(gw);
+    expect(current.newHead).toBeNull();
+    await wait(30_000);
+    expect(current.newHead).toBe(moved);
+    const seen = renders;
+    await wait(60_000);
+    expect(renders).toBe(seen); // the same new head again changes nothing
+    expect(calls.filter((c) => c.op === 'pollPr')).toHaveLength(3);
+
+    head = moved;
+    await act(async () => { current.reload(); });
+    expect(current.newHead).toBeNull();
+    expect(current.load).toMatchObject({ status: 'ready', data: { info: { headOid: moved } } });
+    await wait(30_000);
+    expect(current.newHead).toBeNull(); // the page now shows that head
+  });
+
+  test('unmounting stops polling', async () => {
+    const { gw, calls } = gateway({ ...base, pollPr: () => ok<'pollPr'>({ ...same, threads: [] }) });
+    await render(gw);
+    act(() => root.unmount());
+    root = createRoot(document.createElement('div'));
+    await wait(120_000);
+    expect(calls.filter((c) => c.op === 'pollPr')).toHaveLength(0);
   });
 });

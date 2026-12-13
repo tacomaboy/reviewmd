@@ -303,6 +303,20 @@ const submitThread = () => thread(SUBMIT_THREAD, SUBMIT_FILE, {
   line: 3, originalLine: 3, comments: [comment({ body: 'Should the notes mention the upgrade?' })],
 });
 
+// The live-updates spec's own PR (no other spec opens it): one Markdown file and one open thread.
+export const LIVE_FILE = 'docs/live.md';
+export const LIVE_THREAD = 'PRRT_live_docs';
+export const LIVE_PR = { owner: 'acme', repo: 'live-docs', number: 1 };
+
+const liveFile = (): FixtureFile => ({
+  filename: LIVE_FILE, status: 'modified', sha: '7'.repeat(40), additions: 1, deletions: 0,
+  content: ['# Status page', '', 'The status page shows the latest build.', '', 'Check it before you ship.', ''].join('\n'),
+  patch: ['@@ -2,3 +2,4 @@', ' ', '+The status page shows the latest build.', ' ', ' Check it before you ship.'].join('\n'),
+});
+const liveThread = () => thread(LIVE_THREAD, LIVE_FILE, {
+  line: 3, originalLine: 3, comments: [comment({ body: 'Should this name the build number?' })],
+});
+
 /** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
@@ -311,6 +325,7 @@ export function fixturePrs(): FixturePr[] {
     base({ ...SUBMIT_PR, title: 'Write the release notes', files: [submitFile()], threads: [submitThread()] }),
     base({ ...SUBMIT_APP_PR, title: 'Notes and an app change', files: [submitFile(), appFile()] }),
     base({ ...SUBMIT_AUTHOR_PR, title: 'My release notes', author: MOCK_VIEWER.login, viewerDidAuthor: true, files: [submitFile()] }),
+    base({ ...LIVE_PR, title: 'Update the status page', files: [liveFile()], threads: [liveThread()] }),
     base({ ...IMAGE_PR, title: 'Review image loading', files: [
       imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
       imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Gateway, GatewayError, OpResult, PrFile, PrRef, PullRequestInfo, WriteAccess } from '../../shared/gateway/types';
 import { parseReviewMdMeta } from '../../shared/metadata';
+import { digestChange, startSharedPoller, threadDigest, type DigestBase } from '../live/poller';
 import type { ReviewComment, ReviewThread } from '../review/threads';
 
 /** The catalog allows page 1 to 30 of the file list. */
@@ -107,14 +108,17 @@ const noRefresh = () => {};
 /**
  * Loads the PR whenever the gateway, the PR or `reloadKey` changes, or `reload` is called.
  * The result is kept with the PR it belongs to, so a different PR reads as loading on the very first render (never the last PR's data).
+ * While loaded, it polls the PR (R204): changed threads are read again in place, and a new head is reported as `newHead`.
  */
-export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false): {
-  load: PrLoad; reload(): void; refreshThreads(): void;
+export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false, userKey?: string | null): {
+  load: PrLoad; reload(): void; refreshThreads(): void; newHead: string | null;
 } {
   const [done, setDone] = useState<{
     id: string; gateway: Gateway; result: Exclude<PrLoad, { status: 'loading' }>; refreshThreads(): void;
   } | null>(null);
   const [attempt, setAttempt] = useState(0);
+  /** The new head the poller saw, kept with the load it was seen for (that load's refreshThreads). */
+  const [moved, setMoved] = useState<{ load: () => void; oid: string } | null>(null);
   const { owner, repo, number } = pr;
   const id = `${owner}/${repo}#${number}`.toLowerCase();
 
@@ -153,8 +157,39 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
     return () => ctl.abort();
   }, [gateway, owner, repo, number, id, reloadKey, attempt, installCheck]);
 
-  const reload = useCallback(() => { setDone(null); setAttempt((n) => n + 1); }, []);
+  const reload = useCallback(() => { setDone(null); setMoved(null); setAttempt((n) => n + 1); }, []);
   const current = done !== null && done.id === id && done.gateway === gateway ? done : null;
   const load: PrLoad = current?.result ?? { status: 'loading' };
-  return { load, reload, refreshThreads: current?.result.status === 'ready' ? current.refreshThreads : noRefresh };
+  const ready = current !== null && current.result.status === 'ready' ? { refresh: current.refreshThreads, data: current.result.data } : null;
+  // Stable for one load: a thread refresh replaces the data but not the load's refreshThreads.
+  const loadToken = ready?.refresh ?? null;
+  const loadedHead = ready?.data.info.headOid ?? null;
+
+  // R204: one shared poller while loaded. The baseline is built once per load (R206), then follows each digest.
+  useEffect(() => {
+    if (!gateway || ready === null || loadToken === null || loadedHead === null) return;
+    const refresh = loadToken;
+    const head = loadedHead;
+    let base: DigestBase = { updatedAt: null, threads: ready.data.threads ? threadDigest(ready.data.threads) : [] };
+    let shown: string | null = null;
+    const ref = { owner, repo, number };
+    return startSharedPoller({
+      key: `${userKey ?? 'anon'}|${id}`,
+      tick: () => gateway.call({ op: 'pollPr', pr: ref, vars: {} }),
+      onDigest: (d) => {
+        const change = digestChange(base, d, head);
+        base = { updatedAt: d.updatedAt, threads: d.threads };
+        if (change.threads) refresh();
+        if (change.headMoved !== null && change.headMoved.toLowerCase() !== shown) {
+          shown = change.headMoved.toLowerCase();
+          const oid = change.headMoved;
+          setMoved({ load: refresh, oid });
+        }
+      },
+    });
+    // `ready` changes with every thread refresh; the poller follows the load (loadToken) instead.
+  }, [gateway, owner, repo, number, id, userKey, loadToken, loadedHead]);
+
+  const newHead = moved !== null && loadToken !== null && moved.load === loadToken ? moved.oid : null;
+  return { load, reload, refreshThreads: ready?.refresh ?? noRefresh, newHead };
 }

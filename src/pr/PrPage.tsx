@@ -193,7 +193,7 @@ export function PrPage(p: PrPageProps) {
   // Only what changes who can read the PR reloads it: the keys locking or unlocking, or a key for this owner coming or going.
   const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
   const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}`;
-  const { load, reload, refreshThreads } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker');
+  const { load, reload, refreshThreads, newHead } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker', p.userKey ?? null);
   const headOid = load.status === 'ready' ? load.data.info.headOid : undefined;
   const { reviewId, hasPending, forceFile, add, forget } = usePendingReview(gateway, pr, headOid, p.userKey);
   // R188: what each opened file turned out to be, for this PR at this head, in memory only.
@@ -252,6 +252,12 @@ export function PrPage(p: PrPageProps) {
       <p className="muted">
         {title}{data.info.author ? ` · by ${data.info.author}` : ''}{data.info.isDraft ? ' · Draft' : ''}
       </p>
+      {newHead !== null ? (
+        <div className="panel" data-role="new-commits">
+          <p role="status">This pull request has new commits since you opened it.</p>
+          <button type="button" className="primary" onClick={reload}>Show the latest version</button>
+        </div>
+      ) : null}
       {states.canComment ? <SubmitReview gateway={gateway} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
         files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={draftCount} hasPending={pending}
         reviewId={reviewId} forget={forget} refreshThreads={refreshThreads} /> : null}
