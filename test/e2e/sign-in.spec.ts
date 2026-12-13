@@ -36,7 +36,8 @@ async function stubGitHub(context: BrowserContext): Promise<void> {
   });
 }
 
-test('sign-in page: "Your own key" opens the vault keys window, which closes itself, and the app shows it is signed in', async ({ context }) => {
+test('sign-in page: "Your own key" opens the vault keys window, which closes itself, and the app shows it is signed in', async ({ context, browserName }) => {
+  test.fixme(browserName === 'webkit', "\"Your own key\" in WebKit: the vault frame's IndexedDB and BroadcastChannel are partitioned by the top-level origin, so it never sees the saved key (Task 25 R252)");
   await stubGitHub(context);
   const app = await context.newPage();
   await app.route('**/api/config', (route) => route.fulfill({ json: config(false) }));

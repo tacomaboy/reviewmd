@@ -19,7 +19,7 @@ type RenderJob = {
 };
 
 /** A frame in the page: rendering, or drawn and kept while it can be seen. */
-type Resident = { visible: boolean; leftAt: number; drawn: boolean; height: number; unload: () => void };
+type Resident = { visible: boolean; leftAt: number; drawn: boolean; height: number; theme: 'light' | 'dark'; unload: () => void };
 
 /** The only successful reply shape has three fixed keys and finite numbers, well under 1 KB. */
 function replyHeight(reply: unknown, id: number): number | null {
@@ -42,6 +42,8 @@ export class MermaidFrames implements MermaidRenderer {
   private disposed = false;
   private count = 0;
   private active = 0;
+  /** The app's theme, once the document has said (setTheme). Every draw from then on uses it. */
+  private theme: 'light' | 'dark' | null = null;
 
   constructor(private readonly o: { sandboxUrl: string; maxDiagrams: number; timeoutMs: number }) {}
 
@@ -54,7 +56,7 @@ export class MermaidFrames implements MermaidRenderer {
     if (source.length > MAX_SOURCE_CHARS) return Promise.resolve('error');
 
     return new Promise((resolve) => {
-      this.observed.set(host, { host, source, theme, resolve, onLost: options?.onLost });
+      this.observed.set(host, { host, source, theme: this.theme ?? theme, resolve, onLost: options?.onLost });
       if (typeof IntersectionObserver === 'undefined') {
         queueMicrotask(() => { this.enqueue(host); this.drain(); });
         return;
@@ -71,6 +73,20 @@ export class MermaidFrames implements MermaidRenderer {
       }, { rootMargin: '600px 0px' });
       this.observer.observe(host);
     });
+  }
+
+  /**
+   * §7.14: diagrams follow the theme. A diagram waiting to draw uses the new theme; one drawn in another theme is
+   * unloaded and draws again in this one (straight away if it is near the view, otherwise when it comes near); one still
+   * drawing draws again once it finishes. Redraws do not count against the limit. A redraw that fails calls `onLost`.
+   */
+  setTheme(theme: 'light' | 'dark'): void {
+    if (this.disposed || theme === this.theme) return;
+    this.theme = theme;
+    for (const job of this.observed.values()) job.theme = theme;
+    for (const job of this.waiting) job.theme = theme;
+    for (const frame of [...this.resident.values()]) if (frame.drawn && frame.theme !== theme) frame.unload();
+    this.drain();
   }
 
   private enqueue(host: Element): void {
@@ -116,22 +132,31 @@ export class MermaidFrames implements MermaidRenderer {
     let loaded = false;
     let port: MessagePort | undefined;
     const entry: Resident = {
-      visible: true, leftAt: 0, drawn: false, height: 0,
-      // Back to the pending state at the last drawn height, with the first theme; the next time it is seen it draws again.
+      visible: true, leftAt: 0, drawn: false, height: 0, theme: job.theme,
+      // Back to the pending state at the last drawn height, in the app's theme now; the next time it is seen it draws again.
       unload: () => {
         remove();
         job.host.style.minHeight = `${entry.height}px`;
         this.observed.set(job.host, {
           ...job,
+          theme: this.theme ?? job.theme,
           height: entry.height,
           resolve: (result) => { if (result !== 'rendered' && !this.disposed) job.onLost?.(); },
         });
-        this.observer?.observe(job.host);
+        // A drawn host is already observed, and an observer reports a target only when it starts observing it or when
+        // its visibility changes: start again, so a diagram in view now (a theme change) is reported and draws at once.
+        // Without an observer nothing is known about visibility (and nothing is unloaded for room): draw again now.
+        if (this.observer !== null) {
+          this.observer.unobserve(job.host);
+          this.observer.observe(job.host);
+        }
+        else queueMicrotask(() => { this.enqueue(job.host); this.drain(); });
       },
     };
     const remove = () => {
       frame.removeEventListener('load', load);
       frame.remove();
+      job.host.removeAttribute('data-drawn-theme');
       this.cancelFrames.delete(cancel);
       if (this.resident.get(job.host) === entry) this.resident.delete(job.host);
     };
@@ -148,10 +173,14 @@ export class MermaidFrames implements MermaidRenderer {
       else {
         entry.drawn = true;
         job.host.style.minHeight = '';
+        // The theme this frame was drawn in, set only once the draw finishes (R244's test hook).
+        job.host.setAttribute('data-drawn-theme', job.theme);
         this.observer?.observe(job.host); // reports whether it is on screen now, and each time that changes
       }
       this.active--;
       job.resolve(result);
+      // The theme changed while this one was drawing: draw it again in the new one.
+      if (result === 'rendered' && !this.disposed && this.theme !== null && job.theme !== this.theme) entry.unload();
       this.drain();
     };
     const cancel = () => { if (pending) finish('error'); else remove(); };

@@ -82,9 +82,13 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
   const [rendered, setRendered] = useState<{ guarded: GuardedText; editor: ReviewEditor; isLive: () => boolean } | null>(null);
   const [sourceEditor, setSourceEditor] = useState<SourceEditor | null>(null);
   const theme = useAppTheme();
-  // The editor is built with the theme of the moment; later changes are CSS only, never a rebuild (R96).
+  // The editor is built with the theme of the moment; later changes are CSS only, never a rebuild (R96), except that
+  // diagrams draw again in the new theme (§7.14, R255).
   const themeNow = useRef(theme);
   themeNow.current = theme;
+  /** This document's diagram frames, so a theme change reaches them (§7.14). */
+  const framesNow = useRef<MermaidFrames | null>(null);
+  useEffect(() => { framesNow.current?.setTheme(theme); }, [theme]);
   const body = useRef<HTMLDivElement>(null);
   // Read when an outcome is known, so a new callback never reloads the file.
   const reportOutcome = useRef(onOutcome);
@@ -153,6 +157,8 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
     // Task 17: the editor's image loader fetches through the same gateway (by content hash, or through GitHub's image proxy).
     const images = { gateway, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } };
     const frames = new MermaidFrames({ sandboxUrl: '/sandbox/mermaid', maxDiagrams: MAX_AUTO_DIAGRAMS, timeoutMs: 10_000 });
+    frames.setTheme(themeNow.current);
+    framesNow.current = frames;
     createEditor(el, { doc, theme: themeNow.current, mermaid: mermaid ?? frames, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
       (e) => {
         if (live) { editor = e; setRendered({ guarded: doc, editor: e, isLive: () => live }); }
@@ -174,6 +180,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
     return () => {
       live = false;
       setRendered(null);
+      if (framesNow.current === frames) framesNow.current = null;
       frames.disposeAll();
       editor?.destroy();
       el.replaceChildren();

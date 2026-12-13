@@ -1,4 +1,5 @@
 // What the page knows about the GitHub sign-in. The page never reads cookies: it asks the Worker.
+import { clearPollWaits } from '../live/poller';
 import { RecentPrs } from '../storage/recent-prs';
 import { clearPrefs, type Mode, type UserKey } from '../storage/prefs';
 
@@ -60,6 +61,8 @@ export const userKeyFor = (mode: Mode, uid?: number): UserKey => (mode === 'vaul
 export function clearUserData(userKey: UserKey): void {
   RecentPrs.clear(userKey);
   clearPrefs(userKey);
+  clearPollWaits(userKey);
+  clearPollWaits('anon'); // a poll started before the user was known; it names the PR too
 }
 
 const NOTICES: Record<string, string> = {

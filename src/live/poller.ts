@@ -80,11 +80,27 @@ function lockManager(): LockManager | null {
  * R202. Starts the poller shared by every tab with the same `key`; returns the function that stops it.
  * Only a visible, active tab contends for leadership (a Web Lock); the leader ticks and broadcasts each digest.
  */
+const WAIT_PREFIX = 'rmd-poll-wait:';
+
+/** Removes the back-off times the poller kept for `owner`'s keys (`<owner>|…`): they name the PRs that user opened (§8.4). */
+export function clearPollWaits(owner: string, storage: Storage | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined): void {
+  if (!storage) return;
+  const prefix = `${WAIT_PREFIX}${owner}|`;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key?.startsWith(prefix)) keys.push(key);
+    }
+    for (const key of keys) storage.removeItem(key);
+  } catch { /* storage is optional */ }
+}
+
 export function startSharedPoller(o: SharedPollerOptions): () => void {
   const base = o.intervalMs ?? POLL_INTERVAL_MS;
   const idleMs = o.idleMs ?? IDLE_MS;
   const name = 'rmd-poll:' + o.key;
-  const waitKey = 'rmd-poll-wait:' + o.key;
+  const waitKey = WAIT_PREFIX + o.key;
   let locks = lockManager();
   const channel = openChannel(name);
   const win = typeof window !== 'undefined' ? window : null;

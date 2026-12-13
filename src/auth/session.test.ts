@@ -85,7 +85,16 @@ describe('sign out', () => {
     setPrefs('gh:1', { showResolved: true });
     setPrefs('gh:2', { showResolved: true });
     localStorage.setItem('rmd:theme', 'dark');
+    // The poller's back-off times name the PR (use-pull-request keys them `<user>|<pr>`).
+    localStorage.setItem('rmd-poll-wait:gh:1|acme/docs#7', '123');
+    localStorage.setItem('rmd-poll-wait:gh:12|acme/docs#7', '123');
+    localStorage.setItem('rmd-poll-wait:gh:2|acme/docs#7', '123');
+    localStorage.setItem('rmd-poll-wait:anon|acme/docs#7', '123');
     clearUserData('gh:1');
+    expect(localStorage.getItem('rmd-poll-wait:gh:1|acme/docs#7')).toBeNull();
+    expect(localStorage.getItem('rmd-poll-wait:gh:12|acme/docs#7')).toBe('123');
+    expect(localStorage.getItem('rmd-poll-wait:gh:2|acme/docs#7')).toBe('123');
+    expect(localStorage.getItem('rmd-poll-wait:anon|acme/docs#7')).toBeNull();
     expect(RecentPrs.list('gh:1')).toEqual([]);
     expect(localStorage.getItem('rmd:prefs:gh:1')).toBeNull();
     expect(getPrefs('gh:1')).toEqual({ showResolved: false });

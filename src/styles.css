@@ -8,7 +8,8 @@
   --accent: #0969da;
   --accent-fg: #ffffff;
   --notice-bg: #fff8c5;
-  --notice-border: #d4a72c;
+  /* Earmarks and the active highlight's underline use this: at least 3:1 against the page and the highlight (R242). */
+  --notice-border: #9a6700;
   --banner-bg: #ddf4ff;
 }
 :root[data-theme='dark'] {
@@ -21,7 +22,7 @@
   --accent: #4493f8;
   --accent-fg: #0d1117;
   --notice-bg: #3b2e00;
-  --notice-border: #9e6a03;
+  --notice-border: #bb8009;
   --banner-bg: #0c2d6b;
 }
 * { box-sizing: border-box; }

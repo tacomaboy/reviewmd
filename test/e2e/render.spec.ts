@@ -124,7 +124,9 @@ test('the report collector works: a deliberate violation on the page reaches it 
   await expect.poll(() => served.reports.join(' | '), { timeout: 10_000 }).toMatch(/require-trusted-types-for/);
 });
 
-test('N7: the report collector works for the Worker too: a violation inside a module Worker under /assets/ reaches it', async ({ page }) => {
+test('N7: the report collector works for the Worker too: a violation inside a module Worker under /assets/ reaches it', async ({ page, browserName }) => {
+  // WebKit refuses the eval but sends no report from the Worker's own scope (Task 25 R246).
+  test.skip(browserName !== 'chromium', 'reports from a Worker scope are Chromium-only');
   const served = await serveBuilt(page.context());
   // A test-only Worker script, served from the app's /assets/ with the same (reporting) headers as the parse Worker. It
   // tries eval, which script-src refuses: the report comes from the Worker's own scope, which no page listener can see.

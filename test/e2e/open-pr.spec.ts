@@ -1,42 +1,13 @@
 /// <reference lib="dom" />
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { FIXTURE_COUNTS } from '../mock-github/fixtures.ts';
-import { createMockGitHub } from '../mock-github/handlers.ts';
 import { MOCK_APP, MOCK_GITHUB_ORIGIN } from '../mock-github/app.ts';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
-import { routeMockGitHub } from './mock-routes';
-
-const KEY = 'github_pat_11E2ETESTKEY0_abcdefghijklmnop';
-const PASS = 'a long passphrase for the tests';
+import { signInWithOwnKey } from './own-key';
 
 async function pastePr(app: Page, text: string): Promise<void> {
   await app.getByLabel('Paste a pull request link').fill(text);
   await app.getByRole('button', { name: 'Open' }).click();
-}
-
-/** Mode 1: the app, signed out, then one key saved in the Keys window. GitHub is the in-process mock. */
-async function signInWithOwnKey(context: BrowserContext): Promise<{ app: Page; mock: ReturnType<typeof createMockGitHub> }> {
-  const mock = createMockGitHub();
-  await routeMockGitHub(context, mock);
-  const app = await context.newPage();
-  await app.route('**/api/config', (route) => route.fulfill({ json: { githubApp: false, appSlug: null, vaultOrigin: E2E_VAULT_ORIGIN } }));
-  await app.route('**/api/session', (route) => route.fulfill({ status: 401, json: { code: 'signed_out', message: 'x', requestId: 'r' } }));
-  await app.goto('/');
-  const popupPromise = context.waitForEvent('page');
-  await app.getByRole('button', { name: 'Your own key' }).click();
-  const keys = await popupPromise;
-  await keys.locator('input[name="storage"][value="passphrase"]').check();
-  await keys.locator('input[name="passphrase"]').fill(PASS);
-  await keys.locator('input[name="passphrase2"]').fill(PASS);
-  await keys.locator('form[data-form="setup"] button[type="submit"]').click();
-  await expect(keys.locator('[data-form="add-key"]')).toBeVisible();
-  await keys.locator('input[name="owner"]').fill('acme');
-  await keys.locator('input[name="key"]').fill(KEY);
-  await keys.locator('[data-form="add-key"] [data-act="add-key"]').click();
-  await expect(keys.locator('[data-role="message"]')).toContainText('Saved your key for acme');
-  await keys.close();
-  await expect(app.locator('[data-role="who"]')).toContainText('Signed in with your own key');
-  return { app, mock };
 }
 
 test.describe('your own key', () => {
@@ -102,6 +73,7 @@ test.describe('your own key', () => {
 // Mode 2 goes through the real Worker, which is pointed at the mock server (see wrangler.jsonc env `e2e`).
 test.describe('Sign in with GitHub', () => {
   async function signIn(page: Page): Promise<void> {
+    test.skip(page.context().browser()?.browserType().name() === 'webkit', 'WebKit sends no Secure cookies over http://localhost (Task 25 R253)');
     // No request escapes to the real GitHub, in any of these tests.
     await page.context().route(/github(usercontent)?\.com/, (route) => route.abort());
     await page.goto('/');

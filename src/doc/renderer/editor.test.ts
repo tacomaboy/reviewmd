@@ -38,6 +38,16 @@ describe('createReviewEditor', () => {
     expect((el.querySelector('.ProseMirror') as HTMLElement).getAttribute('contenteditable')).toBe('false');
   });
 
+  test('the read-only document is a document named by its file, not a text field (§7.17)', async () => {
+    const { el } = await open('# a\n', { links: { owner: 'o', repo: 'r', headOid: 'a'.repeat(40), path: 'docs/spec.md' } });
+    const dom = el.querySelector('.ProseMirror')!;
+    expect(dom.getAttribute('role')).toBe('document');
+    expect(dom.getAttribute('aria-label')).toBe('docs/spec.md');
+    expect(dom.getAttribute('contenteditable')).toBe('false');
+    const { el: plain } = await open('# b\n');
+    expect(plain.querySelector('.ProseMirror')!.getAttribute('aria-label')).toBe('Document');
+  });
+
   test('exposes the document, a source map and decoration/destroy hooks', async () => {
     const { ed } = await open('# a\n\ntext\n');
     expect(ed.doc.childCount).toBe(2);

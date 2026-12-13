@@ -57,7 +57,8 @@ export type ReviewEditorOptions = {
    * build the editor.
    */
   doc: GuardedText;
-  /** The theme when the editor is built. Later theme changes are CSS only; nothing is rebuilt (R96). */
+  /** The theme when the editor is built. Later theme changes are CSS only; nothing is rebuilt (R96). Diagrams draw
+   * again in a new theme through their renderer (DocumentView calls MermaidFrames.setTheme, §7.14). */
   theme: 'light' | 'dark';
   mermaid: MermaidRenderer;
   /** Where relative links go: the file on GitHub at the PR's head commit. Without it, relative links are plain text. */
@@ -203,6 +204,9 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
   }
 
   const view = editor.action((ctx) => ctx.get(editorViewCtx));
+  // §7.17: Milkdown marks every editor role="textbox", but this document is read-only, so it is a named document (Task 25).
+  view.dom.setAttribute('role', 'document');
+  view.dom.setAttribute('aria-label', o.links?.path ?? 'Document');
   // R115: the one attach. Milkdown's container (div.milkdown, holding the view) moves from the holder into the page;
   // nothing here reads layout, so the document is laid out once, when the browser next renders.
   el.replaceChildren(...Array.from(holder.childNodes));

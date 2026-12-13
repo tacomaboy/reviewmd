@@ -2,6 +2,12 @@ import { defineConfig, devices } from '@playwright/test';
 import { MOCK_GITHUB_ORIGIN } from './test/mock-github/app';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './test/e2e/origins';
 
+const BROWSERS = [
+  { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+  { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
+  { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+];
+
 const env = { REVIEWMD_APP_ORIGIN: E2E_APP_ORIGIN, REVIEWMD_VAULT_ORIGIN: E2E_VAULT_ORIGIN };
 
 export default defineConfig({
@@ -17,10 +23,8 @@ export default defineConfig({
     trace: 'on-first-retry',
   },
   projects: [
-    {
-      name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
-    },
+    // R246, R251: RMD_BROWSERS picks the browsers (a comma list, default all three) for a machine where one cannot start.
+    ...BROWSERS.filter(({ name }) => (process.env.RMD_BROWSERS ?? 'chromium,firefox,webkit').split(',').map((b) => b.trim()).includes(name)),
     // Spike S8 runs in the installed Google Chrome, only on request (RMD_S8=1): a browser channel cannot be set
     // inside a describe group, and CI has no Chrome. Its tests skip in every other project.
     ...(process.env.RMD_S8 === '1'

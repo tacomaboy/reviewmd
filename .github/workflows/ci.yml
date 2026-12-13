@@ -25,5 +25,5 @@ jobs:
       # one Worker and no blob: workers, no mocks) run against this build; without dist/ they fail in CI instead of skipping.
       - run: npm run build
       - run: npm test
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps chromium firefox webkit
       - run: npm run test:e2e

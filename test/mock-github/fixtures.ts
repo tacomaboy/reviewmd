@@ -353,6 +353,60 @@ const liveThread = () => thread(LIVE_THREAD, LIVE_FILE, {
   line: 3, originalLine: 3, comments: [comment({ body: 'Should this name the build number?' })],
 });
 
+// The M1 end-to-end flow's own PR (m1-flow.spec.ts; no other spec opens it). Two Markdown files with patches, so both
+// count as reviewed once opened; spec.md has a diagram, a repository image (the PR adds it, so its blob resolves) and an
+// external image the mock's renderMarkdown does not map (a placeholder); one open thread; and src/app.ts plus the image,
+// which Approve lists as not reviewed here.
+export const M1_PR = { owner: 'acme', repo: 'm1-docs', number: 1 };
+export const M1_SPEC = 'docs/spec.md';
+export const M1_GUIDE = 'docs/guide.md';
+export const M1_IMAGE = 'docs/assets/pixel.png';
+export const M1_THREAD = 'PRRT_m1_docs';
+export const M1_EXTERNAL_IMAGE = 'https://images.example.invalid/m1-outside.png';
+/** spec.md line 3: outside the patch. */
+export const M1_OUTSIDE_PHRASE = 'overview stays the same';
+/** spec.md line 5: a line this PR changed. */
+export const M1_PATCHED_PHRASE = 'approval step';
+
+const M1_SPEC_MD = [
+  '# Review flow spec', // 1
+  '', // 2
+  'This overview stays the same in this pull request.', // 3
+  '', // 4
+  'The flow now ends with an approval step.', // 5
+  '', // 6
+  '```mermaid', // 7
+  'flowchart TD', // 8
+  '  A[Open] --> B[Approve]', // 9
+  '```', // 10
+  '', // 11
+  '![Flow chart](assets/pixel.png)', // 12
+  '', // 13
+  `![Outside picture](${M1_EXTERNAL_IMAGE})`, // 14
+  '', // 15
+  'Reviewers sign off at the end.', // 16
+  '',
+].join('\n');
+const M1_SPEC_PATCH = [
+  '@@ -5,2 +5,12 @@',
+  '-The flow ends with a review.',
+  ...M1_SPEC_MD.split('\n').slice(4, 15).map((line) => `+${line}`),
+  ' Reviewers sign off at the end.',
+].join('\n');
+const M1_GUIDE_MD = ['# Reviewer guide', '', 'Open each file before you approve.', ''].join('\n');
+
+const m1Files = (): FixtureFile[] => [
+  { filename: M1_GUIDE, status: 'added', sha: 'd'.repeat(40), additions: 3, deletions: 0, content: M1_GUIDE_MD,
+    patch: '@@ -0,0 +1,3 @@\n+# Reviewer guide\n+\n+Open each file before you approve.' },
+  { filename: M1_SPEC, status: 'modified', sha: 'e'.repeat(40), additions: 11, deletions: 1, content: M1_SPEC_MD, patch: M1_SPEC_PATCH },
+  // The mock serves IMAGE_SHA's blob (a 1x1 PNG) for any repository.
+  { filename: M1_IMAGE, status: 'added', sha: IMAGE_SHA, additions: 0, deletions: 0 },
+  appFile(),
+];
+const m1Thread = () => thread(M1_THREAD, M1_SPEC, {
+  line: 16, originalLine: 16, comments: [comment({ body: 'Should the sign-off name a person?' })],
+});
+
 /** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
@@ -362,6 +416,7 @@ export function fixturePrs(): FixturePr[] {
     base({ ...SUBMIT_APP_PR, title: 'Notes and an app change', files: [submitFile(), appFile()] }),
     base({ ...SUBMIT_AUTHOR_PR, title: 'My release notes', author: MOCK_VIEWER.login, viewerDidAuthor: true, files: [submitFile()] }),
     base({ ...LIVE_PR, title: 'Update the status page', files: [liveFile()], threads: [liveThread()] }),
+    base({ ...M1_PR, title: 'Describe the review flow', files: m1Files(), threads: [m1Thread()] }),
     base({ ...IMAGE_PR, title: 'Review image loading', files: [
       imageDoc(IMAGE_DOCS.formats, IMAGE_MD, 'a'), imageDoc(IMAGE_DOCS.cap, IMAGE_CAP_MD, 'b'),
       imageDoc(IMAGE_DOCS.bomb, '![Large compressed PNG](assets/large.png)\n', 'c'),

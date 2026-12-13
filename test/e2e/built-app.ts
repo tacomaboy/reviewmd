@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { expect, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { E2E_APP_ORIGIN } from './origins';
@@ -140,6 +140,9 @@ export async function watch(page: Page): Promise<Seen> {
 }
 
 export async function signIn(page: Page): Promise<void> {
+  // R253: WebKit keeps the Secure sign-in cookies set over http://localhost but never sends them back, so the GitHub App
+  // sign-in cannot finish in this harness. The hosted app is https; an https harness is on the final review's list.
+  test.skip(page.context().browser()?.browserType().name() === 'webkit', 'WebKit sends no Secure cookies over http://localhost (Task 25 R253)');
   await page.context().route(/github(usercontent)?\.com/, (route) => route.abort());
   await page.goto('/');
   await page.getByRole('link', { name: 'Sign in with GitHub' }).click();

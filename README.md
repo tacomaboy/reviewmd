@@ -45,6 +45,61 @@ Installs run with `ignore-scripts=true` (see `.npmrc`). No package needs an inst
 
 ## Host your own copy
 
-The app and vault must be same-site. Use one domain and its `vault.` subdomain, two Workers on the same account's `workers.dev` subdomain, or two ports on `localhost`. Avoid sharing the account's `workers.dev` subdomain with Workers you do not trust.
+You need a free Cloudflare account and Node 24 or newer.
 
-Coming in a later task.
+**The two Workers.** `review-md` is the app: the page, plus `/api/*` for signing in and talking to GitHub (`wrangler.jsonc`). `review-md-vault` (`vault/wrangler.jsonc`) is the vault: two small pages, `keys.html` (where you save your own key) and `gateway.html` (the app frames it to use the key). It serves nothing else and answers 404 everywhere else.
+
+**The same-site rule.** The app and vault must be same-site. Use one domain and its `vault.` subdomain, two Workers on the same account's `workers.dev` subdomain, or two ports on `localhost`. Browsers split off a frame's stored data when the two sites differ, which would cut the app off from your key. Avoid sharing the account's `workers.dev` subdomain with Workers you do not trust.
+
+**Steps**
+
+1. `npm ci`
+2. `npx wrangler login` (opens your browser to sign in to Cloudflare).
+3. Choose the two addresses and deploy. Both are baked into the build, so set both every time. They must be real `https://` addresses; `npm run deploy` refuses `localhost` and plain `http://`.
+
+   On `workers.dev` (Worker names are `review-md` and `review-md-vault`; your subdomain is shown in the output of the first deploy, and in the Cloudflare dashboard under Workers & Pages):
+
+   ```bash
+   # bash
+   REVIEWMD_APP_ORIGIN=https://review-md.<your-subdomain>.workers.dev \
+   REVIEWMD_VAULT_ORIGIN=https://review-md-vault.<your-subdomain>.workers.dev \
+   npm run deploy
+   ```
+
+   ```powershell
+   # PowerShell
+   $env:REVIEWMD_APP_ORIGIN='https://review-md.<your-subdomain>.workers.dev'
+   $env:REVIEWMD_VAULT_ORIGIN='https://review-md-vault.<your-subdomain>.workers.dev'
+   npm run deploy
+   ```
+
+   On your own domain, give the vault a subdomain of it and attach both Workers to those names in the Cloudflare dashboard (or add routes to the two `wrangler` files):
+
+   ```bash
+   REVIEWMD_APP_ORIGIN=https://reviewmd.example.com \
+   REVIEWMD_VAULT_ORIGIN=https://vault.example.com \
+   npm run deploy
+   ```
+
+   The first time, you do not yet know your `workers.dev` subdomain. Deploy once with any `https://` placeholder, read the subdomain from the output, then deploy again with the real addresses.
+4. Open the app. **"Your own key" works now, with no secrets at all.** Visitors save their own GitHub key in the vault and it never reaches the app's server.
+5. Optional, for **"Sign in with GitHub"**: run `node scripts/setup-github-app.mjs --prod --url https://reviewmd.example.com` (use your app's address; it must be `https://`). It opens your browser, has GitHub create a GitHub App for you, and then stores four Worker secrets on the app: `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG` and `SESSION_KEY` (a random value it makes for you). It never prints them. Then, on the app's settings page on GitHub, check that expiring tokens are on, that "Request user authorization during installation" is off and that the webhook is off, and install the App on the repositories you want to review (the script prints this checklist). Redeploy with `npm run deploy` so the Worker picks up the secrets. The button appears only when all four secrets are set. `SESSION_KEY_PREVIOUS` is optional and lets you rotate the session key without signing everyone out.
+6. Check the result: `node scripts/check-deploy.mjs --app https://<app address> --vault https://<vault address>`. It prints `deploy checks passed`, or says what is wrong. It checks that the two addresses are the same site, that the app's deep links carry the security policy and its report address, that the vault answers 404 for everything but its two pages, and that those two pages may be framed only by the app. (`--local` checks a local build served on ports 4173 and 4174.)
+
+**If `check-deploy` reports a 307 from the vault:** Cloudflare redirects `keys.html` to `/keys` unless the assets setting `html_handling` is `"none"`. The vault's config already sets it; if you edited the file, put it back.
+
+**Updating.** Pull the new code, run `npm ci`, and run the same `npm run deploy` with the same two addresses, then `check-deploy` again. Secrets stay in place, so you do not repeat step 5.
+
+## Browsers
+
+"Sign in with GitHub" uses ordinary secure cookies and is meant to work in every current browser, Safari included; the automated tests run it in Chromium and Firefox. **"Your own key" does not work in Safari yet**: Safari keeps a framed page's stored data apart from the same page opened on its own, so the app cannot see a key saved in the vault window. Use Chrome, Edge or Firefox for "Your own key", or use "Sign in with GitHub" in Safari.
+
+## Running the browser tests
+
+`npm run test:e2e` runs the tests in Chromium, Firefox and WebKit (Safari's engine). Install them once with `npx playwright install chromium firefox webkit` (on Linux add `--with-deps`, as CI does). To run only some, set `RMD_BROWSERS` to a comma list, for example `RMD_BROWSERS=chromium,webkit npm run test:e2e` (in PowerShell: `$env:RMD_BROWSERS='chromium,webkit'`).
+
+Some tests skip, or are marked "fixme", on purpose:
+
+- A few tests check things only Chromium has (Trusted Types, the virtual passkey device, clipboard permission grants, the reporting feature, the installed Chrome check). They skip in the other two browsers.
+- "Your own key" sign-in is "fixme" on WebKit because of the Safari limit above.
+- "Sign in with GitHub" tests skip on WebKit: Safari will not send the secure sign-in cookie back over plain `http://localhost`, which is all the test setup uses. The hosted app is `https`, so this is only a testing gap.

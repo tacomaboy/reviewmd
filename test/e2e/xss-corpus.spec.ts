@@ -344,6 +344,7 @@ for (const mode of headerModes) {
   const { enforceTrustedTypes } = mode;
   test.describe(mode.name, () => {
     test.use({ enforceTrustedTypes });
+    test.skip(({ browserName }) => enforceTrustedTypes && browserName !== 'chromium', 'Trusted Types is Chromium-only');
 
     test('opens each corpus document in Rendered and Source', async ({ page, openPr }) => {
       test.setTimeout(90_000);
