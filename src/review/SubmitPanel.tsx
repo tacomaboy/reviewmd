@@ -19,8 +19,8 @@ export type SubmitReviewProps = {
   incomplete: boolean;
   /** What the page learned about each opened file (R188). */
   outcomes: ReadonlyMap<string, FileOutcome>;
-  /** PENDING comments in the loaded threads. */
-  draftCount: number;
+  /** PENDING comments in the loaded threads, or the pending review's own count; null when neither is known (F-42). */
+  draftCount: number | null;
   hasPending: boolean;
   /** The adopted or known pending review, if any. */
   reviewId: string | null;
@@ -130,7 +130,8 @@ export function SubmitReview(p: SubmitReviewProps) {
   // A moved head belongs to the head the page showed when it was found.
   const movedNow = moved !== null && moved.from === headOid && moved.head !== headOid ? moved : null;
   const rules = canSubmit({
-    event, summary, draftCount, viewerDidAuthor, headMoved: movedNow !== null, newCommitsSeen: seen, unreviewed, acknowledged,
+    // Not known: a pending review is taken to hold drafts (GitHub refuses an empty one, and says so).
+    event, summary, draftCount: draftCount ?? (p.hasPending ? 1 : 0), viewerDidAuthor, headMoved: movedNow !== null, newCommitsSeen: seen, unreviewed, acknowledged,
   });
   const check = rules.ok && event === 'APPROVE' && p.incomplete && !acknowledged ? { ok: false as const, reason: ACK_REASON } : rules;
   const showAck = event === 'APPROVE' && (unreviewed.length > 0 || p.incomplete);
@@ -301,7 +302,7 @@ export function SubmitReview(p: SubmitReviewProps) {
   return <div className="rmd-submit">
     <button type="button" ref={opener} aria-expanded={open} aria-controls={open ? panelId : undefined}
       onClick={() => (open ? close() : setOpen(true))}>
-      {draftCount > 0 ? `Submit review (${draftCount})` : 'Submit review'}
+      {draftCount !== null && draftCount > 0 ? `Submit review (${draftCount})` : 'Submit review'}
     </button>
     <div aria-live="polite" role="status">{announcement}</div>
     {open && <div id={panelId} role="dialog" aria-labelledby={headingId} className="panel" onKeyDown={onKeyDown}>
@@ -337,7 +338,7 @@ export function SubmitReview(p: SubmitReviewProps) {
         <button type="button" ref={discardButton} aria-expanded={confirming} aria-disabled={busy !== null ? true : undefined}
           onClick={() => { if (busy !== null) return; setError(null); setConfirming(true); }}>Discard review</button>
         {confirming && <div>
-          <p>Discard your pending review? Its {drafts(draftCount)} will be deleted.</p>
+          <p>Discard your pending review? Its {draftCount === null ? 'draft comments' : drafts(draftCount)} will be deleted.</p>
           <button type="button" aria-disabled={busy !== null ? true : undefined}
             onClick={() => void discard()}>{busy === 'discard' ? 'Discarding…' : 'Discard'}</button>
           <button type="button" ref={keepButton} disabled={busy !== null} onClick={keep}>Keep</button>

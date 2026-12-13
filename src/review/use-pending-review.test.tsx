@@ -101,6 +101,22 @@ test('F-15: a pull request that moved on gets its review on the current head, an
   expect(state()).toMatchObject({ reviewId: 'created', forceFile: true, newerReview: true });
 });
 
+test('F-42: the pending review\'s own draft count, and a second read when drafts appear from elsewhere', async () => {
+  const { calls, render, state } = setup([null, { reviewId: 'elsewhere', commitOid: head, draftCount: 2 }]);
+  await render();
+  expect(state()).toMatchObject({ hasPending: false, draftCount: 0 });
+  await act(async () => { state().recheck(); });
+  expect(state()).toMatchObject({ reviewId: 'elsewhere', hasPending: true, draftCount: 2, forceFile: false });
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview']);
+  // One this page created has no count it can trust: unknown.
+  act(() => { state().forget(); });
+  const write = vi.fn(async (_id: string, _forceFile: boolean) => saved);
+  const created = setup([null]);
+  await created.render('one.md', { ...pr, number: 3 });
+  await act(async () => { await created.state().add(write); });
+  expect(created.state()).toMatchObject({ reviewId: 'created', draftCount: null });
+});
+
 test('forget ignores an opening read that returns an already cleared review', async () => {
   let finish!: (review: OpData['getPendingReview']) => void;
   const reading = new Promise<OpData['getPendingReview']>((resolve) => { finish = resolve; });

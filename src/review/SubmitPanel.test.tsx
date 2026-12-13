@@ -599,3 +599,16 @@ test('F-15: the summary survives a reload, stays with its pull request and user,
   expect(status()).toBe('Your review was submitted.');
   expect(sessionStorage.length).toBe(0);
 });
+
+test('F-42: an unknown draft count says no number, and a Comment review with a pending review may be sent', () => {
+  const { gateway } = fakeGateway({});
+  show(gateway, { reviewId: 'R1', hasPending: true, draftCount: null });
+  expect(opener().textContent).toBe('Submit review');
+  open();
+  expect(sendButton()!.disabled).toBe(false);
+  act(() => button('Discard review')!.click());
+  expect(dialog()!.textContent).toContain('Discard your pending review? Its draft comments will be deleted.');
+  show(gateway, { reviewId: null, hasPending: false, draftCount: null });
+  expect(sendButton()!.disabled).toBe(true);
+  expect(reason()).toBe('Add a summary or at least one comment.');
+});

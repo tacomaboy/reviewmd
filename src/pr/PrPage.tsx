@@ -199,7 +199,7 @@ export function PrPage(p: PrPageProps) {
   const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}:${keyLogin}`;
   const { load, reload, refreshThreads, newHead } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker', p.userKey ?? null);
   const headOid = load.status === 'ready' ? load.data.info.headOid : undefined;
-  const { reviewId, hasPending, forceFile, newerReview, add, forget } = usePendingReview(gateway, pr, headOid, keyLogin ? `${p.userKey ?? ''}:${keyLogin}` : p.userKey);
+  const { reviewId, hasPending, forceFile, newerReview, add, forget, recheck, draftCount: reviewDrafts } = usePendingReview(gateway, pr, headOid, keyLogin ? `${p.userKey ?? ''}:${keyLogin}` : p.userKey);
   // R188: what each opened file turned out to be, for this PR at this head, in memory only.
   const prKey = `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
   const [outcomes, setOutcomes] = useState<{ key: string; map: ReadonlyMap<string, FileOutcome> }>(() => ({ key: '', map: NO_OUTCOMES }));
@@ -215,6 +215,16 @@ export function PrPage(p: PrPageProps) {
   const fileOutcomes = headOid !== undefined && outcomes.key === `${prKey}@${headOid}` ? outcomes.map : NO_OUTCOMES;
   const loadedThreads = load.status === 'ready' ? load.data.threads : null;
   const draftCount = useMemo(() => countPending(loadedThreads), [loadedThreads]);
+  // F-42: drafts in the threads while the page believes there is no pending review (added elsewhere): read it again.
+  // With the threads not loaded, the pending review's own count stands in, and is read again with each refresh.
+  const threadsMissing = load.status === 'ready' && load.data.threads === null;
+  useEffect(() => {
+    if (hasPending === false && draftCount > 0) recheck();
+  }, [hasPending, draftCount, recheck]);
+  useEffect(() => {
+    if (threadsMissing) recheck();
+  }, [threadsMissing, load, recheck]);
+  const shownDrafts = threadsMissing ? reviewDrafts : draftCount;
   const heading = useRef<HTMLHeadingElement>(null);
   const focusAfterReload = useRef<{ prKey: string; gateway: Gateway } | null>(null);
   function showLatest() {
@@ -264,11 +274,11 @@ export function PrPage(p: PrPageProps) {
     const { data } = load;
     const tokenKind: TokenKind | null = p.mode === 'vault' ? (p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.kind ?? null) : null;
     const states = prStates(data.info, data.access, { mode: p.mode, tokenKind });
-    const pending = hasPending ?? draftCount > 0;
+    const pending = hasPending === true || draftCount > 0;
     content = (
       <>
         {states.canComment ? <SubmitReview gateway={gateway} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
-          files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={draftCount} hasPending={pending}
+          files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={shownDrafts} hasPending={pending}
           reviewId={reviewId} forget={forget} refreshThreads={refreshThreads} userKey={p.userKey} /> : null}
         {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
         <StateBanner reasons={states.reasons} />

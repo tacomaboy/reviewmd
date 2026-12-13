@@ -92,3 +92,41 @@ test('a file the document view reports as ok drops out of the files to acknowled
   expect(ackLabel()).toBe('Approving also approves 2 files you have not reviewed here.');
   expect([...host.querySelectorAll('[data-role="acknowledgement"] li')].map((li) => li.textContent)).toEqual(['docs/other.md', 'src/app.ts']);
 });
+
+const pendingReview = (draftCount: number) => ({ reviewId: 'R9', commitOid: HEAD, draftCount });
+function counting(base: Gateway, answers: Partial<{ [K in OpName]: () => OpResult<K> }>) {
+  const calls: OpName[] = [];
+  const gw: Gateway = {
+    async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+      calls.push(req.op);
+      const answer = answers[req.op] as (() => OpResult<N>) | undefined;
+      return answer ? answer() : base.call(req);
+    },
+  };
+  return { gw, calls };
+}
+const button = (label: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === label);
+
+test('F-42: drafts started elsewhere count as a pending review, and the page reads the review again', async () => {
+  const reads = [null, pendingReview(2)];
+  const { gw, calls } = counting(gateway({ threads: [draftThread] }), { getPendingReview: () => ({ ok: true, data: reads.length > 1 ? reads.shift()! : reads[0] }) });
+  await show(gw);
+  expect(opener()?.textContent).toBe('Submit review (2)');
+  act(() => opener()!.click());
+  expect(button('Discard review')).toBeDefined();
+  expect(calls.filter((op) => op === 'getPendingReview')).toHaveLength(2);
+});
+
+test('F-42: with the comments not loaded, the count comes from the pending review itself', async () => {
+  const { gw } = counting(gateway(), {
+    listThreads: () => ({ ok: false, error: { code: 'upstream', message: 'GitHub had a problem. Try again.' } }),
+    getPendingReview: () => ({ ok: true, data: pendingReview(3) }),
+  });
+  await show(gw);
+  expect(opener()?.textContent).toBe('Submit review (3)');
+  act(() => opener()!.click());
+  // A Comment review with drafts and no summary may be sent.
+  expect([...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === 'Submit review')?.disabled).toBe(false);
+  act(() => button('Discard review')!.click());
+  expect(host.textContent).toContain('Discard your pending review? Its 3 draft comments will be deleted.');
+});

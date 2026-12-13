@@ -6,7 +6,7 @@ import { ensurePendingReview, type PendingReviewResult } from './drafts';
 export type AddToPendingReview = (add: (reviewId: string, forceFile: boolean) => Promise<OpResult<'addDraftThread'>>) => Promise<OpResult<'addDraftThread'>>;
 
 /** `newer`: started on a newer head than the one shown, because the pull request moved on (F-15). */
-type PendingReview = { reviewId: string; commitOid: string; newer?: true };
+type PendingReview = { reviewId: string; commitOid: string; newer?: true; draftCount?: number };
 const scopeEnded = { ok: false, error: gwError('invalid') } as const;
 
 export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRef, headOid: string | undefined, userKey?: string | null) {
@@ -26,7 +26,9 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
       for (const notify of listeners) notify();
     }
 
+    let ensures = 0;
     async function ensure(viewedHead: string, at: number): Promise<PendingReviewResult> {
+      ensures++;
       if (opening) await opening;
       if (!isCurrent(at)) return scopeEnded;
       if (review) return { ok: true, data: { ...review, adopted: true } };
@@ -64,8 +66,29 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
       return retried;
     }
 
+    let rechecking = false;
     return {
       add,
+      /** F-42: read the pending review again (drafts appeared that this page did not add). */
+      recheck() {
+        if (!current || rechecking) return;
+        rechecking = true;
+        const at = revision;
+        void (async () => {
+          try {
+            if (opening) await opening;
+            // An add finding or starting the review meanwhile knows better than this read.
+            const before = ensures;
+            if (!isCurrent(at) || ensuring) return;
+            const result = await gateway.call({ op: 'getPendingReview', pr, vars: {} });
+            if (isCurrent(at) && ensures === before && result.ok) remember(result.data);
+          } catch {
+            /* Keep what is known. */
+          } finally {
+            rechecking = false;
+          }
+        })();
+      },
       forget() {
         if (!current) return;
         revision++;
@@ -99,7 +122,10 @@ export function usePendingReview(gateway: Gateway, { owner, repo, number }: PrRe
     forceFile: review != null && review.commitOid !== headOid,
     /** The file comments are forced because the pull request has new commits, not because the review is older. */
     newerReview: review != null && review.commitOid !== headOid && review.newer === true,
+    /** F-42: the pending review's own draft count when it was last read: 0 when there is none, null when not known. */
+    draftCount: review === null ? 0 : review?.draftCount ?? null,
     add: scope.add,
     forget: scope.forget,
+    recheck: scope.recheck,
   };
 }
