@@ -208,9 +208,14 @@ export function sourceReview(placements: readonly Placement[], showResolved: boo
     addMark(marks, linePos, p);
     const thread = p.thread.id;
     const quote = quotes?.get(thread);
+    // A span outside the text (or empty) is treated as absent: the thread's line is used instead.
+    const valid = quote !== undefined && quote.from >= 0 && quote.from < quote.to && quote.to <= info.text.length;
+    const quoteFrom = valid ? sourcePos(quote.from) : undefined;
+    const quoteTo = valid ? sourcePos(quote.to) : undefined;
     const end = info.lineStarts[range.end] ?? info.text.length;
-    const from = quote ? sourcePos(quote.from) : linePos;
-    const to = sourcePos(quote?.to ?? (info.text[end - 1] === '\n' ? end - 1 : end));
+    const useQuote = typeof quoteFrom === 'number' && typeof quoteTo === 'number';
+    const from = useQuote ? quoteFrom : linePos;
+    const to = useQuote ? quoteTo : sourcePos(info.text[end - 1] === '\n' ? end - 1 : end);
     anchors.set(thread, from);
     if (from < to) highlights.push({ from, to, thread });
   }

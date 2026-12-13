@@ -333,6 +333,25 @@ describe('R109: the Worker\'s document is shape-checked before anything uses it'
       expect(summary(await withDoc(DOC, map)), JSON.stringify(map)).toEqual({ status: 'failed' });
     }
   });
+
+  test('quoteRuns that reach past the text are dropped, and the document still renders; runs inside it are kept', async () => {
+    const text = 'abcdef';
+    const settled = async (quoteRuns: unknown) => {
+      const r = start(text, new FakeWorker((_m, fw) => queueMicrotask(() => { fw.say({ type: 'ready' }); fw.say({ ...PARSED, map: { ...MAP, quoteRuns } }); for (const a of answers(text)) fw.say(a); })));
+      await vi.advanceTimersByTimeAsync(EXTRAS_TIMEOUT_MS + 1);
+      return r.p;
+    };
+    const inside = [{ pos: 0, from: 1, length: 2 }, { pos: 2, from: 4, length: 2 }];
+    const kept = await settled(inside);
+    expect(kept.status === 'ok' && kept.doc.map.quoteRuns).toEqual(inside);
+    // the runs are sorted by pos, not by from: the one that overruns is not the last one by `from`
+    const past = await settled([{ pos: 0, from: 5, length: 3 }, { pos: 3, from: 0, length: 1 }]);
+    expect(past.status).toBe('ok');
+    if (past.status === 'ok') {
+      expect(past.doc.map.quoteRuns).toBeUndefined();
+      expect(past.doc.map.blocks).toEqual(MAP.blocks);
+    }
+  });
 });
 
 describe('R112: the Source view gets syntax only for exactly the text the Worker cleared', () => {

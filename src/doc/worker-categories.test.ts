@@ -6,7 +6,7 @@ import {
   SOURCE_WINDOW_TOKENS, type DocJson, type WorkerMessage,
 } from './guard-protocol';
 import { answerText, densestWindow, longestRun, nestingWork, planHighlight, sourceAnswer, sourceTokenWindow } from './guard-work';
-import { guardParse, type GuardResult, type GuardWorker } from './parse-guard';
+import { guardParse, MAX_DOC_BYTES, type GuardResult, type GuardWorker } from './parse-guard';
 import { createDocParser } from './renderer/schema';
 import { sourceInput } from './source-state';
 import { guardInProcess } from './test-support/inprocess-worker';
@@ -305,6 +305,33 @@ describe('R128: hardening', () => {
     expect(checkDocMap({ coarse: false, blocks: [{ ...block, children: [{ ...block, pmPos: -1 }] }] })).toBe(false);
     expect(checkDocMap({ coarse: false, blocks: new Array(DRAW_BUDGET).fill(block) })).toBe(true);
     expect(checkDocMap({ coarse: false, blocks: new Array(DRAW_BUDGET + 1).fill(block) })).toBe(false);
+  });
+
+  test.each([
+    ['not an array', { pos: 0, from: 0, length: 1 }],
+    ['an entry that is not a record', [null]],
+    ['an entry that is a number', [1]],
+    ['a negative pos', [{ pos: -1, from: 0, length: 1 }]],
+    ['a fractional pos', [{ pos: 0.5, from: 0, length: 1 }]],
+    ['a negative from', [{ pos: 0, from: -1, length: 1 }]],
+    ['a fractional from', [{ pos: 0, from: 0.5, length: 1 }]],
+    ['a negative length', [{ pos: 0, from: 0, length: -1 }]],
+    ['a fractional length', [{ pos: 0, from: 0, length: 1.5 }]],
+    ['a length of 0', [{ pos: 0, from: 0, length: 0 }]],
+    ['unsorted runs', [{ pos: 5, from: 5, length: 1 }, { pos: 0, from: 0, length: 1 }]],
+    ['overlapping runs', [{ pos: 0, from: 0, length: 3 }, { pos: 2, from: 3, length: 1 }]],
+    ['from + length over MAX_DOC_BYTES', [{ pos: 0, from: MAX_DOC_BYTES, length: 1 }]],
+  ])('checkDocMap refuses malformed quoteRuns: %s', (_name, quoteRuns) => {
+    expect(checkDocMap({ coarse: false, blocks: [block], quoteRuns })).toBe(false);
+  });
+
+  test('checkDocMap accepts well-formed quoteRuns, and refuses an over-long list without walking it', () => {
+    expect(checkDocMap({ coarse: false, blocks: [block], quoteRuns: [] })).toBe(true);
+    expect(checkDocMap({ coarse: false, blocks: [block], quoteRuns: [{ pos: 0, from: 4, length: 3 }, { pos: 3, from: 10, length: 2 }, { pos: 9, from: MAX_DOC_BYTES - 1, length: 1 }] })).toBe(true);
+    let reads = 0;
+    const counted = <T,>(items: T[]) => new Proxy(items, { get(target, key, receiver) { if (typeof key === 'string' && /^\d+$/.test(key)) reads++; return Reflect.get(target, key, receiver) as unknown; } });
+    expect(checkDocMap({ coarse: false, blocks: [block], quoteRuns: counted(new Array(MAX_DOC_BYTES + 1).fill({ pos: 0, from: 0, length: 1 })) })).toBe(false);
+    expect(reads).toBe(0);
   });
 
   test('the parse timer follows the file\'s size in bytes, whatever its length in characters: 300,000 CJK characters (900,000 bytes) get 3,758 ms', async () => {

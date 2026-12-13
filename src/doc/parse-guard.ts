@@ -118,7 +118,10 @@ export function guardParse(text: string, opts: GuardOptions = {}): Promise<Guard
       const info = sourceInput(text);
       // R112: syntax only if the Worker cleared exactly this string.
       const syntax = got.source === true && sourceAnswer !== null && sourceAnswer.length === info.text.length && sourceAnswer.hash === fnv1a(info.text, seed);
-      const doc = { text, doc: p.doc, map: p.map, weight: p.weight + got.htmlWeight + got.highlightWeight, drawn: p.weight, highlight: got.highlight ?? null, html: got.html ?? null } as GuardedText;
+      // Defense in depth: runs that reach past the text cannot be real; drop them (quotes fall back to whole lines).
+      const runs = p.map.quoteRuns;
+      const map = runs !== undefined && runs.some((run) => run.from + run.length > info.text.length) ? { ...p.map, quoteRuns: undefined } : p.map;
+      const doc = { text, doc: p.doc, map, weight: p.weight + got.htmlWeight + got.highlightWeight, drawn: p.weight, highlight: got.highlight ?? null, html: got.html ?? null } as GuardedText;
       finish({ status: 'ok', doc, source: { info, syntax } as GuardedSource });
     };
     const arm = (ms: number, onTimeout: () => void) => {

@@ -125,6 +125,21 @@ test('converts Source quote offsets across mixed line endings', () => {
 });
 
 test.each([
+  ['past the end of the text', (n: number) => ({ from: n - 2, to: n + 5 })],
+  ['with from >= to', () => ({ from: 4, to: 4 })],
+  ['with from > to', () => ({ from: 6, to: 3 })],
+  ['with a negative from', () => ({ from: -1, to: 3 })],
+])('ignores a Source quote span %s and uses the thread\'s line', (_what, span) => {
+  const info = analyzeSource('one\r\ntwo needle\r\nthree\n');
+  const doc = sourceDocument(info);
+  const quote = { exact: 'needle', prefix: '', suffix: '' };
+  const review = sourceReview([{ kind: 'anchored', thread: thread(1), line: 2, quote }], false, info, new Map([['t1', span(info.text.length)]]));
+  const line = doc.line(2);
+  expect(review.anchors.get('t1')).toBe(line.from);
+  expect(review.highlights).toEqual([{ from: line.from, to: line.to, thread: 't1' }]);
+});
+
+test.each([
   ['[x](https://example.test/needle)needle\n', 'x', '', 32],
   ['See [the needle](https://e.test/needle) and needle again.', 'and ', ' again', 44],
   ['**needle** `needle` needle', '', ' needle needle', 2],
