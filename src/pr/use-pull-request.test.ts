@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
+import { encodeAnchorComment } from '../../shared/metadata';
+import { placeThreads } from '../review/threads';
 import { loadPullRequest, MAX_FILE_PAGES } from './use-pull-request';
 
 const PR: PrRef = { owner: 'acme', repo: 'docs', number: 1 };
@@ -84,6 +86,34 @@ describe('loadPullRequest', () => {
     expect(r.data.threads).toEqual([thread('t1', 'docs/p1.md', 1), thread('t2', 'docs/p1.md', 1)]);
     expect(r.data.counts).toEqual({ 'docs/p1.md': 2 });
     expect(r.data.incomplete).toBe(false);
+  });
+
+  test('caps the combined body text across thread pages and retains counts, metadata and placement', async () => {
+    const path = 'docs/a.md';
+    const kept = thread('kept', path, 50);
+    for (const comment of kept.comments) {
+      comment.body = 'x'.repeat(60_000);
+      comment.bodyHtml = 'y'.repeat(260_000);
+    }
+    const dropped = thread('dropped', path, 2);
+    const quote = { exact: 'needle', prefix: '', suffix: '' };
+    dropped.comments[0].body = encodeAnchorComment('The comment', { v: 1, path, line: 1, blobSha: 'a'.repeat(40), quote }, { visibleQuote: false });
+    dropped.comments[0].bodyHtml = '<p>The comment</p>';
+    dropped.comments[1].body = 'A short reply';
+    const { gw } = gateway({
+      ...base,
+      listThreads: ({ vars }) => vars.after === null
+        ? ok<'listThreads'>({ threads: [kept], endCursor: 'CUR1', hasNextPage: true })
+        : ok<'listThreads'>({ threads: [dropped], endCursor: null, hasNextPage: false }),
+    });
+    const result = await loadPullRequest(gw, PR);
+    if (result.status !== 'ready' || !result.data.threads) throw new Error('threads missing');
+    const [first, second] = result.data.threads;
+    expect(first.comments.reduce((sum, c) => sum + c.body.length + c.bodyHtml.length, 0)).toBe(16_000_000);
+    expect(second).toMatchObject({ ...dropped, comments: dropped.comments.map((c) => ({ ...c, body: '', bodyHtml: '', bodyOmitted: true })) });
+    expect(result.data.counts).toEqual({ [path]: 52 });
+    expect(placeThreads([second], { path, lineCount: 1 })).toMatchObject([{ kind: 'anchored', line: 1, quote }]);
+    expect(dropped.comments[1].body).toBe('A short reply');
   });
 
   test('stops at the page cap and says the list may be incomplete', async () => {

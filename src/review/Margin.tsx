@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { EXTERNAL_REL } from '../doc/links';
 import { getPrefs, setPrefs, type UserKey } from '../storage/prefs';
 import { makeEarmark, threadLines } from './earmarks';
@@ -99,7 +99,7 @@ function cardBodies() {
 
 export type ReviewGeometry = {
   host: HTMLElement;
-  top(pos: number): number;
+  readTops(positions: ReadonlySet<number>): ReadonlyMap<number, number>;
   scrollTo(pos: number): void;
 };
 
@@ -112,6 +112,7 @@ type MarginProps = {
   onActive(id: string): void;
   anchors?: ReadonlyMap<string, number>;
   geometry?: ReviewGeometry;
+  onShowSource?: () => void;
   toolbar?: ReactNode;
   children: ReactNode;
 };
@@ -129,54 +130,70 @@ function editing(event: KeyboardEvent): boolean {
   return !!target.closest('input, textarea, select') || target.isContentEditable || (editable != null && editable !== 'false');
 }
 
-export function Margin({ placements, prUrl, showResolved, onShowResolved, active, onActive, anchors, geometry, toolbar, children }: MarginProps) {
+export function Margin({ placements, prUrl, showResolved, onShowResolved, active, onActive, anchors, geometry, onShowSource, toolbar, children }: MarginProps) {
   const bodyQueue = useMemo(cardBodies, []);
+  const margin = useRef<HTMLElement>(null);
+  const groups = useRef<HTMLDivElement>(null);
   const stack = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const fileHeading = useRef<HTMLHeadingElement>(null);
-  const outdatedHeading = useRef<HTMLHeadingElement>(null);
+  const unplacedHeading = useId();
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const ordered = useMemo(() => {
     const file: Placement[] = [];
     const outdated: Placement[] = [];
-    const inline: Placement[] = [];
+    const inline: { placement: Placement; pos: number }[] = [];
+    const unplaced: { placement: Placement; start: number; end: number }[] = [];
     for (const p of placements ?? []) {
       if (!showResolved && p.thread.isResolved) continue;
       if (p.kind === 'file') file.push(p);
       else if (p.kind === 'outdated') outdated.push(p);
-      else inline.push(p);
+      else if (anchors) {
+        const pos = anchors.get(p.thread.id);
+        if (pos !== undefined) inline.push({ placement: p, pos });
+        else {
+          const lines = threadLines(p);
+          if (lines) unplaced.push({ placement: p, ...lines });
+        }
+      }
     }
-    const lines = orderByPosition(inline, (p) => anchors?.get(p.thread.id) ?? threadLines(p)?.start ?? 0);
-    return { file, outdated, cards: outdated.concat(file, lines) };
+    const lines = orderByPosition(inline, (p) => p.pos);
+    const unplacedLines = orderByPosition(unplaced, (p) => p.start);
+    const positioned = file.concat(lines.map((p) => p.placement));
+    return {
+      file, outdated, unplaced: unplacedLines, positioned,
+      positions: new Set(lines.map((p) => p.pos)),
+      cards: outdated.concat(unplacedLines.map((p) => p.placement), positioned),
+    };
   }, [placements, showResolved, anchors]);
 
   useEffect(bodyQueue.attach, [bodyQueue]);
   useLayoutEffect(() => {
-    const well = stack.current;
-    const doc = content.current;
-    if (!well || !doc || ordered.cards.length === 0) return;
-    const elements = Array.from(well.querySelectorAll<HTMLElement>('[data-review-card]'));
-    buttons.current = new Map(elements.flatMap((el) => {
+    const cards = margin.current?.querySelectorAll<HTMLElement>('[data-review-card]');
+    if (!cards) return;
+    buttons.current = new Map(Array.from(cards).flatMap((el) => {
       const button = el.querySelector<HTMLButtonElement>('.rmd-thread-header');
       return button ? [[el.dataset.reviewCard!, button] as const] : [];
     }));
+    return () => buttons.current.clear();
+  }, [ordered]);
+  useLayoutEffect(() => {
+    const well = stack.current;
+    const doc = content.current;
+    if (!well || !doc || ordered.positioned.length === 0) return;
+    const elements = Array.from(well.querySelectorAll<HTMLElement>('[data-review-card]'));
     let frame: number | null = null;
     let live = true;
     const layout = () => {
       frame = null;
       const origin = well.getBoundingClientRect().top;
       const fileTop = fileHeading.current?.getBoundingClientRect().top ?? origin;
-      const outdatedBottom = outdatedHeading.current?.getBoundingClientRect().bottom ?? origin;
-      const tops = new Map<number, number>();
+      const tops = ordered.positions.size ? geometry?.readTops(ordered.positions) : undefined;
       const heights = elements.map((el) => el.getBoundingClientRect().height);
-      const items = ordered.cards.map((p, i) => {
+      const items = ordered.positioned.map((p, i) => {
         const id = p.thread.id;
         const pos = anchors?.get(id);
-        let anchor = p.kind === 'file' ? fileTop : p.kind === 'outdated' ? outdatedBottom + 8 : origin;
-        if (pos !== undefined && geometry) {
-          if (!tops.has(pos)) tops.set(pos, geometry.top(pos));
-          anchor = tops.get(pos) ?? origin;
-        }
+        const anchor = p.kind === 'file' ? fileTop : (pos === undefined ? origin : tops?.get(pos) ?? origin);
         return { id, desiredTop: Math.max(0, anchor - origin), height: heights[i] };
       });
       const placed = layoutCards(items);
@@ -190,6 +207,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule);
     for (const el of elements) resize?.observe(el);
     resize?.observe(doc);
+    if (groups.current) resize?.observe(groups.current);
     if (geometry) resize?.observe(geometry.host);
     doc.addEventListener('load', schedule, true);
     window.addEventListener('resize', schedule);
@@ -201,7 +219,6 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
       resize?.disconnect();
       doc.removeEventListener('load', schedule, true);
       window.removeEventListener('resize', schedule);
-      buttons.current.clear();
     };
   }, [ordered, anchors, geometry]);
 
@@ -234,8 +251,8 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     return () => document.removeEventListener('keydown', onKey);
   }, [ordered, move]);
 
-  const fileCount = ordered.file.length;
-  const outdatedCount = ordered.outdated.length;
+  const fileCount = ordered.file.reduce((count, p) => count + p.thread.comments.length, 0);
+  const outdatedCount = ordered.outdated.reduce((count, p) => count + p.thread.comments.length, 0);
   return <>
     <div className="rmd-review-toolbar">
       {toolbar}
@@ -255,16 +272,27 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
           if (id !== undefined) select(id);
         }
       }}>
-        {fileCount > 0 && <h3 ref={fileHeading} className="rmd-file-comments">
+        {ordered.file.length > 0 && <h3 ref={fileHeading} className="rmd-file-comments">
           <button type="button" onClick={() => select(ordered.file[0].thread.id)}><GroupEarmark kind="file" count={fileCount} /> File comments</button>
         </h3>}
         {children}
       </div>
-      {(placements === null || placements.length > 0) && <aside aria-label="Review margin" className="rmd-margin">
+      {(placements === null || placements.length > 0) && <aside aria-label="Review margin" className="rmd-margin" ref={margin}>
         {placements === null ? <p>Review-MD couldn't read this pull request's comments. <a href={prUrl} target="_blank" rel={EXTERNAL_REL}>Open the pull request on GitHub</a></p> : null}
-        {ordered.cards.length > 0 && <div className="rmd-card-stack" ref={stack}>
-          {outdatedCount > 0 && <h3 className="rmd-outdated-comments" ref={outdatedHeading}><GroupEarmark kind="grey" count={outdatedCount} /> Outdated</h3>}
-          {ordered.cards.map((p) => <ThreadCard key={p.thread.id} placement={p} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
+        {(ordered.outdated.length > 0 || ordered.unplaced.length > 0) && <div ref={groups}>
+          {ordered.outdated.length > 0 && <div className="rmd-margin-group">
+            <h3><GroupEarmark kind="grey" count={outdatedCount} /> Outdated</h3>
+            {ordered.outdated.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
+          </div>}
+          {ordered.unplaced.length > 0 && <section className="rmd-margin-group" aria-labelledby={unplacedHeading}>
+            <h3 id={unplacedHeading}>Comments on lines this view can't show</h3>
+            {onShowSource && <button type="button" className="rmd-margin-source" onClick={onShowSource}>Show the source</button>}
+            {ordered.unplaced.map(({ placement: p, start, end }) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
+              lineLabel={start === end ? `Line ${start}` : `Lines ${start}–${end}`} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
+          </section>}
+        </div>}
+        {ordered.positioned.length > 0 && <div className="rmd-card-stack" ref={stack}>
+          {ordered.positioned.map((p) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active} bodies={bodyQueue.bodies} onSelect={selectCard} />)}
         </div>}
       </aside>}
     </div>

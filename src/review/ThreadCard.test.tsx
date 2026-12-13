@@ -2,22 +2,23 @@
 import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Comment, Thread } from '../../shared/gateway/types';
 import { sanitizeHtml } from '../doc/sanitize';
 import { getPrefs } from '../storage/prefs';
-import { Margin, useShowResolved } from './Margin';
+import { renderedTops } from './geometry';
+import { Margin, useShowResolved, type ReviewGeometry } from './Margin';
 import { ThreadCard } from './ThreadCard';
-import type { Placement } from './threads';
+import type { Placement, ReviewComment, ReviewThread } from './threads';
 
 vi.mock('../doc/sanitize', { spy: true });
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const comment = (i: number, more: Partial<Comment> = {}): Comment => ({
+const prUrl = 'https://github.com/acme/docs/pull/1';
+const comment = (i: number, more: Partial<ReviewComment> = {}): ReviewComment => ({
   id: `c${i}`, author: { login: 'reviewer', avatarUrl: '' }, association: 'MEMBER', body: `Plain ${i}`,
   bodyHtml: `<p>Reply ${i}</p>`, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', state: 'SUBMITTED', editor: null, ...more,
 });
-const placement = (id: string, comments: Comment[], isResolved = false): Placement => {
-  const thread: Thread = {
+const placement = (id: string, comments: ReviewComment[], isResolved = false): Placement => {
+  const thread: ReviewThread = {
     id, path: 'a.md', line: 1, startLine: null, originalLine: 1, subjectType: 'LINE', diffSide: 'RIGHT',
     startDiffSide: null, isResolved, isOutdated: false, viewerCanReply: false, viewerCanResolve: false,
     viewerCanUnresolve: false, comments,
@@ -25,11 +26,13 @@ const placement = (id: string, comments: Comment[], isResolved = false): Placeme
   return { kind: 'line', thread, startLine: 1, endLine: 1 };
 };
 
-function Review({ placements, userKey, children }: { placements: Placement[]; userKey?: string; children: ReactNode }) {
+function Review({ placements, userKey, geometry, anchors = new Map(placements.map((p) => [p.thread.id, 1])), children }: {
+  placements: Placement[]; userKey?: string; geometry?: ReviewGeometry; anchors?: ReadonlyMap<string, number>; children: ReactNode;
+}) {
   const [showResolved, setShowResolved] = useShowResolved(userKey);
   const [active, setActive] = useState<string | null>(null);
-  return <Margin placements={placements} prUrl="https://github.com/acme/docs/pull/1" showResolved={showResolved}
-    onShowResolved={setShowResolved} active={active} onActive={setActive}>{children}</Margin>;
+  return <Margin placements={placements} prUrl={prUrl} showResolved={showResolved}
+    onShowResolved={setShowResolved} active={active} onActive={setActive} geometry={geometry} anchors={anchors}>{children}</Margin>;
 }
 
 let host: HTMLElement;
@@ -76,13 +79,13 @@ test.each([
   ['FIRST_TIME_CONTRIBUTOR', 'First-time contributor'], ['FIRST_TIMER', 'New to GitHub'], ['NONE', ''], ['OTHER', ''],
 ])('prints the %s association and an edit by someone else in plain words', (association, label) => {
   const p = placement('first', [comment(0, { association, editor: 'another-user' })]);
-  act(() => root.render(<ThreadCard placement={p} onSelect={() => {}} />));
+  act(() => root.render(<ThreadCard placement={p} prUrl={prUrl} onSelect={() => {}} />));
   expect(host.textContent).toContain('edited by another-user');
   if (label) expect(host.textContent).toContain(label);
   else expect(host.textContent).not.toContain(association);
-  act(() => root.render(<ThreadCard placement={placement('first', [comment(0, { editor: 'reviewer' })])} onSelect={() => {}} />));
+  act(() => root.render(<ThreadCard placement={placement('first', [comment(0, { editor: 'reviewer' })])} prUrl={prUrl} onSelect={() => {}} />));
   expect(host.textContent).not.toContain('edited by');
-  act(() => root.render(<ThreadCard placement={placement('first', [comment(0, { author: null })])} onSelect={() => {}} />));
+  act(() => root.render(<ThreadCard placement={placement('first', [comment(0, { author: null })])} prUrl={prUrl} onSelect={() => {}} />));
   expect(host.textContent).toContain('Deleted user');
 });
 
@@ -147,6 +150,36 @@ test('unsafe elements and attributes are discarded and a null sanitizer result u
   expect(host.querySelector('.rmd-comment-body strong')).toBeNull();
 });
 
+test('omitted comment bodies show the GitHub files link and preserve author details', () => {
+  const omitted = { body: '', bodyHtml: '', bodyOmitted: true } as const;
+  const p = placement('first', [comment(0, omitted), comment(1, omitted)]);
+  act(() => root.render(<Review placements={[p]}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  const bodies = host.querySelectorAll('.rmd-comment-body');
+  expect(bodies).toHaveLength(2);
+  for (const body of bodies) {
+    expect(body.textContent).toContain('This comment is too long for Review-MD to show.');
+    const link = body.querySelector('a');
+    expect(link?.textContent).toBe('Open on GitHub');
+    expect(link?.href).toBe(`${prUrl}/files`);
+  }
+  expect(host.querySelector('.rmd-comment-author')?.textContent).toContain('reviewer');
+  expect(sanitizeHtml).not.toHaveBeenCalled();
+});
+
+test('GitHub emoji and user attachments become image placeholders', () => {
+  const bodyHtml = '<p>Hello <img class="emoji" alt=":octocat:" src="https://github.githubassets.com/images/icons/emoji/octocat.png"></p>' +
+    '<p><img src="https://github.com/user-attachments/assets/example"></p>';
+  const p = placement('first', [comment(0, { bodyHtml })]);
+  act(() => root.render(<Review placements={[p]}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  flush();
+  const body = host.querySelector('.rmd-comment-body');
+  expect([...body!.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['Hello Image not shown: :octocat:', 'Image not shown']);
+  expect(body?.querySelector('img, [src], [srcset]')).toBeNull();
+});
+
 test('the margin saves Show resolved and navigates with n and p outside text fields', () => {
   const placements = [placement('first', [comment(0)]), placement('second', [comment(1)], true), placement('third', [comment(2)])];
   const render = () => root.render(<Review placements={placements} userKey="gh:20">
@@ -183,15 +216,40 @@ test('the margin saves Show resolved and navigates with n and p outside text fie
 
 test('file comments have an earmark above the document and outdated cards come first in the margin', () => {
   const line = placement('line', [comment(0)]);
-  const file: Placement = { kind: 'file', thread: placement('file', [comment(1)]).thread };
-  const outdated: Placement = { kind: 'outdated', thread: placement('outdated', [comment(2)]).thread };
+  const file: Placement = { kind: 'file', thread: placement('file', [comment(1), comment(2)]).thread };
+  const outdated: Placement = { kind: 'outdated', thread: placement('outdated', [comment(3)]).thread };
   act(() => root.render(<Review placements={[line, file, outdated]}><p>Document</p></Review>));
   const documentStart = host.querySelector('.rmd-review-document')?.firstElementChild;
   expect(documentStart?.textContent).toContain('File comments');
-  expect(documentStart?.querySelector('[aria-label="1 comments on this file"]')).not.toBeNull();
-  const stack = host.querySelector('.rmd-card-stack');
-  expect(stack?.firstElementChild?.textContent).toContain('Outdated');
-  expect(stack?.querySelector('[aria-label="Outdated comment"]')).not.toBeNull();
-  expect([...stack!.querySelectorAll<HTMLElement>('[data-review-card]')].map((card) => card.dataset.reviewCard))
+  expect(documentStart?.querySelector('[aria-label="2 comments on this file"]')).not.toBeNull();
+  const margin = host.querySelector('.rmd-margin')!;
+  expect(margin.querySelector('h3')?.textContent).toContain('Outdated');
+  expect(margin.querySelector('[aria-label="Outdated comment"]')).not.toBeNull();
+  expect([...margin.querySelectorAll<HTMLElement>('[data-review-card]')].map((card) => card.dataset.reviewCard))
     .toEqual(['outdated', 'file', 'line']);
+});
+
+test.each([true, false])('one layout pass bounds coord lookups (all anchors decorated: %s)', (allDecorated) => {
+  const positions = Array.from({ length: 130 }, (_, i) => i + 1);
+  const dom = document.createElement('div');
+  for (const pos of allDecorated ? positions : [100]) {
+    const el = document.createElement('span');
+    el.className = pos % 2 === 0 ? 'rmd-earmark' : 'rmd-hl';
+    el.dataset.reviewPos = String(pos);
+    el.getBoundingClientRect = () => new DOMRect(0, pos * 20);
+    dom.append(el);
+  }
+  const coordsAtPos = vi.fn((pos: number) => new DOMRect(0, pos * 20));
+  const scan = vi.spyOn(dom, 'querySelectorAll');
+  const geometry = { host: dom, readTops: (anchors: ReadonlySet<number>) => renderedTops({ dom, coordsAtPos }, anchors), scrollTo() {} };
+  const anchors = new Map(positions.map((pos) => [`t${pos}`, pos]));
+  const placements = positions.map((pos) => placement(`t${pos}`, [])).reverse();
+  act(() => root.render(<Review placements={placements} geometry={geometry} anchors={anchors}>Document</Review>));
+  flush();
+  expect(scan).toHaveBeenCalledOnce();
+  expect(coordsAtPos.mock.calls.flat()).toEqual(allDecorated ? [] : positions.slice(0, 64));
+  const top = (pos: number) => host.querySelector<HTMLElement>(`[data-review-card="t${pos}"]`)?.style.top;
+  expect(top(65)).toBe(allDecorated ? '1300px' : '1288px');
+  expect(top(100)).toBe('2000px');
+  expect(top(101)).toBe(allDecorated ? '2020px' : '2008px');
 });

@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
-import { buildSourceMap, lineToPos, locateQuote, posToLine, type BlockRange } from './sourcemap';
+import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, type BlockRange } from './sourcemap';
 import { githubShape } from './renderer/github-shape';
 import { createDocParser } from './renderer/schema';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
@@ -236,6 +236,38 @@ describe('locateQuote', () => {
       const { doc, map } = build(`a${'x'.repeat(count)}!\n`);
       expect(locateQuote(doc, map, 1, q('x', 'a'))).toEqual(count === 1000 ? { from: 2, to: 3 } : null);
     }
+  });
+
+  test('counts only the candidates within five lines toward the per-quote cap', () => {
+    const text = Array.from({ length: 3000 }, (_, i) => i < 1997 || [2496, 2499, 2502].includes(i) ? 'word' : 'filler').join('\n');
+    const { doc, info, map } = build(text);
+    const budget = { chars: 3 * text.length, candidates: 2100 };
+    const from = info.lineStarts[2499];
+    expect(locateQuoteMatch(doc, map, 2500, q('word'), budget)).toEqual({ from: from + 1, to: from + 5, source: { from, to: from + 4 } });
+    expect(budget.candidates).toBe(100);
+  });
+
+  test('charges alignment for the text it reads in a list block with 500 items', () => {
+    const text = Array.from({ length: 500 }, (_, i) => `- item ${i + 1}\n`).join('');
+    const { doc, map, info } = build(text);
+    // Exercise the parent-block scan used when a list has no child ranges.
+    expect(map.blocks[0].children).toHaveLength(500);
+    map.blocks[0].children = undefined;
+    for (const line of [496, 500]) {
+      const exact = `item ${line}`;
+      const from = info.lineStarts[line - 1] + 2;
+      const match = locateQuoteMatch(doc, map, line, q(exact), { chars: 3 * text.length, candidates: 100 });
+      expect(match?.source).toEqual({ from, to: from + exact.length });
+    }
+  });
+
+  test('a failed alignment leaves the starting offset available for the next textblock', () => {
+    const text = '- &eacute;\n' + '- filler\n'.repeat(6) + '- needle\n';
+    const { doc, map, info } = build(text);
+    map.blocks[0].children = undefined;
+    const from = info.lineStarts[7] + 2;
+    const match = locateQuoteMatch(doc, map, 8, q('needle'), { chars: 4 * text.length, candidates: 100 });
+    expect(match?.source).toEqual({ from, to: from + 6 });
   });
 
   test.each(['paragraph', 'code block'])('quote search in a %s takes less than six times as long on four times the text', (kind) => {

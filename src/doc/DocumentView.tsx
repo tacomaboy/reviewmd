@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { Gateway, PrRef, Thread } from '../../shared/gateway/types';
+import type { Gateway, PrRef } from '../../shared/gateway/types';
 import { MermaidFrames } from '../mermaid/frame-manager';
 import { drawRenderedReview, drawSourceHighlights, renderedReview, sourceReview } from '../review/earmarks';
+import { renderedTops } from '../review/geometry';
 import { Margin, useShowResolved, type ReviewGeometry } from '../review/Margin';
-import { placeThreads } from '../review/threads';
+import { placeThreads, type ReviewThread } from '../review/threads';
 import type { UserKey } from '../storage/prefs';
 import './doc.css';
 import { MAX_AUTO_DIAGRAMS } from './guard-protocol';
@@ -11,7 +12,6 @@ import { EXTERNAL_REL, githubFileUrl } from './links';
 import { guardParse, plainSource, type GuardedSource, type GuardedText } from './parse-guard';
 import { putAway } from './put-away';
 import { createReviewEditor, DocumentTooComplex, type MermaidRenderer, type ReviewEditor } from './renderer/editor';
-import { sourceDocument } from './source-state';
 import { SourceView, type SourceEditor, type SourceReview } from './SourceView';
 
 export type DocumentViewProps = {
@@ -20,7 +20,7 @@ export type DocumentViewProps = {
   /** The PR's head commit: the file is read at exactly this commit. */
   headOid: string;
   path: string;
-  threads: Thread[] | null;
+  threads: ReviewThread[] | null;
   userKey?: UserKey | null;
   /** Overrides the sandboxed diagram renderer in tests. */
   mermaid?: MermaidRenderer;
@@ -54,6 +54,7 @@ function useAppTheme(): 'light' | 'dark' {
 }
 
 const scrollToText = (top: number) => window.scrollBy({ top: top - window.innerHeight / 3 });
+const NO_ANCHORS = new Map<string, number>();
 
 export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mermaid, deps }: DocumentViewProps) {
   const [phase, setPhase] = useState<Phase>({ s: 'loading' });
@@ -62,7 +63,7 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
   const [drawFailed, setDrawFailed] = useState(false);
   const [showResolved, setShowResolved] = useShowResolved(userKey);
   const [selected, setSelected] = useState<{ source: GuardedSource | null; id: string } | null>(null);
-  const [rendered, setRendered] = useState<{ guarded: GuardedText; editor: ReviewEditor } | null>(null);
+  const [rendered, setRendered] = useState<{ guarded: GuardedText; editor: ReviewEditor; isLive: () => boolean } | null>(null);
   const [sourceEditor, setSourceEditor] = useState<SourceEditor | null>(null);
   const theme = useAppTheme();
   // The editor is built with the theme of the moment; later changes are CSS only, never a rebuild (R96).
@@ -118,14 +119,13 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
     if (doc === null || !el) return;
     let live = true;
     let editor: ReviewEditor | null = null;
-    setRendered(null);
     setDrawFailed(false);
     // Task 17: the editor's image loader fetches through the same gateway (by content hash, or through GitHub's image proxy).
     const images = { gateway, pr: { owner: pr.owner, repo: pr.repo, number: pr.number } };
     const frames = new MermaidFrames({ sandboxUrl: '/sandbox/mermaid', maxDiagrams: MAX_AUTO_DIAGRAMS, timeoutMs: 10_000 });
     createEditor(el, { doc, theme: themeNow.current, mermaid: mermaid ?? frames, links: { owner: pr.owner, repo: pr.repo, headOid, path }, images }).then(
       (e) => {
-        if (live) { editor = e; setRendered({ guarded: doc, editor: e }); }
+        if (live) { editor = e; setRendered({ guarded: doc, editor: e, isLive: () => live }); }
         else e.destroy();
       },
       (e: unknown) => {
@@ -135,7 +135,13 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
         else setDrawFailed(true);
       },
     );
-    return () => { live = false; frames.disposeAll(); editor?.destroy(); el.replaceChildren(); };
+    return () => {
+      live = false;
+      setRendered(null);
+      frames.disposeAll();
+      editor?.destroy();
+      el.replaceChildren();
+    };
     // `source` belongs to the same guard answer as `doc`
   }, [doc, mermaid, createEditor, gateway, pr.owner, pr.repo, pr.number, headOid, path]);
 
@@ -148,13 +154,12 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
   const select = useCallback((id: string) => setSelected((previous) => (
     previous?.source === reviewSource && previous.id === id ? previous : { source: reviewSource, id }
   )), [reviewSource]);
-  const editor = rendered?.guarded === doc ? rendered.editor : null;
+  const editor = rendered?.guarded === doc && rendered.isLive() ? rendered.editor : null;
   const cm = sourceEditor?.source === reviewSource ? sourceEditor : null;
   const renderedMarks = useMemo(() => editor && placements?.length ? renderedReview(placements, { doc: editor.doc, map: editor.sourceMap, showResolved }) : null, [editor, placements, showResolved]);
   const sourceReviewInfo = placements?.length ? mountedSource?.info : undefined;
-  const sourceDoc = useMemo(() => sourceReviewInfo ? sourceDocument(sourceReviewInfo) : null, [sourceReviewInfo]);
   const quotes = renderedMarks?.quotes;
-  const sourceMarks = useMemo(() => sourceReviewInfo && sourceDoc && placements ? sourceReview(placements, showResolved, sourceDoc, sourceReviewInfo, quotes) : null, [sourceReviewInfo, sourceDoc, placements, quotes, showResolved]);
+  const sourceMarks = useMemo(() => sourceReviewInfo && placements ? sourceReview(placements, showResolved, sourceReviewInfo, quotes) : null, [sourceReviewInfo, placements, quotes, showResolved]);
   const review = useMemo<SourceReview | null>(() => sourceMarks ? {
     markers: sourceMarks.markers, decorations: drawSourceHighlights(sourceMarks.highlights, active),
   } : null, [sourceMarks, active]);
@@ -166,17 +171,23 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
   }, [cm, review]);
   const showingSource = mode === 'source' || phase.s === 'blocked';
   const geometry = useMemo<ReviewGeometry | undefined>(() => {
-    if (showingSource && cm) return { host: cm.host, top: cm.lineTop, scrollTo: (pos) => scrollToText(cm.lineTop(pos)) };
-    if (!showingSource && editor && renderedMarks) return {
-      host: editor.view.dom,
-      top: (pos) => editor.view.coordsAtPos(pos).top,
-      scrollTo: (pos) => scrollToText(editor.view.coordsAtPos(pos).top),
+    if (showingSource && cm) return {
+      host: cm.host,
+      readTops: (positions) => new Map(Array.from(positions, (pos) => [pos, cm.lineTop(pos)])),
+      scrollTo: (pos) => scrollToText(cm.lineTop(pos)),
     };
-  }, [showingSource, cm, editor, renderedMarks]);
+    if (!showingSource && editor && renderedMarks && rendered) return {
+      host: editor.view.dom,
+      // Cleanup can run before the margin's pending frame is cancelled.
+      readTops: (positions) => rendered.isLive() ? renderedTops(editor.view, positions) : new Map(),
+      scrollTo: (pos) => { if (rendered.isLive()) scrollToText(editor.view.coordsAtPos(pos).top); },
+    };
+  }, [showingSource, cm, editor, renderedMarks, rendered]);
+  const showSource = useCallback(() => setMode('source'), []);
   const margin = (content: ReactNode, toolbar?: ReactNode) => (
     <Margin placements={placements} prUrl={prUrl} showResolved={showResolved} onShowResolved={setShowResolved}
-      active={active} onActive={select} anchors={showingSource ? sourceMarks?.anchors : renderedMarks?.anchors}
-      geometry={geometry} toolbar={toolbar}>{content}</Margin>
+      active={active} onActive={select} anchors={showingSource ? sourceMarks?.anchors : renderedMarks?.anchors ?? (drawFailed ? NO_ANCHORS : undefined)}
+      geometry={geometry} onShowSource={showingSource ? undefined : showSource} toolbar={toolbar}>{content}</Margin>
   );
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
@@ -217,12 +228,12 @@ export function DocumentView({ gateway, pr, headOid, path, threads, userKey, mer
   return (
     <div className="doc" data-theme={theme}>
       {margin(<>
-        {drawFailed ? <p role="alert">Review-MD couldn't draw this document. <button type="button" onClick={() => setMode('source')}>Show the source</button></p> : null}
+        {drawFailed ? <p role="alert">Review-MD couldn't draw this document. <button type="button" onClick={showSource}>Show the source</button></p> : null}
         <div data-role="doc-body" ref={body} {...putAway(mode !== 'rendered')} />
         {mountedSource !== null ? <SourceView source={mountedSource} theme={theme} review={review} hidden={mode !== 'source'} onEditor={setSourceEditor} /> : null}
       </>, <div className="doc-toolbar" role="group" aria-label="How to show this file">
         <button type="button" aria-pressed={mode === 'rendered'} onClick={() => setMode('rendered')}>Rendered</button>
-        <button type="button" aria-pressed={mode === 'source'} onClick={() => setMode('source')}>Source</button>
+        <button type="button" aria-pressed={mode === 'source'} onClick={showSource}>Source</button>
       </div>)}
     </div>
   );

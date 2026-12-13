@@ -1,9 +1,10 @@
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
-import { RangeSet, type Text } from '@codemirror/state';
+import { RangeSet } from '@codemirror/state';
 import { Decoration as SourceDecoration, GutterMarker, type DecorationSet as SourceDecorations } from '@codemirror/view';
-import { lineOfOffset, type SourceInfo } from '../doc/source';
-import { lineAnchorPos, lineToPos, locateQuoteMatch, locateSourceQuote, type QuoteBudget, type SourceMap } from '../doc/sourcemap';
+import type { SourceInfo } from '../doc/source';
+import { sourcePosition } from '../doc/source-state';
+import { lineAnchorPos, lineToPos, locateQuoteMatch, type QuoteBudget, type SourceMap } from '../doc/sourcemap';
 import { orderByPosition } from './layout';
 import type { Placement } from './threads';
 
@@ -11,14 +12,14 @@ type EarmarkKind = 'filled' | 'outlined' | 'grey' | 'file';
 type Mark = { kind: EarmarkKind; count: number; thread: string };
 type Span = { from: number; to: number };
 type Highlight = Span & { thread: string; active?: boolean };
-type PositionedMark = Mark & { pos: number; line: number };
+type PositionedMark = Mark & { pos: number };
 
 export function makeEarmark(kind: EarmarkKind, count: number, thread?: string): HTMLSpanElement {
   const mark = document.createElement('span');
   mark.className = `rmd-earmark rmd-earmark-${kind}`;
   mark.setAttribute('role', 'img');
   const noun = count === 1 ? 'comment' : 'comments';
-  const label = kind === 'grey' ? 'Outdated comment' : kind === 'file' ? `${count} comments on this file` :
+  const label = kind === 'grey' ? 'Outdated comment' : kind === 'file' ? `${count} ${noun} on this file` :
     `${count} ${kind === 'outlined' ? 'draft ' : ''}${noun}`;
   mark.setAttribute('aria-label', label);
   if (thread !== undefined) mark.dataset.earmarkThread = thread;
@@ -33,13 +34,14 @@ export function threadLines(p: Placement): { start: number; end: number } | null
   return null;
 }
 
-function addMark(marks: Map<number, PositionedMark>, line: number, pos: number, p: Placement): void {
+function addMark(marks: Map<number, PositionedMark>, pos: number, p: Placement): void {
   const kind = p.thread.comments[0]?.state === 'PENDING' ? 'outlined' : 'filled';
-  const mark = marks.get(line);
+  const count = p.thread.comments.length;
+  const mark = marks.get(pos);
   if (mark) {
-    mark.count++;
+    mark.count += count;
     if (kind === 'filled') mark.kind = kind;
-  } else marks.set(line, { pos, line, kind, count: 1, thread: p.thread.id });
+  } else marks.set(pos, { pos, kind, count, thread: p.thread.id });
 }
 
 /** Paint each interval once. The latest start (then shortest range) owns a click in an overlap. */
@@ -113,7 +115,7 @@ export function renderedReview(placements: readonly Placement[], { doc, map, sho
     const anchor = quote?.from ?? pos;
     if (anchor === null) continue;
     anchors.set(thread, anchor);
-    addMark(marks, range.start, pos ?? anchor, p);
+    addMark(marks, pos ?? anchor, p);
     if (quote?.source) quotes.set(thread, quote.source);
     const from = quote?.from ?? pos;
     const to = quote?.to ?? linePos(range.end + 1);
@@ -140,8 +142,13 @@ export function drawRenderedReview(doc: PmNode, review: RenderedReview | null, a
     const addMarksThrough = (pos: number) => {
       while (markIndex < review.marks.length && review.marks[markIndex].pos <= pos) {
         const mark = review.marks[markIndex++];
-        local.push(Decoration.widget(mark.pos - start, () => makeEarmark(mark.kind, mark.count, mark.thread), {
-          key: `${mark.line}/${mark.kind}/${mark.count}/${mark.thread}`, side: -1, marks: [],
+        local.push(Decoration.widget(mark.pos - start, () => {
+          const el = makeEarmark(mark.kind, mark.count, mark.thread);
+          el.dataset.reviewPos = String(mark.pos);
+          el.setAttribute('aria-hidden', 'true');
+          return el;
+        }, {
+          key: `${mark.pos}/${mark.kind}/${mark.count}/${mark.thread}`, side: -1, marks: [],
         }));
       }
     };
@@ -153,7 +160,7 @@ export function drawRenderedReview(doc: PmNode, review: RenderedReview | null, a
         const to = Math.min(end, h.to);
         if (from < to) {
           addMarksThrough(from);
-          local.push(Decoration.inline(from - start, to - start, attributes(h), { thread: h.thread }));
+          local.push(Decoration.inline(from - start, to - start, { ...attributes(h), 'data-review-pos': String(from) }, { thread: h.thread }));
         }
         if (h.to > end) break;
         highlightIndex++;
@@ -186,37 +193,29 @@ class EarmarkMarker extends GutterMarker {
   toDOM() { return makeEarmark(this.mark.kind, this.mark.count, this.mark.thread); }
 }
 
-export function buildGutterMarkers(placements: readonly Placement[], showResolved: boolean, doc: Text): RangeSet<GutterMarker> {
+export function sourceReview(placements: readonly Placement[], showResolved: boolean, info: SourceInfo, quotes?: Map<string, Span>) {
   const marks = new Map<number, PositionedMark>();
-  for (const p of placements) {
-    if (!showResolved && p.thread.isResolved) continue;
-    const range = threadLines(p);
-    if (range && range.start <= doc.lines) addMark(marks, range.start, doc.line(range.start).from, p);
-  }
-  return RangeSet.of(orderByPosition([...marks.values()], (m) => m.pos).map((mark) => new EarmarkMarker(mark).range(mark.pos)));
-}
-
-export function sourceReview(placements: readonly Placement[], showResolved: boolean, doc: Text, info: SourceInfo, quotes?: Map<string, Span>) {
   const highlights: Highlight[] = [];
   const anchors = new Map<string, number>();
-  const budget: QuoteBudget = { chars: 4 * info.text.length + 1_000_000, candidates: 200_000 };
-  const sourcePos = (offset: number) => {
-    const number = lineOfOffset(info, offset);
-    const line = doc.line(number);
-    return Math.min(line.to, line.from + offset - info.lineStarts[number - 1]);
-  };
+  const sourcePos = sourcePosition(info);
   for (const p of placements) {
     if (!showResolved && p.thread.isResolved) continue;
     const range = threadLines(p);
-    if (!range || range.start > doc.lines) continue;
+    if (!range) continue;
+    const start = info.lineStarts[range.start - 1];
+    if (start === undefined) continue;
+    const linePos = sourcePos(start);
+    addMark(marks, linePos, p);
     const thread = p.thread.id;
-    const quote = quotes?.get(thread) ?? (p.kind === 'anchored' ? locateSourceQuote(info, p.line, p.quote, budget) : null);
-    const from = quote ? sourcePos(quote.from) : doc.line(range.start).from;
-    const to = quote ? sourcePos(quote.to) : doc.line(Math.min(range.end, doc.lines)).to;
+    const quote = quotes?.get(thread);
+    const end = info.lineStarts[range.end] ?? info.text.length;
+    const from = quote ? sourcePos(quote.from) : linePos;
+    const to = sourcePos(quote?.to ?? (info.text[end - 1] === '\n' ? end - 1 : end));
     anchors.set(thread, from);
     if (from < to) highlights.push({ from, to, thread });
   }
-  return { anchors, highlights, markers: buildGutterMarkers(placements, showResolved, doc) };
+  const markers = RangeSet.of<GutterMarker>(orderByPosition([...marks.values()], (m) => m.pos).map((mark) => new EarmarkMarker(mark).range(mark.pos)));
+  return { anchors, highlights, markers };
 }
 
 export function drawSourceHighlights(highlights: Highlight[], active?: string | null): SourceDecorations {

@@ -209,7 +209,7 @@ export async function createReviewEditor(el: HTMLElement, o: ReviewEditorOptions
   attach(); // diagrams are handed to their renderer only now that their hosts are in the page
   const doc = view.state.doc;
   // The Worker's source map over the same document (marks and ids do not move positions), with the page's own line table.
-  const sourceMap: SourceMap = { coarse: guarded.map.coarse, blocks: guarded.map.blocks, info: analyzeSource(guarded.text) };
+  const sourceMap: SourceMap = { ...guarded.map, info: analyzeSource(guarded.text) };
   return {
     view,
     doc,

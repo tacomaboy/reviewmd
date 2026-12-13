@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { Comment } from '../../shared/gateway/types';
+import { EXTERNAL_REL } from '../doc/links';
+import { imagePlaceholderText } from '../doc/renderer/nodes/image';
 import { sanitizeHtml } from '../doc/sanitize';
-import type { Placement } from './threads';
+import type { Placement, ReviewComment } from './threads';
 
 const associations = new Map([
   ['OWNER', 'Owner'], ['MEMBER', 'Member'], ['COLLABORATOR', 'Collaborator'], ['CONTRIBUTOR', 'Contributor'],
@@ -26,21 +28,33 @@ export type CardBodies = {
   enqueue(card: HTMLElement, draw: () => void): () => void;
 };
 
-function Body({ comment, schedule, first }: { comment: Comment; schedule: (draw: () => void) => () => void; first?: boolean }) {
+function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; first?: boolean }) {
   const body = useRef<HTMLDivElement>(null);
-  useEffect(() => schedule(() => {
-    const el = body.current;
-    if (el) el.replaceChildren(sanitizeHtml(comment.bodyHtml) ?? document.createTextNode(comment.body));
-  }), [comment, schedule]);
+  useEffect(() => {
+    if (comment.bodyOmitted) return;
+    return schedule(() => {
+      const el = body.current;
+      if (!el) return;
+      const html = sanitizeHtml(comment.bodyHtml);
+      for (const img of html?.querySelectorAll('img') ?? []) {
+        img.replaceWith(document.createTextNode(imagePlaceholderText(img.getAttribute('alt') ?? '')));
+      }
+      el.replaceChildren(html ?? document.createTextNode(comment.body));
+    });
+  }, [comment, schedule]);
   return <>
     {!first && <div className="rmd-comment-author"><Author comment={comment} /></div>}
-    <div className="rmd-comment-body" ref={body}>{first ? 'Loading comment…' : null}</div>
+    {comment.bodyOmitted ? <div className="rmd-comment-body" key="omitted">
+      This comment is too long for Review-MD to show. <a href={`${prUrl}/files`} target="_blank" rel={EXTERNAL_REL}>Open on GitHub</a>
+    </div> : <div className="rmd-comment-body" key="body" ref={body}>{first ? 'Loading comment…' : null}</div>}
   </>;
 }
 
-export const ThreadCard = memo(function ThreadCard({ placement, active, bodies, onSelect }: {
+export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, lineLabel, bodies, onSelect }: {
   placement: Placement;
+  prUrl: string;
   active?: boolean;
+  lineLabel?: string;
   bodies?: CardBodies;
   onSelect: (id: string) => void;
 }) {
@@ -68,13 +82,14 @@ export const ThreadCard = memo(function ThreadCard({ placement, active, bodies, 
         {first?.state === 'PENDING' && <span className="rmd-thread-state">Draft</span>}
         {placement.kind === 'outdated' && <span className="rmd-thread-state">Outdated</span>}
         {isResolved && <span className="rmd-thread-state">Resolved</span>}
+        {lineLabel && <span className="rmd-thread-state">{lineLabel}</span>}
       </button>
       {first && (ready ? <>
-        <Body key={first.id} comment={first} schedule={schedule} first />
+        <Body key={first.id} comment={first} prUrl={prUrl} schedule={schedule} first />
         {earlier > 0 && <button type="button" className="rmd-thread-earlier" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? 'Hide earlier replies' : `Show ${earlier} earlier ${earlier === 1 ? 'reply' : 'replies'}`}
         </button>}
-        {comments.slice(expanded ? 1 : earlier + 1).map((reply) => <div className="rmd-thread-reply" key={reply.id}><Body comment={reply} schedule={schedule} /></div>)}
+        {comments.slice(expanded ? 1 : earlier + 1).map((reply) => <div className="rmd-thread-reply" key={reply.id}><Body comment={reply} prUrl={prUrl} schedule={schedule} /></div>)}
       </> : <div className="rmd-comment-body">Loading comment…</div>)}
     </article>
   );

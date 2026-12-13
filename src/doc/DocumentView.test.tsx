@@ -9,7 +9,7 @@ import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
 import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
 import { sourceInput } from './source-state';
-import type { createReviewEditor, ReviewEditor } from './renderer/editor';
+import { createReviewEditor, type ReviewEditor } from './renderer/editor';
 import { guarded } from './test-support/inprocess-worker';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -37,6 +37,11 @@ const okResult = (t: string, o: { sourceSyntax?: boolean; highlight?: HighlightP
 });
 const okGuard = (o: { sourceSyntax?: boolean } = {}) => vi.fn(async (t: string): Promise<GuardResult> => okResult(t, o));
 const fileOk = (text: string): OpResult<'getFileText'> => ({ ok: true, data: { text, blobSha: 'c'.repeat(40), size: text.length } });
+const lineThread = (line: number, more: Partial<Thread> = {}): Thread => ({
+  id: `t${line}`, path: 'docs/spec.md', subjectType: 'LINE', line, startLine: null, originalLine: line,
+  diffSide: 'RIGHT', startDiffSide: null, isResolved: false, isOutdated: false,
+  viewerCanResolve: false, viewerCanUnresolve: false, viewerCanReply: false, comments: [], ...more,
+});
 
 function fakeEditor(): ReviewEditor & { destroyed: boolean } {
   const e = { destroyed: false, view: {} as never, doc: {} as never, sourceMap: {} as never, setDecorations() {}, destroy() { e.destroyed = true; } };
@@ -78,6 +83,34 @@ describe('DocumentView', () => {
     await act(async () => root.unmount());
     expect(ed.destroyed).toBe(true);
     root = createRoot(host);
+  });
+
+  test('rebuilding the Rendered editor retires its geometry before a pending margin frame runs', async () => {
+    const { gw } = gateway(fileOk('first paragraph\n'));
+    const threads = [lineThread(1)];
+    const coordsAtPos = vi.fn(() => new DOMRect());
+    const destroy = vi.fn();
+    const createEditor: typeof createReviewEditor = async (el, options) => {
+      const editor = await createReviewEditor(el, options);
+      editor.view.coordsAtPos = coordsAtPos;
+      return { ...editor, setDecorations() {}, destroy() { destroy(); editor.destroy(); } };
+    };
+    const requestFrame = vi.spyOn(globalThis, 'requestAnimationFrame').mockReturnValue(-1);
+    try {
+      await show(gw, { guard: guarded, createEditor }, { threads });
+      expect(host.querySelector('[data-review-card="t1"]')).not.toBeNull();
+      const frame = requestFrame.mock.lastCall?.[0];
+      expect(frame).toBeDefined();
+      await show(gw, { guard: guarded, createEditor: () => {
+        expect(destroy).toHaveBeenCalledOnce();
+        frame!(performance.now());
+        return new Promise<ReviewEditor>(() => {});
+      } }, { threads });
+      expect(coordsAtPos).not.toHaveBeenCalled();
+      expect(host.querySelector('[data-review-card="t1"]')).toBeNull();
+    } finally {
+      requestFrame.mockRestore();
+    }
   });
 
   test.each([
@@ -135,11 +168,7 @@ describe('DocumentView', () => {
   });
 
   test('first Source open with threads dispatches no transaction, then selecting a thread dispatches once', async () => {
-    const threads: Thread[] = [1, 2].map((line) => ({
-      id: `t${line}`, path: 'docs/spec.md', subjectType: 'LINE', line, startLine: null, originalLine: line,
-      diffSide: 'RIGHT', startDiffSide: null, isResolved: false, isOutdated: false,
-      viewerCanResolve: false, viewerCanUnresolve: false, viewerCanReply: false, comments: [],
-    }));
+    const threads = [lineThread(1), lineThread(2)];
     await show(gateway(fileOk('# hi\nline two\n')).gw, { guard: guarded }, { threads });
     const update = vi.spyOn(EditorView.prototype, 'update');
     const transactions = () => update.mock.calls.flatMap(([trs]) => trs);
@@ -158,6 +187,29 @@ describe('DocumentView', () => {
     } finally {
       update.mockRestore();
     }
+  });
+
+  test('coarse Rendered maps group line cards below Outdated and offer to open Source', async () => {
+    const text = '# Guide\n\nfirst\rsecond\nlast\n';
+    const threads = [lineThread(4, { startLine: 3 }), lineThread(2), lineThread(1, { id: 'old', isOutdated: true })];
+    await show(gateway(fileOk(text)).gw, { guard: guarded }, { threads });
+    const group = host.querySelector('.rmd-margin section')!;
+    expect([...host.querySelectorAll('.rmd-margin h3')].map((h) => h.textContent?.trim()))
+      .toEqual(['Outdated', "Comments on lines this view can't show"]);
+    expect([...group.querySelectorAll('.rmd-thread-header')].map((b) => b.textContent?.trim().match(/Lines? .+$/)?.[0]))
+      .toEqual(['Line 2', 'Lines 3–4']);
+    expect(host.querySelector('.rmd-card-stack')).toBeNull();
+    expect(host.querySelector('[data-role="doc-body"] :is(.rmd-hl, .rmd-earmark)')).toBeNull();
+
+    for (const [key, id] of [['n', 'old'], ['n', 't2'], ['n', 't4'], ['p', 't2']]) {
+      await act(async () => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });
+      expect(document.activeElement?.closest('[data-review-card]')?.getAttribute('data-review-card')).toBe(id);
+    }
+    const source = [...group.querySelectorAll('button')].find((b) => b.textContent === 'Show the source')!;
+    await act(async () => { source.click(); });
+    expect(host.querySelector('[data-role="source-view"]')?.hasAttribute('inert')).toBe(false);
+    expect(host.querySelector('.rmd-margin section')).toBeNull();
+    expect(host.querySelectorAll('.rmd-card-stack [data-review-card]')).toHaveLength(2);
   });
 
   test('the Worker could not be loaded (load_failed): the "couldn\'t load" message with Try again, which runs the guard again', async () => {

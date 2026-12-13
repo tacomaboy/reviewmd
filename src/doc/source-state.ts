@@ -31,13 +31,24 @@ export type SourceStateOptions = {
 
 const sourceLineSeparator = (info: SourceInfo) => info.eol === 'crlf' ? '\r\n' : info.eol === 'mixed' ? undefined : '\n';
 
-/** The document shared by Source state and review positions, including GitHub's single line for CR-only files. */
+/** The Source document, including GitHub's single line for CR-only files. */
 export function sourceDocument(info: SourceInfo): Text {
   return Text.of(info.text.split(sourceLineSeparator(info) ?? /\r\n?|\n/));
 }
 
+/** Convert offsets in SourceInfo.text to CodeMirror positions. Each CRLF occupies one position. */
+export function sourcePosition(info: SourceInfo): (offset: number) => number {
+  const { text } = info;
+  if (!text.includes('\r\n')) return (offset) => offset;
+  const positions = new Uint32Array(text.length + 1);
+  for (let i = 0; i < text.length; i++) {
+    positions[i + 1] = positions[i] + (text[i] === '\r' && text[i + 1] === '\n' ? 0 : 1);
+  }
+  return (offset) => positions[offset];
+}
+
 /**
- * The state behind Source view. The line separator is the file's own, so CodeMirror's lines are GitHub's lines.
+ * The state behind Source view. LF and CRLF use the file's own separator.
  * A CR-only file has no \n, so it is one line on GitHub: it uses \n here, which keeps the \r characters in that line.
  * Mixed files use CodeMirror's default splitting. Everything is read-only. Line numbers, gutters and wrapping are the
  * same with or without syntax.

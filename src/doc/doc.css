@@ -26,7 +26,9 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 .rmd-thread p { margin: 0.25rem 0; }
 .rmd-thread img { max-width: 100%; }
 .rmd-thread pre { overflow-x: auto; }
-.rmd-file-comments, .rmd-outdated-comments { margin: 0 0 0.5rem; font-size: 1rem; }
+.rmd-file-comments, .rmd-margin-group > h3 { margin: 0 0 0.5rem; font-size: 1rem; }
+.rmd-margin-group, .rmd-margin-source { margin-block-end: 8px; }
+.rmd-margin-group > .rmd-thread + .rmd-thread { margin-block-start: 8px; }
 .rmd-earmark { display: inline-flex; gap: 0.2em; color: var(--notice-border); cursor: pointer; font: 0.75rem/1.5 system-ui, sans-serif; user-select: none; }
 .rmd-earmark-grey { color: var(--muted); }
 .rmd-earmark-filled::before { content: '◆'; }

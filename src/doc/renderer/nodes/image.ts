@@ -2,6 +2,10 @@ import type { NodeViewConstructor } from '@milkdown/kit/prose/view';
 import { isImageAddress, type ImageSlots } from '../../images';
 import { classifyHref, EXTERNAL_REL } from '../../links';
 
+export function imagePlaceholderText(alt: string): string {
+  return alt === '' ? 'Image not shown' : `Image not shown: ${alt}`;
+}
+
 export function isImagePlaceholderHref(href: string): boolean {
   return classifyHref(href) === 'external' && /^https?:\/\//i.test(href);
 }
@@ -42,7 +46,7 @@ export function imageView(slots?: ImageSlots): NodeViewConstructor {
         dom.replaceChildren(img);
         return;
       }
-      label.data = alt === '' ? 'Image not shown' : `Image not shown: ${alt}`;
+      label.data = imagePlaceholderText(alt);
       const href = r.kind === 'placeholder' ? r.href : null;
       if (!inLink && href !== null) setImagePlaceholderLink(dom, href);
     }, { key: node, index: 0 });

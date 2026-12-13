@@ -86,7 +86,7 @@ describe('R109/R112: what the Worker sends, in order', () => {
     const parsed = out[0] as Extract<WorkerMessage, { type: 'parsed'; ok: true }>;
     const r = await checked(md);
     expect(parsed.doc).toEqual(r.doc.toJSON());
-    expect(parsed.map).toEqual({ coarse: r.map.coarse, blocks: r.map.blocks });
+    expect(parsed.map).toEqual({ coarse: r.map.coarse, blocks: r.map.blocks, quoteRuns: r.map.quoteRuns });
     expect(parsed.weight).toBe(r.weight);
     const source = out[2] as Extract<WorkerMessage, { type: 'source' }>;
     const info = sourceInput(md);

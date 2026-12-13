@@ -190,10 +190,13 @@ export function blobWorkers(js) {
       const assigned = [...js.slice(0, site.at).matchAll(new RegExp(`(?:^|[^\\w$.])${name.replace(/\$/g, '\\$')}\\s*=\\s*([^;]{0,400})`, 'g'))];
       if (assigned.some((a) => BLOBBY.test(a[1]))) { hits.push(where); continue; }
     }
-    // the blocks that enclose the construction, outward to the function that holds it
+    // The blocks that enclose the construction, outward to the function that holds it. Braces are counted naively, so an
+    // unbalanced brace in a string or regex literal could carry the scan out of the function and across the whole bundle
+    // (it once reached the image loader's createObjectURL 194 KB away). Vite's inline-worker template keeps
+    // createObjectURL within a few hundred characters of the construction, so the scan stops 2,000 characters back.
     let depth = 0;
     let from = site.at;
-    for (let i = site.at - 1, opened = 0; i >= 0 && opened < 4; i--) {
+    for (let i = site.at - 1, opened = 0, floor = Math.max(0, site.at - 2000); i >= floor && opened < 4; i--) {
       if (js[i] === '}') depth++;
       else if (js[i] === '{') {
         if (depth === 0) { opened++; from = i; } else depth--;
@@ -217,6 +220,17 @@ describe('blobWorkers (the scan below)', () => {
   test('does not flag an /assets/ module Worker, or createObjectURL in another statement group', () => {
     const ok = 'function a(b){const u=URL.createObjectURL(b);img.src=u}function g(){return new Worker(r(`/assets/parse-worker-x.js`),{type:`module`})}';
     expect(blobWorkers(ok)).toEqual([]);
+  });
+
+  test('an unbalanced brace in a regex literal does not carry the scan to a distant createObjectURL', () => {
+    // Read backwards, the regex's `{` pairs with the object's `}`, so the object's own `{` looks like an enclosing block,
+    // and the scan's span then covers function a.
+    const far = 'var re={except:/^\\s*({|else\\b)/};function a(b){const u=URL.createObjectURL(b);img.src=u}'
+      + `${'var pad=1;'.repeat(400)}var M=\`/assets/parse-worker-x.js\`,P=()=>new Worker(r(M),{type:\`module\`});`;
+    expect(blobWorkers(far)).toEqual([]);
+    // the same shape within the template's reach is still flagged
+    const near = 'try{if(n=r&&(self.URL||self.webkitURL).createObjectURL(r),!n)throw``;let e=new Worker(q(n),{type:`module`});return e}catch{return 1}';
+    expect(blobWorkers(near)).toHaveLength(1);
   });
 
   // N4: the variants the fix round 1 re-verification found the scan missed (worker-csp #4).

@@ -637,7 +637,7 @@ export function answerText(parse: DocParser | ((markdown: string) => PmNode), te
   const over = r.weight > DRAW_BUDGET || r.depth > MAX_DOC_DEPTH || r.chars > MAX_ATTR_CHARS;
   try {
     const doc = over ? null : (r.doc.toJSON() as DocJson);
-    post({ type: 'parsed', ok: true, weight: r.weight, depth: r.depth, chars: r.chars, doc, map: over ? null : { coarse: r.map.coarse, blocks: r.map.blocks } });
+    post({ type: 'parsed', ok: true, weight: r.weight, depth: r.depth, chars: r.chars, doc, map: over ? null : { coarse: r.map.coarse, blocks: r.map.blocks, quoteRuns: r.map.quoteRuns } });
   } catch {
     // R116: "Data cannot be cloned, out of memory" and the like: say so now instead of leaving the page to its timer.
     post({ type: 'parsed', ok: false });

@@ -1,12 +1,18 @@
-import type { Thread } from '../../shared/gateway/types';
+import type { Comment, Thread } from '../../shared/gateway/types';
 import { parseReviewMdMeta, type AnchorQuote, type ProposalMeta } from '../../shared/metadata';
 
+export type ReviewComment = Comment & { bodyOmitted?: true };
+export type ReviewThread = Omit<Thread, 'comments'> & {
+  comments: ReviewComment[];
+  omittedBodyMeta?: ReturnType<typeof parseReviewMdMeta>;
+};
+
 export type Placement =
-  | { kind: 'line'; thread: Thread; startLine: number; endLine: number }
-  | { kind: 'anchored'; thread: Thread; line: number; quote: AnchorQuote }
-  | { kind: 'proposal'; thread: Thread; meta: ProposalMeta; consistent: boolean; collapsed: boolean }
-  | { kind: 'file'; thread: Thread }
-  | { kind: 'outdated'; thread: Thread };
+  | { kind: 'line'; thread: ReviewThread; startLine: number; endLine: number }
+  | { kind: 'anchored'; thread: ReviewThread; line: number; quote: AnchorQuote }
+  | { kind: 'proposal'; thread: ReviewThread; meta: ProposalMeta; consistent: boolean; collapsed: boolean }
+  | { kind: 'file'; thread: ReviewThread }
+  | { kind: 'outdated'; thread: ReviewThread };
 
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
 
@@ -18,7 +24,7 @@ function inRange(line: number, lineCount: number): boolean {
   return line >= 1 && line <= lineCount;
 }
 
-function placeThread(thread: Thread, lineCount: number): Placement {
+function placeThread(thread: ReviewThread, lineCount: number): Placement {
   const line = thread.subjectType === 'LINE' ? thread.line : null;
   if (thread.subjectType === 'LINE' &&
     (thread.isOutdated || thread.diffSide === 'LEFT' || line === null || !inRange(line, lineCount))) {
@@ -27,7 +33,7 @@ function placeThread(thread: Thread, lineCount: number): Placement {
 
   const firstComment = thread.comments[0];
   if (firstComment) {
-    const parsed = parseReviewMdMeta(firstComment.body, thread.path);
+    const parsed = firstComment.bodyOmitted ? thread.omittedBodyMeta : parseReviewMdMeta(firstComment.body, thread.path);
     if (parsed?.kind === 'proposal') {
       const { meta, consistent } = parsed;
       if (!inRange(meta.startLine, lineCount) || !inRange(meta.endLine, lineCount) || meta.startLine > meta.endLine) {
@@ -48,6 +54,6 @@ function placeThread(thread: Thread, lineCount: number): Placement {
   return { kind: 'line', thread, startLine: start, endLine: line };
 }
 
-export function placeThreads(threads: Thread[], ctx: { path: string; lineCount: number }): Placement[] {
+export function placeThreads(threads: ReviewThread[], ctx: { path: string; lineCount: number }): Placement[] {
   return threads.filter((thread) => thread.path === ctx.path).map((thread) => placeThread(thread, ctx.lineCount));
 }

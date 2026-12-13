@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Gateway, GatewayError, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
+import type { Gateway, GatewayError, OpResult, PrFile, PrRef, PullRequestInfo, WriteAccess } from '../../shared/gateway/types';
+import { parseReviewMdMeta } from '../../shared/metadata';
+import type { ReviewComment, ReviewThread } from '../review/threads';
 
 /** The catalog allows page 1 to 30 of the file list. */
 export const MAX_FILE_PAGES = 30;
 /** 50 threads a page: a safety stop for a PR with an absurd number of threads, not a real limit. */
 const MAX_THREAD_PAGES = 100;
+const MAX_COMMENT_CHARS = 16_000_000;
 
 export type PrData = {
   info: PullRequestInfo;
@@ -13,7 +16,7 @@ export type PrData = {
   files: PrFile[];
   /** The file list may be missing files (the page cap was hit, or a later page failed). */
   incomplete: boolean;
-  threads: Thread[] | null;
+  threads: ReviewThread[] | null;
   /** Comments per path (every thread on the path, resolved or not). Null when the threads could not all be read. */
   counts: Record<string, number> | null;
 };
@@ -36,14 +39,26 @@ async function readFiles(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<
   return { files, incomplete: true };
 }
 
-async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<Thread[] | null> {
-  const threads: Thread[] = [];
+async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<ReviewThread[] | null> {
+  const threads: ReviewThread[] = [];
+  let chars = 0;
   let after: string | null = null;
   for (let i = 0; i < MAX_THREAD_PAGES; i++) {
     if (signal?.aborted) return null;
     const r: OpResult<'listThreads'> = await gw.call({ op: 'listThreads', pr, vars: { after } });
     if (!r.ok) return null;
-    for (const thread of r.data.threads) threads.push(thread);
+    for (const thread of r.data.threads) {
+      const comments = thread.comments.map((comment): ReviewComment => {
+        chars += comment.body.length + comment.bodyHtml.length;
+        return chars <= MAX_COMMENT_CHARS ? comment : { ...comment, body: '', bodyHtml: '', bodyOmitted: true };
+      });
+      if (chars <= MAX_COMMENT_CHARS) {
+        threads.push(thread);
+        continue;
+      }
+      const omittedBodyMeta = comments[0]?.bodyOmitted ? parseReviewMdMeta(thread.comments[0].body, thread.path) : null;
+      threads.push({ ...thread, comments, ...(omittedBodyMeta ? { omittedBodyMeta } : {}) });
+    }
     if (!r.data.hasNextPage) return threads;
     if (r.data.endCursor === null || r.data.endCursor === after) return null;
     after = r.data.endCursor;

@@ -91,9 +91,8 @@ test('2,000 threads on one line stay under the 1,500 ms main-thread bar in the b
     stats.start = stats.beat = performance.now();
     location.hash = '/acme/docs/pull/1?file=docs%2Fguide.md';
   });
-  await expect(page.locator('[data-review-card]')).toHaveCount(2000, { timeout: 20_000 });
-  await expect(page.getByLabel('2000 comments', { exact: true })).toBeVisible();
-  await expect(page.getByText('A review comment.').first()).toBeVisible();
+  await page.waitForFunction(() => document.querySelectorAll('[data-review-card]').length === 2000 &&
+    !!document.querySelector('.rmd-comment-body > p'), null, { polling: 100, timeout: 20_000 });
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 10)))));
   await page.waitForTimeout(1000);
   const stalls = await page.evaluate(() => {
@@ -102,4 +101,6 @@ test('2,000 threads on one line stay under the 1,500 ms main-thread bar in the b
   });
   console.log(`R140 main-thread ms ${JSON.stringify(stalls)}`);
   expect(Math.max(stalls.task, stalls.frame, stalls.gap)).toBeLessThan(1500);
+  await page.getByRole('button', { name: 'Source', exact: true }).click();
+  await expect(page.locator('.cm-earmark-gutter').getByLabel('8000 comments', { exact: true })).toBeVisible();
 });

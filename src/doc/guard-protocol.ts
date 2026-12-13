@@ -144,7 +144,8 @@ export type DocAttrs = Record<string, string | number | boolean | null>;
 export type DocJson = { type: string; attrs?: DocAttrs; content?: DocJson[]; marks?: Array<{ type: string; attrs?: DocAttrs }>; text?: string };
 /** The source map's blocks, as the Worker built them on the same document (see sourcemap.ts). */
 export type MapBlock = { from: number; to: number; startLine: number; endLine: number; pmPos: number; pmSize: number; children?: MapBlock[] };
-export type DocMap = { coarse: boolean; blocks: MapBlock[] };
+export type QuoteRun = { pos: number; from: number; length: number };
+export type DocMap = { coarse: boolean; blocks: MapBlock[]; quoteRuns?: QuoteRun[] };
 
 export type GuardRequest = { text: string; seed: number };
 export type WorkerMessage =
@@ -292,6 +293,17 @@ export function checkDocMap(x: unknown): x is DocMap {
   if (!isRecord(x) || typeof own(x, 'coarse') !== 'boolean') return false;
   const blocks = own(x, 'blocks');
   if (!Array.isArray(blocks)) return false;
+  const runs = own(x, 'quoteRuns');
+  if (runs !== undefined) {
+    if (!Array.isArray(runs) || runs.length > MAX_DOC_BYTES) return false;
+    let end = 0;
+    for (const run of runs) {
+      if (!isRecord(run)) return false;
+      const { pos, from, length } = run;
+      if (!isIndex(pos) || !isIndex(from) || !isIndex(length) || pos < end || length === 0 || from + length > MAX_DOC_BYTES) return false;
+      end = pos + length;
+    }
+  }
   let queued = blocks.length;
   if (queued > DRAW_BUDGET) return false;
   const stack: Array<[unknown, number]> = [];

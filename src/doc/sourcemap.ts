@@ -1,24 +1,13 @@
 // Source map: top-level blocks (and the children of lists, block quotes and tables) to source ranges and editor positions.
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import type { AnchorQuote } from '../../shared/metadata';
+import type { DocMap, MapBlock, QuoteRun } from './guard-protocol';
 import { hasLoneCr, lineOfOffset, type MdastRoot, type SourceInfo } from './source';
 
-export type BlockRange = {
-  /** Source offsets into SourceInfo.text; `to` is exclusive. */
-  from: number;
-  to: number;
-  /** 1-indexed lines, GitHub's numbering. */
-  startLine: number;
-  endLine: number;
-  /** Editor position just before the block, and the block's size. */
-  pmPos: number;
-  pmSize: number;
-  children?: BlockRange[];
-};
+export type BlockRange = MapBlock;
+export type SourceMap = DocMap & { info: SourceInfo };
 
-export type SourceMap = { coarse: boolean; blocks: BlockRange[]; info: SourceInfo };
-
-type MdNode = { type: string; lang?: string | null; children?: MdNode[]; position?: { start: { offset?: number }; end: { offset?: number } } };
+type MdNode = { type: string; value?: string; lang?: string | null; children?: MdNode[]; position?: { start: { offset?: number }; end: { offset?: number } } };
 
 const QUOTE_WINDOW = 5;
 
@@ -48,11 +37,51 @@ function compatible(md: MdNode, pm: PmNode): boolean {
   return true;
 }
 
-function rangeOf(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number): BlockRange | null {
+/** Record literal source runs only after the syntax tree's text agrees exactly with the editor text. */
+function collectQuoteRuns(source: string, md: MdNode, pm: PmNode, start: number, runs: QuoteRun[]): void {
+  const text = pm.textBetween(0, pm.content.size, undefined, leafText);
+  let offset = 0;
+  const first = runs.length;
+  const walk = (n: MdNode): boolean => {
+    if (n.type === 'break') return text[offset++] === '\n';
+    if (n.children) return n.children.every(walk);
+    const { value } = n;
+    if (value === undefined || !text.startsWith(value, offset)) return false;
+    let from = n.position?.start.offset;
+    let to = n.position?.end.offset;
+    if (from !== undefined && to !== undefined) {
+      if (n.type === 'inlineCode') {
+        const open = from;
+        while (from < to && source[from] === '`') from++;
+        to -= from - open;
+        if (to - from === value.length + 2 && source[from] === ' ' && source[to - 1] === ' ') { from++; to--; }
+      } else if (n.type === 'code') {
+        if (source[from] === '`' || source[from] === '~') {
+          const openingEnd = source.indexOf('\n', from);
+          from = openingEnd === -1 ? to : openingEnd + 1;
+        }
+        to = Math.min(to, from + value.length);
+      }
+      if ((n.type === 'text' || n.type === 'inlineCode' || n.type === 'code') &&
+          value.length > 0 && to - from === value.length && source.startsWith(value, from)) {
+        const pos = start + offset;
+        const previous = runs.length > first ? runs[runs.length - 1] : undefined;
+        if (previous && previous.pos + previous.length === pos && previous.from + previous.length === from) previous.length += value.length;
+        else runs.push({ pos, from, length: value.length });
+      }
+    }
+    offset += value.length;
+    return true;
+  };
+  if (!walk(md) || offset !== text.length) runs.length = first;
+}
+
+function rangeOf(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number, runs: QuoteRun[]): BlockRange | null {
   if (!compatible(md, pm)) return null;
   const from = md.position?.start.offset;
   const to = md.position?.end.offset;
   if (from == null || to == null || to <= from) return null;
+  if (pm.isTextblock && pm.content.size > 0) collectQuoteRuns(info.text, md, pm, pmPos + 1, runs);
   return {
     from,
     to,
@@ -66,15 +95,16 @@ function rangeOf(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number): Block
 // Containers whose mdast children line up with the ProseMirror node's children one to one.
 const CONTAINERS = new Set(['list', 'listItem', 'blockquote', 'table']);
 
-function childRanges(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number): BlockRange[] | undefined {
+function childRanges(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number, runs: QuoteRun[]): BlockRange[] | undefined {
   if (!CONTAINERS.has(md.type) || !md.children || md.children.length !== pm.childCount) return undefined;
   const out: BlockRange[] = [];
+  const firstRun = runs.length;
   let pos = pmPos + 1;
   for (let i = 0; i < md.children.length; i++) {
     const child = pm.child(i);
-    const r = rangeOf(info, md.children[i], child, pos);
-    if (!r) return undefined;
-    const nested = childRanges(info, md.children[i], child, pos);
+    const r = rangeOf(info, md.children[i], child, pos, runs);
+    if (!r) { runs.length = firstRun; return undefined; }
+    const nested = childRanges(info, md.children[i], child, pos, runs);
     if (nested) r.children = nested;
     out.push(r);
     pos += child.nodeSize;
@@ -89,18 +119,19 @@ function childRanges(info: SourceInfo, md: MdNode, pm: PmNode, pmPos: number): B
 export function buildSourceMap(info: SourceInfo, root: MdastRoot, doc: PmNode): SourceMap {
   if (info.eol === 'cr' || hasLoneCr(info.text) || root.children.length !== doc.childCount) return { coarse: true, blocks: [], info };
   const blocks: BlockRange[] = [];
+  const quoteRuns: QuoteRun[] = [];
   let pos = 0;
   for (let i = 0; i < root.children.length; i++) {
     const md = root.children[i] as MdNode;
     const pm = doc.child(i);
-    const r = rangeOf(info, md, pm, pos);
+    const r = rangeOf(info, md, pm, pos, quoteRuns);
     if (!r) return { coarse: true, blocks: [], info };
-    const nested = childRanges(info, md, pm, pos);
+    const nested = childRanges(info, md, pm, pos, quoteRuns);
     if (nested) r.children = nested;
     blocks.push(r);
     pos += pm.nodeSize;
   }
-  return { coarse: false, blocks, info };
+  return { coarse: false, blocks, info, quoteRuns };
 }
 
 function deepestForLine(blocks: BlockRange[], line: number): BlockRange | null {
@@ -192,12 +223,12 @@ const leafText = (node: PmNode) => (node.type.name === 'hardbreak' ? '\n' : ATOM
 const isWhitespace = (c: string) => c === ' ' || c === '\n' || c === '\r' || c === '\t';
 
 /**
- * Maps each character of a text block's rendered text to its offset in the block's Markdown source, by walking both in
- * order (markup characters in the source are skipped, a line break in the source stands for a space). Returns null when
- * the two cannot be lined up, for example because an entity became a different character.
+ * Estimates source lines for Rendered quote ranking. The scan reads from `from` up to its last match or its limit.
+ * Null means the text could not be aligned. False means the character budget cut the scan short.
  */
-function alignToSource(source: string, from: number, to: number, text: string): { offsets: Uint32Array; next: number } | null {
+function alignToSource(source: string, from: number, to: number, text: string, budget?: QuoteBudget): { offsets: Uint32Array; next: number } | null | false {
   const offsets = new Uint32Array(text.length);
+  const limit = Math.min(to, from + (budget?.chars ?? Infinity));
   let ptr = from;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -206,11 +237,15 @@ function alignToSource(source: string, from: number, to: number, text: string): 
       continue;
     }
     let j = ptr;
-    while (j < to && !(source[j] === ch || (isWhitespace(ch) && isWhitespace(source[j])))) j++;
-    if (j >= to) return null;
+    while (j < limit && !(source[j] === ch || (isWhitespace(ch) && isWhitespace(source[j])))) j++;
+    if (j === limit) {
+      if (budget) budget.chars -= limit - from;
+      return limit < to ? false : null;
+    }
     offsets[i] = j;
     ptr = j + 1;
   }
+  if (budget) budget.chars -= ptr - from;
   return { offsets, next: ptr };
 }
 
@@ -283,19 +318,13 @@ function failureTable(exact: string): Uint32Array {
   return table;
 }
 
-function scanMatches(text: string, exact: string, table: Uint32Array, visit: (at: number, end: number) => boolean, from = 0, to = text.length): boolean {
+function scanMatches(text: string, exact: string, table: Uint32Array, visit: (at: number, end: number) => boolean): boolean {
   if (exact.length === 1) {
-    if (from === 0 && to === text.length) {
-      for (let at = text.indexOf(exact); at !== -1; at = text.indexOf(exact, at + 1)) {
-        if (boundariesOk(text, at, at + 1) && !visit(at, at + 1)) return false;
-      }
-    } else {
-      for (let at = from; at < to; at++) {
-        if (text[at] === exact && boundariesOk(text, at, at + 1) && !visit(at, at + 1)) return false;
-      }
+    for (let at = text.indexOf(exact); at !== -1; at = text.indexOf(exact, at + 1)) {
+      if (boundariesOk(text, at, at + 1) && !visit(at, at + 1)) return false;
     }
   } else {
-    for (let i = from, matched = 0; i < to; i++) {
+    for (let i = 0, matched = 0; i < text.length; i++) {
       while (matched && text[i] !== exact[matched]) matched = table[matched - 1];
       if (text[i] === exact[matched]) matched++;
       if (matched === exact.length) {
@@ -308,33 +337,13 @@ function scanMatches(text: string, exact: string, table: Uint32Array, visit: (at
   return true;
 }
 
-/** A literal quote in the Source view, used when there is no rendered-to-source match. */
-export function locateSourceQuote(info: SourceInfo, line: number, q: AnchorQuote, budget: QuoteBudget): QuoteRange | null {
-  if (!q.exact || budget.candidates <= 0 || budget.chars <= 0) return null;
-  const from = info.lineStarts[Math.max(0, line - QUOTE_WINDOW - 1)] ?? 0;
-  const to = info.lineStarts[line + QUOTE_WINDOW] ?? info.text.length;
-  const length = to - from;
-  if (budget.chars < length) { budget.chars = 0; return null; }
-  budget.chars -= length;
-  let best: QuoteRange | null = null;
-  let nearest = Infinity;
-  let score = -1;
-  let remaining = 1000;
-  let tied = false;
-  const complete = scanMatches(info.text, q.exact, failureTable(q.exact), (at, end) => {
-    if (--remaining < 0 || budget.candidates === 0) return false;
-    budget.candidates--;
-    const delta = Math.abs(lineOfOffset(info, at) - line);
-    const context = scoreOf(info.text, at, end, q);
-    if (delta < nearest || (delta === nearest && context > score)) {
-      nearest = delta;
-      score = context;
-      best = { from: at, to: end };
-      tied = false;
-    } else if (delta === nearest && score === context) tied = true;
-    return true;
-  }, from, to);
-  return complete && !tied ? best : null;
+function withSource(match: QuoteMatch | null, runs: readonly QuoteRun[] | undefined): QuoteMatch | null {
+  if (!match || !runs?.length) return match;
+  const run = runs[firstAtLeast(runs, match.from + 1, (r) => r.pos) - 1];
+  if (run && match.to <= run.pos + run.length) {
+    match.source = { from: run.from + match.from - run.pos, to: run.from + match.to - run.pos };
+  }
+  return match;
 }
 
 /**
@@ -370,26 +379,21 @@ export function locateQuoteMatch(doc: PmNode, map: SourceMap, line: number, q: A
     const lead = nodes.get(start);
     const rowLike = lead?.type.name === 'table_row' || lead?.type.name === 'table_header_row';
     let ptr = block?.from ?? 0;
-    // A failed alignment may have read to the end. Bound all alignment attempts in that block together.
-    let sourceWork = block ? block.to - block.from : 0;
     for (let i = firstAtLeast(blocks, start, (b) => b.pos); i < blocks.length && blocks[i].pos < end; i++) {
       const entry = blocks[i];
       const { pos, node } = entry;
       if (!charge(Math.max(1, node.content.size))) return false;
       const text = entry.text ??= node.textBetween(0, node.content.size, undefined, leafText);
       const codeOffset = block && node.type.spec.code ? codeLineOffset(block, node) : -1;
-      let aligned: ReturnType<typeof alignToSource> = null;
-      if (block && !rowLike && sourceWork > 0) {
-        if (codeOffset === 1) ptr = info.lineStarts[block.startLine] ?? ptr;
-        if (!charge(sourceWork)) return false;
-        aligned = alignToSource(info.text, ptr, block.to, text);
-        sourceWork = aligned ? block.to - aligned.next : 0;
-        if (aligned) ptr = aligned.next;
-      }
+      const aligned = block && !rowLike && ptr < block.to
+        ? alignToSource(info.text, codeOffset === 1 ? info.lineStarts[block.startLine] ?? ptr : ptr, block.to, text, budget)
+        : null;
+      if (aligned === false) return false;
+      if (aligned) ptr = aligned.next;
       let codeLine = 0;
       const starts = codeOffset >= 0 ? codeLineStarts(node) : [];
       if (!scanMatches(text, q.exact, table, (at, matchEnd) => {
-        if (--remaining < 0 || (budget && budget.candidates === 0)) return false;
+        if (budget && budget.candidates === 0) return false;
         if (budget) budget.candidates--;
         let delta = 0;
         if (block) {
@@ -403,14 +407,15 @@ export function locateQuoteMatch(doc: PmNode, map: SourceMap, line: number, q: A
           }
           delta = Math.abs(Math.min(foundLine, block.endLine) - line);
         }
-        if (delta > QUOTE_WINDOW || delta > distance) return true;
+        if (delta > QUOTE_WINDOW) return true;
+        if (--remaining < 0) return false;
+        if (delta > distance) return true;
         const context = scoreOf(text, at, matchEnd, q);
         if (delta < distance || context > score) {
           distance = delta;
           score = context;
           tied = false;
           best = { from: pos + 1 + at, to: pos + 1 + matchEnd };
-          if (aligned) best.source = { from: aligned.offsets[at], to: aligned.offsets[matchEnd - 1] + 1 };
         } else if (context === score) tied = true;
         return true;
       })) return false;
@@ -428,5 +433,5 @@ export function locateQuoteMatch(doc: PmNode, map: SourceMap, line: number, q: A
       if (!scan(b.pmPos, b.pmPos + b.pmSize, b)) return null;
     }
   }
-  return tied ? null : best;
+  return tied ? null : withSource(best, map.quoteRuns);
 }
