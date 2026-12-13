@@ -233,8 +233,12 @@ describe('R126: the Source view draws a bounded number of syntax tokens', () => 
   test('the count is per window of lines, not per file: the same tokens spread over many lines keep their syntax', () => {
     const perLine = (links: number, lines: number) => ('- ' + '[](b)'.repeat(links) + '\n').repeat(lines);
     const tokens = (text: string) => sourceTokenWindow(sourceInput(text));
-    // 20 links a line is already dense; 3,000 such lines hold far more tokens than the cap, but no window does
-    const spread = perLine(20, 3000);
+    // 20 links a line is already dense; 600 such lines hold more tokens than the cap, but no window does. Kept to 600
+    // lines because sourceAnswer also holds the whole syntax tree to the 150 ms budget (R105): 3,000 lines took 50-100 ms
+    // here and ran past the budget on CI's slower runner, which is that guard working, not this one failing.
+    const lines = 600;
+    const spread = perLine(20, lines);
+    expect(tokens(perLine(20, 1)) * lines).toBeGreaterThan(SOURCE_WINDOW_TOKENS);
     expect(tokens(spread)).toBeLessThanOrEqual(SOURCE_WINDOW_TOKENS);
     expect(sourceAnswer(spread).syntax).toBe(true);
     // one link more per line than the cap admits over a full window: plain
