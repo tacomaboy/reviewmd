@@ -182,13 +182,11 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
       return button ? [[el.dataset.reviewCard!, button] as const] : [];
     }));
     const deleted = deletionFocus.current;
+    deletionFocus.current = null;
     if (deleted) {
       const header = buttons.current.get(deleted.id);
       const focused = document.activeElement;
-      if (focused !== deleted.header && focused !== document.body) {
-        deletionFocus.current = null;
-      } else if (header !== deleted.header) {
-        deletionFocus.current = null;
+      if ((focused === deleted.header || focused === document.body) && header !== deleted.header) {
         const next = header ?? buttons.current.get(deleted.following.find((id) => buttons.current.has(id)) ?? '');
         (next ?? content.current)?.focus();
       }

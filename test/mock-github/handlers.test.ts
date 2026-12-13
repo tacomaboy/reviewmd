@@ -106,7 +106,7 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect(await call('updateDraft', { commentId: draft.data.commentId, body: 'Edited' })).toMatchObject({ ok: true });
     expect(await call('resolveThread', { threadId: 'PRRT_line' })).toMatchObject({ ok: true, data: { isResolved: true } });
     expect(await call('unresolveThread', { threadId: 'PRRT_line' })).toMatchObject({ ok: true, data: { isResolved: false } });
-    expect(await call('replyToThread', { threadId: 'PRRT_line', body: 'Reply' })).toMatchObject({ ok: true });
+    expect(await call('replyToThread', { threadId: 'PRRT_line', body: 'Reply', expectedPending: true })).toMatchObject({ ok: true, data: { state: 'PENDING' } });
     expect(await call('submitReview', { reviewId: created.data.reviewId, event: 'COMMENT', body: '', expectedHeadOid: HEAD_OID })).toMatchObject({ ok: true });
     mock.reset();
     const { commentId } = draft.data;

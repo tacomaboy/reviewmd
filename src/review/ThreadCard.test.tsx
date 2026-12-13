@@ -269,6 +269,9 @@ function commentActions(hasPending: boolean, rejectFirst = false) {
       return { ok: true, data } as OpResult<N>;
     }
     if (rejectFirst && ++writes === 1) return { ok: false, error: { code: 'upstream', message: 'GitHub is unavailable.' } };
+    if (request.op === 'replyToThread' && (request as OpRequest<'replyToThread'>).vars.expectedPending !== pending) {
+      return { ok: false, error: { code: 'conflict', message: 'GitHub could not apply that change.' } };
+    }
     const data = request.op === 'replyToThread' ? { commentId: 'reply', state: pending ? 'PENDING' : 'SUBMITTED' } : {};
     return { ok: true, data } as OpResult<N>;
   } };
@@ -308,8 +311,8 @@ test.each([true, false])('Reply uses the pending-review hint (%s), keeps text on
   expect(field().value).toBe('A reply');
   expect(refreshThreads).not.toHaveBeenCalled();
   await clickAction('Reply', composer());
-  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview', 'replyToThread', 'getPendingReview', 'replyToThread']);
-  expect(calls.filter(({ op }) => op === 'replyToThread')).toEqual(Array.from({ length: 2 }, () => ({ op: 'replyToThread', pr: actions.pr, vars: { threadId: 'first', body: 'A reply' } })));
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'replyToThread', 'replyToThread']);
+  expect(calls.slice(1)).toEqual(Array.from({ length: 2 }, () => ({ op: 'replyToThread', pr: actions.pr, vars: { threadId: 'first', body: 'A reply', expectedPending: hasPending } })));
   expect(refreshThreads).toHaveBeenCalledOnce();
   expect(composer()).toBeNull();
   expect(document.activeElement).toBe(opener);
@@ -329,13 +332,15 @@ test.each([
   enter('A reply');
   setPending(!wasPending);
   await clickAction('Reply', composer());
-  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview']);
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'replyToThread', 'getPendingReview']);
+  expect(calls[1].vars).toEqual({ threadId: 'first', body: 'A reply', expectedPending: wasPending });
   expect(composer().textContent).toContain(newHint);
   expect(composer().textContent).toContain(message);
   expect(field().value).toBe('A reply');
   expect(refreshThreads).not.toHaveBeenCalled();
   await clickAction('Reply', composer());
-  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview', 'getPendingReview', 'replyToThread']);
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'replyToThread', 'getPendingReview', 'replyToThread']);
+  expect(calls[3].vars).toEqual({ threadId: 'first', body: 'A reply', expectedPending: !wasPending });
   expect(refreshThreads).toHaveBeenCalledOnce();
 });
 
@@ -431,10 +436,31 @@ test.each([true, false])('deleting the last comment focuses the next card or doc
   expect(document.activeElement).toBe(host.querySelector(hasNext ? '[data-review-card="second"] .rmd-thread-header' : '.rmd-review-document'));
 });
 
+test('a refresh that keeps the deleted draft’s card consumes the pending focus change', async () => {
+  const { actions } = commentActions(true);
+  const first = placement('first', [comment(0), comment(1, { state: 'PENDING' })]);
+  const second = placement('second', [comment(2)]);
+  const render = (placements: Placement[]) => act(() => root.render(<Review placements={placements} actions={actions}>Document</Review>));
+  render([first, second]);
+  act(() => intersect(host.querySelector('[data-review-card="first"]')!, true));
+  await clickAction('Delete');
+  await clickAction('Delete', actionButton('Keep')!.parentElement!);
+  const header = host.querySelector('[data-review-card="first"] .rmd-thread-header');
+  expect(document.activeElement).toBe(header);
+  render([placement('first', [comment(0)]), second]);
+  expect(document.activeElement).toBe(header);
+  render([second]);
+  expect(document.activeElement).toBe(document.body);
+});
+
 test.each(['Edit', 'Delete'])('%s reports a submitted draft and refreshes the card', async (action) => {
   const { actions, refreshThreads } = commentActions(true);
   const gateway: Gateway = { async call() { return { ok: false, error: { code: 'conflict', message: 'GitHub could not apply that change.' } }; } };
-  showActions(placement('first', [comment(0, { state: 'PENDING' })]), { ...actions, gateway });
+  const draft = encodeAnchorComment('Original words', meta, { visibleQuote: true });
+  const pending = placement('first', [comment(0, { body: draft, state: 'PENDING' })]);
+  pending.thread.subjectType = 'FILE';
+  showActions(pending, { ...actions, gateway });
+  const header = host.querySelector('.rmd-thread-header');
   await clickAction(action);
   if (action === 'Edit') {
     enter('Edited words');
@@ -442,10 +468,25 @@ test.each(['Edit', 'Delete'])('%s reports a submitted draft and refreshes the ca
   } else {
     await clickAction('Delete', actionButton('Keep')!.parentElement!);
   }
+  expect(composer()).toBeNull();
+  expect(host.textContent).not.toContain('Delete this draft?');
+  const unsaved = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your unsaved edit"]');
+  expect(document.activeElement).toBe(action === 'Edit' ? unsaved : header);
   expect(refreshThreads).toHaveBeenCalledOnce();
   showActions(placement('first', [comment(0, { state: 'SUBMITTED' })]), { ...actions, gateway });
   expect(host.querySelector('[role="alert"]')?.textContent).toBe('This comment was already sent with a review.');
   expect(actionButton(action)).toBeUndefined();
+  expect(document.activeElement).toBe(action === 'Edit' ? unsaved : header);
+  if (action === 'Edit') {
+    expect(unsaved).toBe(field());
+    expect(unsaved?.readOnly).toBe(true);
+    expect(unsaved?.value).toBe('Edited words');
+    await clickAction('Dismiss');
+    expect(host.querySelector('textarea, [role="alert"]')).toBeNull();
+    expect(document.activeElement).toBe(header);
+  } else {
+    expect(unsaved).toBeNull();
+  }
 });
 
 test('permissions hide Reply independently from pending Edit and Delete', () => {

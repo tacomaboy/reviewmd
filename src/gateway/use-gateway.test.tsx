@@ -147,7 +147,7 @@ describe('useGateway (slow-down banner)', () => {
     expect(state.phase).toBe('ready');
     let write: Promise<unknown> = Promise.resolve();
     await act(async () => {
-      write = state.gateway!.call({ op: 'replyToThread', pr: pr(1), vars: { threadId: 'T', body: 'b' } });
+      write = state.gateway!.call({ op: 'replyToThread', pr: pr(1), vars: { threadId: 'T', body: 'b', expectedPending: false } });
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(state.slowDownUntil).not.toBeNull();

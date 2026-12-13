@@ -225,6 +225,48 @@ function quoteRunAt(runs: readonly QuoteRun[], pos: number): QuoteRun | undefine
   return run && pos < run.pos + run.length ? run : undefined;
 }
 
+/** Move structural endpoints inward to textblock content, searching only inside the selection. */
+export function trimRenderedSelection(doc: PmNode, from: number, to: number) {
+  if (from >= to) return null;
+
+  function edge(pos: number, limit: number, dir: 1 | -1): number | null {
+    const resolved = doc.resolve(pos);
+    const { parent, parentOffset } = resolved;
+    if (parent.isTextblock && (dir === 1 ? parentOffset < parent.content.size : parentOffset > 0)) return pos;
+
+    const inside = (at: number) => (limit - at) * dir > 0;
+    function search(node: PmNode, index: number, at: number): number | null {
+      for (; index >= 0 && index < node.childCount && inside(at); index += dir) {
+        const child = node.child(index);
+        const content = at + dir;
+        if (inside(content) && child.content.size > 0) {
+          if (child.isTextblock) return content;
+          const found = search(child, dir === 1 ? 0 : child.childCount - 1, content);
+          if (found !== null) return found;
+        }
+        at += child.nodeSize * dir;
+      }
+      return null;
+    }
+
+    // Climb out of the starting block, then descend into the first textblock in the chosen direction.
+    const firstDepth = parent.isTextblock ? resolved.depth - 1 : resolved.depth;
+    for (let depth = firstDepth; depth >= 0; depth--) {
+      const index = dir === 1 ? resolved.indexAfter(depth) : resolved.index(depth) - 1;
+      const at = dir === 1 ? resolved.after(depth + 1) : resolved.before(depth + 1);
+      if (!inside(at)) break;
+      const found = search(resolved.node(depth), index, at);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+
+  const start = edge(from, to, 1);
+  if (start === null) return null;
+  const end = edge(to, start, -1);
+  return end === null ? null : { from: start, to: end };
+}
+
 /** Lines for the first and last selected characters, using the holding blocks at unmapped endpoints. */
 export function renderedSelectionLines(map: SourceMap, from: number, to: number) {
   if (map.coarse || from >= to) return null;

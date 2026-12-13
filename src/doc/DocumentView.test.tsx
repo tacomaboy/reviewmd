@@ -57,6 +57,7 @@ describe('document commenting', () => {
   };
 
   async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean; forceFile?: boolean;
+    forceFileOnAdd?: boolean;
     createEditor?: typeof createReviewEditor } = {}) {
     const writes: OpRequest<'addDraftThread'>['vars'][] = [];
     const responses = [...(options.responses ?? [])];
@@ -71,7 +72,8 @@ describe('document commenting', () => {
     } };
     const commenting: DocumentViewProps['commenting'] = options.canComment === false ? undefined : {
       blobSha, patch: options.patch === undefined ? patch : options.patch, hasPending: false,
-      participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false, add: (write) => write('review', options.forceFile ?? false),
+      participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false,
+      add: (write) => write('review', options.forceFileOnAdd ?? options.forceFile ?? false),
     };
     const deps = { guard: guarded, createEditor: options.createEditor };
     await show(gateway, deps, { commenting });
@@ -180,6 +182,24 @@ describe('document commenting', () => {
     expect(button('Post as a file comment')).toBeUndefined();
   });
 
+  test('discovering an earlier pending review on Add asks for confirmation before sending', async () => {
+    const { writes, refreshThreads } = await open('one\n\ntwo', { forceFileOnAdd: true });
+    const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    const note = 'Your pending review started on an earlier version of this pull request, so this comment is added as a file comment.';
+    await select(two, 1, two, 3);
+    await click('Comment');
+    expect(host.querySelector('form')?.textContent).not.toContain(note);
+    await post('A file comment');
+    expect(writes).toHaveLength(0);
+    expect(refreshThreads).not.toHaveBeenCalled();
+    expect(field()?.value).toBe('A file comment');
+    expect(host.querySelector('form')?.textContent).toContain(note);
+    expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe('Press Add to review again to add it as a file comment.');
+    await click('Add to review');
+    expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> wo\n\nA file comment/) }]);
+    expect(refreshThreads).toHaveBeenCalledOnce();
+  });
+
   test('a rendered selection across blocks outside the patch becomes a FILE draft with the visible quote', async () => {
     const { writes, refreshThreads } = await open('Intro **pick**\n\nLast line', { patch: null });
     const start = host.querySelector('.ProseMirror strong')!.firstChild!;
@@ -261,11 +281,14 @@ describe('document commenting', () => {
     });
   }
 
-  test('the Source caret offers the whole line at the next tab stop and c opens it', async () => {
+  test('the focused Source caret offers Tab and c even when document.hasFocus is false', async ({ onTestFinished }) => {
     const { writes } = await open(`first\r\n${'a'.repeat(999)}😀z`);
     await click('Source');
     const content = sourceContent();
+    const documentFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    onTestFinished(() => { documentFocus.mockRestore(); });
     await focusSource(content, () => {
+      expect(sourceView(content).root.activeElement).toBe(content);
       const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, composed: true, cancelable: true });
       content.dispatchEvent(tab);
       expect(tab.defaultPrevented).toBe(false);
@@ -325,6 +348,28 @@ describe('document commenting', () => {
       expect(field()).toBeNull();
       await sourceKey(content, 'End');
     }
+    expect(writes).toHaveLength(0);
+  });
+
+  test.each(['one\nlast\r', 'one\r\nlast\r\n', 'one\nlast\n'])('Source offers no comment past the last line break in %j', async (text) => {
+    const { writes } = await open(text);
+    await click('Source');
+    const content = sourceContent();
+    const cm = sourceView(content);
+    const end = cm.state.doc.length;
+    const gutter = (content.getRootNode() as ShadowRoot).querySelector('.cm-earmark-gutter')!;
+    const gutterRow = cm.lineBlockAt(end);
+    expect(gutterRow.from).toBe(end);
+    const lineAtHeight = vi.spyOn(cm, 'lineBlockAtHeight').mockReturnValueOnce(gutterRow);
+    await act(async () => { gutter.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true })); });
+    lineAtHeight.mockRestore();
+    expect(field()).toBeNull();
+    await focusSource(content, () => cm.dispatch({ selection: { anchor: cm.state.doc.line(2).from } }));
+    expect(button('Comment on line 2')).toBeDefined();
+    await act(async () => { cm.dispatch({ selection: { anchor: end } }); await frame(); });
+    expect(host.querySelector('.rmd-comment-choice')).toBeNull();
+    await sourceKey(content, 'c');
+    expect(field()).toBeNull();
     expect(writes).toHaveLength(0);
   });
 

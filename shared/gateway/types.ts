@@ -26,7 +26,7 @@ export interface OpVars {
     reviewId: string; path: string; body: string; subjectType: 'LINE' | 'FILE';
     line?: number; startLine?: number; // side/startSide are always RIGHT
   };
-  replyToThread: { threadId: string; body: string };
+  replyToThread: { threadId: string; body: string; expectedPending: boolean };
   updateDraft: { commentId: string; body: string };
   deleteDraft: { commentId: string };
   submitReview: {

@@ -5,7 +5,7 @@ import { withWriteQueue } from './write-queue';
 type Fake = { call(r: OpRequest): Promise<OpResult> };
 const queue = (fake: Fake, o: Parameters<typeof withWriteQueue>[1]) => withWriteQueue(fake as Gateway, o);
 const PR = { owner: 'a', repo: 'b', number: 1 };
-const write = (n: number): OpRequest => ({ op: 'replyToThread', pr: PR, vars: { threadId: `T${n}`, body: `body ${n}` } });
+const write = (n: number): OpRequest => ({ op: 'replyToThread', pr: PR, vars: { threadId: `T${n}`, body: `body ${n}`, expectedPending: false } });
 const read: OpRequest = { op: 'getViewer', pr: PR, vars: {} };
 const rl = (retryAfterSec?: number): OpResult => ({ ok: false, error: { code: 'rate_limited', message: 'slow', ...(retryAfterSec === undefined ? {} : { retryAfterSec }) } as GatewayError });
 const good: OpResult = { ok: true, data: { commentId: 'C', state: 'PENDING' } } as OpResult;

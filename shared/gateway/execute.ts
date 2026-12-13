@@ -231,6 +231,14 @@ export function createExecutor(o: ExecutorOptions): Executor {
     }
   }
 
+  async function checkReplyTiming(pr: PrRef, token: string, expectedPending: boolean): Promise<void> {
+    const req: OpRequest<'getPendingReview'> = { op: 'getPendingReview', pr, vars: {} };
+    const res = await send(prepare(req, null, token), false);
+    const pending = decode('getPendingReview', res, { pr });
+    if (!pending.ok) throw new GatewayFailure(pending.error);
+    if ((pending.data !== null) !== expectedPending) fail('conflict');
+  }
+
   function remember(req: OpRequest, token: string, data: unknown): void {
     const k = o.knownIds;
     if (!k || !inScope(req.pr, token)) return;
@@ -307,8 +315,10 @@ export function createExecutor(o: ExecutorOptions): Executor {
       return { ok: true, data: { ...(r.data as OpData['getWriteAccess']), appInstalled: inst } };
     };
     const spec = CATALOG[req.op];
-    // Check a draft after any queued writes, since a queued submission may have published it.
-    const check = spec.own?.liveDraft ? () => checkOwnership(req, token) : undefined;
+    // A preceding write can publish a draft or change whether a reply joins a pending review.
+    const check = req.op === 'replyToThread'
+      ? () => checkReplyTiming(req.pr, token, (req.vars as OpVars['replyToThread']).expectedPending)
+      : spec.own?.liveDraft ? () => checkOwnership(req, token) : undefined;
     const result = spec.write ? await o.limiter.run(exchange, check) : await exchange();
     if (result.ok) remember(req, token, result.data);
     return result;

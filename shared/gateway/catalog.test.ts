@@ -112,7 +112,14 @@ const TABLE: Record<OpName, { good: unknown[]; bad: unknown[] }> = {
       { reviewId: 'PRR_kwDOA', path: 'a.md', body: 'hi', subjectType: 'FILE', side: 'LEFT' },
     ],
   },
-  replyToThread: { good: [{ threadId: ID, body: 'x' }], bad: [{ threadId: ID }, { threadId: ID, body: '' }, { threadId: '', body: 'x' }, { threadId: ID, body: 'x', y: 1 }] },
+  replyToThread: {
+    good: [{ threadId: ID, body: 'x', expectedPending: true }, { threadId: ID, body: 'x', expectedPending: false }],
+    bad: [
+      { threadId: ID, body: 'x' }, { threadId: ID, body: 'x', expectedPending: 'false' },
+      { threadId: ID, expectedPending: true }, { threadId: ID, body: '', expectedPending: false },
+      { threadId: '', body: 'x', expectedPending: true }, { threadId: ID, body: 'x', expectedPending: true, y: 1 },
+    ],
+  },
   updateDraft: { good: [{ commentId: 'PRRC_kwDOA', body: 'x' }], bad: [{ commentId: 'PRRC_kwDOA' }, { commentId: 'PRRC_kwDOA', body: 'a'.repeat(65_537) }] },
   deleteDraft: { good: [{ commentId: 'PRRC_kwDOA' }], bad: [{}, { commentId: 'a'.repeat(300) }, { commentId: 'PRRC_kwDOA', x: 1 }] },
   submitReview: {

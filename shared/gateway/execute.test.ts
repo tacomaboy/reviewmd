@@ -26,7 +26,9 @@ function json(data: unknown, init: ResponseInit = {}): Response {
 const gql = (data: unknown, errors?: unknown[], init?: ResponseInit) => json(errors ? { data, errors } : { data }, init);
 
 /** Records every upstream call and routes by persisted query name (e.g. 'RMD_getViewer') or 'METHOD /path'. */
-function stub(routes: Record<string, (c: Call) => Response>) {
+type Routes = Record<string, (c: Call) => Response | Promise<Response>>;
+
+function stub(routes: Routes) {
   const calls: Call[] = [];
   const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -66,7 +68,7 @@ function pullRequestData(over: Record<string, unknown> = {}) {
 
 const PR_ROUTE = { RMD_getPullRequest: () => gql(pullRequestData()) };
 
-function executor(routes: Record<string, (c: Call) => Response>, opts: Record<string, unknown> = {}) {
+function executor(routes: Routes, opts: Record<string, unknown> = {}) {
   const s = stub(routes);
   const x = createExecutor({
     fetch: s.fetch,
@@ -87,6 +89,11 @@ const err = (r: OpResult): GatewayError => { if (r.ok) throw new Error('expected
 
 function nodeData(typename: string, extra: Record<string, unknown> = {}, prId = 'PR_node1') {
   return { repository: { pullRequest: { id: 'PR_node1' } }, node: { __typename: typename, pullRequest: { id: prId }, ...extra } };
+}
+
+function pendingReview(pending: boolean) {
+  const nodes = pending ? [{ id: 'PRR_1', viewerDidAuthor: true, commit: { oid: HEAD }, comments: { totalCount: 0 } }] : [];
+  return gql({ repository: { pullRequest: { reviews: { nodes } } } });
 }
 
 describe('request shape', () => {
@@ -318,14 +325,83 @@ describe('ownership (Own) checks', () => {
     expect(calls.at(-1)!.variables).toEqual({ threadId: 'PRRT_1' });
   });
 
-  test('replyToThread: foreign thread → forbidden; owned thread → reply decoded', async () => {
-    const foreign = executor({ RMD_node: () => gql(nodeData('PullRequestReviewThread', {}, 'PR_other')) });
-    expect(err(await foreign.x.call(R('replyToThread', { threadId: 'PRRT_f', body: 'x' }))).code).toBe('forbidden');
-    const ok = executor({
+  test('replyToThread forbids a foreign thread before reading the pending review', async () => {
+    const { x, calls } = executor({ RMD_node: () => gql(nodeData('PullRequestReviewThread', {}, 'PR_other')) });
+    expect(err(await x.call(R('replyToThread', { threadId: 'PRRT_f', body: 'x', expectedPending: false }))).code).toBe('forbidden');
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node]);
+  });
+
+  test.each([true, false])('replyToThread sends when the pending review matches (%s)', async (expectedPending) => {
+    const state = expectedPending ? 'PENDING' : 'SUBMITTED';
+    const { x, calls } = executor({
       RMD_node: () => gql(nodeData('PullRequestReviewThread')),
-      RMD_replyToThread: () => gql({ addPullRequestReviewThreadReply: { comment: { id: 'PRRC_9', state: 'SUBMITTED' } } }),
+      RMD_getPendingReview: () => pendingReview(expectedPending),
+      RMD_replyToThread: () => gql({ addPullRequestReviewThreadReply: { comment: { id: 'PRRC_9', state } } }),
     });
-    expect(await ok.x.call(R('replyToThread', { threadId: 'PRRT_1', body: 'x' }))).toEqual({ ok: true, data: { commentId: 'PRRC_9', state: 'SUBMITTED' } });
+    expect(await x.call(R('replyToThread', { threadId: 'PRRT_1', body: 'x', expectedPending }))).toEqual({ ok: true, data: { commentId: 'PRRC_9', state } });
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_getPendingReview, Q.RMD_replyToThread]);
+    expect(calls[2].variables).toEqual({ threadId: 'PRRT_1', body: 'x' });
+  });
+
+  test.each([true, false])('replyToThread refuses a mismatch before sending (expected %s)', async (expectedPending) => {
+    const { x, calls } = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+      RMD_getPendingReview: () => pendingReview(!expectedPending),
+    });
+    expect(await x.call(R('replyToThread', { threadId: 'PRRT_1', body: 'x', expectedPending }))).toEqual({ ok: false, error: gwError('conflict') });
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_getPendingReview]);
+  });
+
+  test('a queued reply checks timing after a preceding submission finishes', async () => {
+    let pending = true;
+    let started!: () => void;
+    let finish!: () => void;
+    let checked!: () => void;
+    const submitting = new Promise<void>((resolve) => { started = resolve; });
+    const submit = new Promise<void>((resolve) => { finish = resolve; });
+    const checkingThread = new Promise<void>((resolve) => { checked = resolve; });
+    const { x, calls } = executor({
+      ...PR_ROUTE,
+      RMD_node: (c) => {
+        if (c.variables?.id === 'PRR_1') return gql(nodeData('PullRequestReview', { viewerDidAuthor: true, state: 'PENDING' }));
+        checked();
+        return gql(nodeData('PullRequestReviewThread'));
+      },
+      RMD_submitReview: async () => {
+        started();
+        await submit;
+        pending = false;
+        return gql({ submitPullRequestReview: { pullRequestReview: { state: 'COMMENTED' } } });
+      },
+      RMD_getPendingReview: () => pendingReview(pending),
+    });
+    const earlier = x.call(R('submitReview', { reviewId: 'PRR_1', event: 'COMMENT', body: '', expectedHeadOid: HEAD }));
+    await submitting;
+    const reply = x.call(R('replyToThread', { threadId: 'PRRT_1', body: 'x', expectedPending: true }));
+    await checkingThread;
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(calls.map((c) => c.query)).not.toContain(Q.RMD_getPendingReview);
+    } finally {
+      finish();
+    }
+    expect((await earlier).ok).toBe(true);
+    expect(err(await reply).code).toBe('conflict');
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_getPullRequest, Q.RMD_node, Q.RMD_submitReview, Q.RMD_node, Q.RMD_getPendingReview]);
+  });
+
+  test('a retried reply rechecks timing after a rate limit', async () => {
+    let pending = false;
+    const { x, calls } = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+      RMD_getPendingReview: () => pendingReview(pending),
+      RMD_replyToThread: () => json({}, { status: 429, headers: { 'retry-after': '1' } }),
+    });
+    const request = R('replyToThread', { threadId: 'PRRT_1', body: 'x', expectedPending: false });
+    expect(err(await x.call(request)).code).toBe('rate_limited');
+    pending = true;
+    expect(err(await x.call(request)).code).toBe('conflict');
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_getPendingReview, Q.RMD_replyToThread, Q.RMD_node, Q.RMD_getPendingReview]);
   });
 
   test('discardReview / addDraftThread: foreign or someone else’s review → forbidden', async () => {

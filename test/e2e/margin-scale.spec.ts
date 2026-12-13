@@ -99,7 +99,38 @@ for (const [name, text, lineOf] of cases) {
     THREADS, { polling: 100, timeout: 120_000 });
     const source = await readStalls(page);
 
-    for (const [mode, stats] of [['Rendered', rendered], ['Source', source]] as const) {
+    // R172: the first Comment press in Rendered builds the whole-document quote index once. Measure it at this scale.
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll<HTMLButtonElement>('.doc-toolbar button')).find((b) => b.textContent === 'Rendered')!.click();
+    });
+    await page.waitForFunction(() => document.querySelectorAll('[data-role="doc-body"] .ProseMirror .rmd-earmark').length > 0,
+      undefined, { polling: 100, timeout: 120_000 });
+    await page.evaluate(() => {
+      const body = document.querySelector('[data-role="doc-body"] .ProseMirror')!;
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      let last: Text | null = null;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.textContent?.trim() && !node.parentElement?.closest('.rmd-earmark')) last = node as Text;
+      }
+      if (!last) throw new Error('No text to select in the rendered document');
+      document.getSelection()!.setBaseAndExtent(last, 0, last, Math.min(10, last.length));
+    });
+    await page.waitForFunction(() => document.querySelector('.rmd-comment-choice') !== null, undefined, { polling: 100, timeout: 30_000 });
+    const label = await page.evaluate(() => {
+      const button = document.querySelector<HTMLButtonElement>('.rmd-comment-choice')!;
+      const stats = (window as unknown as ScaleWindow).marginStalls;
+      stats.task = stats.frame = stats.gap = 0;
+      stats.start = stats.beat = performance.now();
+      button.click();
+      return button.textContent;
+    });
+    if (label === 'Comment') {
+      await page.waitForFunction(() => document.querySelector('.rmd-comment-panel textarea') !== null, undefined, { polling: 100, timeout: 120_000 });
+    }
+    const press = await readStalls(page);
+    if (label === 'Comment') await page.keyboard.press('Escape');
+
+    for (const [mode, stats] of [['Rendered', rendered], ['Source', source], [`first Comment press ("${label}")`, press]] as const) {
       console.log(`R153 ${name}, ${mode} main-thread ms ${JSON.stringify(stats)}`);
       expect(Math.max(stats.task, stats.frame, stats.gap), `${name}, ${mode}`).toBeLessThan(1500);
     }

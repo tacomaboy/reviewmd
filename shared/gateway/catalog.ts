@@ -8,6 +8,7 @@ type Field =
   | { k: 'str'; min: number; max: number; re?: RegExp }
   | { k: 'path' }
   | { k: 'int'; min: number; max: number; opt?: true }
+  | { k: 'bool' }
   | { k: 'enum'; values: readonly string[] }
   | { k: 'cursor' };
 
@@ -60,7 +61,10 @@ export const CATALOG: Record<OpName, OpSpec> = {
       line: { k: 'int', min: 1, max: 1_000_000, opt: true }, startLine: { k: 'int', min: 1, max: 1_000_000, opt: true },
     },
   }),
-  replyToThread: op({ write: true, own: { field: 'threadId', kind: 'thread', mine: false }, fields: { threadId: nodeId, body: body(1) } }),
+  replyToThread: op({
+    write: true, own: { field: 'threadId', kind: 'thread', mine: false },
+    fields: { threadId: nodeId, body: body(1), expectedPending: { k: 'bool' } },
+  }),
   updateDraft: op({ write: true, own: { field: 'commentId', kind: 'comment', mine: true, liveDraft: true }, fields: { commentId: nodeId, body: body(1) } }),
   deleteDraft: op({ write: true, own: { field: 'commentId', kind: 'comment', mine: true, liveDraft: true }, fields: { commentId: nodeId } }),
   submitReview: op({
@@ -99,6 +103,8 @@ function checkField(f: Field, v: unknown): { ok: true; value: unknown } | { ok: 
       return typeof v === 'string' && isSafePath(v) ? { ok: true, value: v } : { ok: false };
     case 'int':
       return typeof v === 'number' && Number.isSafeInteger(v) && v >= f.min && v <= f.max ? { ok: true, value: v } : { ok: false };
+    case 'bool':
+      return typeof v === 'boolean' ? { ok: true, value: v } : { ok: false };
     case 'enum':
       return typeof v === 'string' && f.values.includes(v) ? { ok: true, value: v } : { ok: false };
     case 'cursor':

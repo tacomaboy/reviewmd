@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Comment, Gateway, PrRef } from '../../shared/gateway/types';
 import { encodeAnchorComment, parseReviewMdMeta } from '../../shared/metadata';
 import { EXTERNAL_REL } from '../doc/links';
@@ -43,11 +43,11 @@ export type CommentActions = {
 const COMMENT_LIMIT = 65_536;
 const DRAFT_SENT_MESSAGE = 'This comment was already sent with a review.';
 
-function DraftControls({ comment, thread, actions, setConflict, focusHeader, onDeleted }: {
+function DraftControls({ comment, thread, actions, setConflict, keepEdit, focusHeader, onDeleted }: {
   comment: ReviewComment; thread: Placement['thread']; actions: CommentActions; setConflict(conflict: boolean): void;
-  focusHeader(): void; onDeleted(): void;
+  keepEdit(text: string): void; focusHeader(): void; onDeleted(): void;
 }) {
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<symbol | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +73,9 @@ function DraftControls({ comment, thread, actions, setConflict, focusHeader, onD
         onDeleted();
         actions.refreshThreads();
       } else if (result.error.code === 'conflict') {
+        setConfirming(false);
         setConflict(true);
+        focusHeader();
         actions.refreshThreads();
       } else {
         setError(result.error.message);
@@ -100,22 +102,23 @@ function DraftControls({ comment, thread, actions, setConflict, focusHeader, onD
         const result = await actions.gateway.call({ op: 'updateDraft', pr: actions.pr, vars: { commentId: comment.id, body: encode(text) } });
         if (!result.ok) {
           if (result.error.code !== 'conflict') return { ok: false, message: result.error.message };
-          setConflict(true);
+          setEditing((current) => current === editing ? null : current);
+          keepEdit(text);
           actions.refreshThreads();
           return { ok: false, message: '' };
         }
         actions.refreshThreads();
         return { ok: true };
-      }} onCancel={() => setEditing(false)} onDone={() => setEditing(false)} focusFallback={focusHeader} />;
+      }} onCancel={() => setEditing(null)} onDone={() => setEditing(null)} focusFallback={focusHeader} />;
   }
 
   return <div className="rmd-draft-actions">
-    {!comment.bodyOmitted && <button type="button" aria-expanded={editing} disabled={confirming} onClick={(event) => {
+    {!comment.bodyOmitted && <button type="button" aria-expanded={editing !== null} disabled={confirming} onClick={(event) => {
       event.currentTarget.focus();
       setConflict(false);
-      setEditing(true);
+      setEditing(Symbol());
     }}>Edit</button>}
-    <button type="button" aria-expanded={confirming} disabled={editing} ref={remove} onClick={() => {
+    <button type="button" aria-expanded={confirming} disabled={editing !== null} ref={remove} onClick={() => {
       setConflict(false);
       setError(null);
       setConfirming(true);
@@ -154,20 +157,20 @@ function ReplyComposer({ actions, threadId, close, focusHeader }: { actions: Com
       if (!opened?.active) return { ok: false, message: '' };
       opened.submitting = true;
       setChecked(hasPending);
+      const result = await gateway.call({ op: 'replyToThread', pr, vars: { threadId, body, expectedPending: hasPending } });
+      if (result.ok) {
+        actions.refreshThreads();
+        return { ok: true };
+      }
+      if (result.error.code !== 'conflict' || !opened.active) return { ok: false, message: result.error.message };
       const pending = await gateway.call({ op: 'getPendingReview', pr, vars: {} });
       if (!opened.active) return { ok: false, message: '' };
       if (!pending.ok) return { ok: false, message: pending.error.message };
       const pendingNow = pending.data !== null;
-      if (pendingNow !== hasPending) {
-        setChecked(pendingNow);
-        return { ok: false, message: pendingNow
-          ? 'This reply would now be sent with your review. Press Reply again to add it.'
-          : 'This reply would now post right away. Press Reply again to post it.' };
-      }
-      const result = await gateway.call({ op: 'replyToThread', pr, vars: { threadId, body } });
-      if (!result.ok) return { ok: false, message: result.error.message };
-      actions.refreshThreads();
-      return { ok: true };
+      setChecked(pendingNow);
+      return { ok: false, message: pendingNow
+        ? 'This reply would now be sent with your review. Press Reply again to add it.'
+        : 'This reply would now post right away. Press Reply again to post it.' };
     }} onCancel={() => {
       if (session.current) session.current.active = false;
       close();
@@ -213,6 +216,9 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
   const [expanded, setExpanded] = useState(false);
   const [replying, setReplying] = useState(false);
   const [draftConflict, setDraftConflict] = useState(false);
+  const [unsavedEdits, setUnsavedEdits] = useState<{ id: number; text: string }[]>([]);
+  const nextEdit = useRef(0);
+  const unsavedEdit = useRef<HTMLTextAreaElement>(null);
   const card = useRef<HTMLElement>(null);
   const header = useRef<HTMLButtonElement>(null);
   const schedule = useCallback((draw: () => void) => {
@@ -223,6 +229,7 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
     const el = card.current;
     if (el) return bodies?.observe(el, () => setReady(true));
   }, [bodies]);
+  useLayoutEffect(() => { unsavedEdit.current?.focus(); }, [unsavedEdits]);
   const focusHeader = () => header.current?.focus();
   const onDeleted = () => {
     if (header.current) {
@@ -231,7 +238,10 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
     }
   };
   const draft = (comment: ReviewComment) => actions && comment.state === 'PENDING' && <DraftControls comment={comment} thread={placement.thread}
-    actions={actions} setConflict={setDraftConflict} focusHeader={focusHeader} onDeleted={onDeleted} />;
+    actions={actions} setConflict={setDraftConflict} keepEdit={(text) => {
+      const edit = { id: nextEdit.current++, text };
+      setUnsavedEdits((edits) => [...edits, edit]);
+    }} focusHeader={focusHeader} onDeleted={onDeleted} />;
 
   return (
     <article ref={card} className="rmd-thread" data-review-card={id} onClick={(event) => {
@@ -257,7 +267,14 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
           {draft(reply)}
         </div>)}
       </> : <div className="rmd-comment-body">Loading comment…</div>)}
-      {draftConflict && <p role="alert">{DRAFT_SENT_MESSAGE}</p>}
+      {(draftConflict || unsavedEdits.length > 0) && <p role="alert">{DRAFT_SENT_MESSAGE}</p>}
+      {unsavedEdits.map(({ id, text }, index) => <div key={id} className="rmd-draft-actions">
+        <textarea ref={index === unsavedEdits.length - 1 ? unsavedEdit : undefined} aria-label="Your unsaved edit" readOnly value={text} />
+        <button type="button" onClick={() => {
+          setUnsavedEdits((edits) => edits.filter((edit) => edit.id !== id));
+          focusHeader();
+        }}>Dismiss</button>
+      </div>)}
       {ready && actions && placement.thread.viewerCanReply && <>
         <button type="button" className="rmd-thread-earlier" aria-expanded={replying} onClick={(event) => {
           event.currentTarget.focus();

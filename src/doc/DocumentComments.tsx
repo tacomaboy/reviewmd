@@ -11,7 +11,7 @@ import type { AddToPendingReview } from '../review/use-pending-review';
 import type { ReviewEditor } from './renderer/editor';
 import { lineOfOffset, type SourceInfo } from './source';
 import type { SourceEditor } from './SourceView';
-import { renderedQuoteReader, renderedSelectionLines } from './sourcemap';
+import { renderedQuoteReader, renderedSelectionLines, trimRenderedSelection } from './sourcemap';
 
 type Spot = { startLine: number; endLine: number; quote: AnchorQuote };
 type Point = { left: number; bottom: number };
@@ -22,6 +22,8 @@ export type CommentGutter = { click(pos: number, event: MouseEvent): boolean };
 
 const QUOTE_LIMIT = 1000;
 const SELECTION_LIMIT_MESSAGE = 'Select up to 1,000 characters to comment on, or comment on the line from the margin.';
+const FILE_NOTE = 'Your pending review started on an earlier version of this pull request, so this comment is added as a file comment.';
+const CONFIRM_FILE_MESSAGE = 'Press Add to review again to add it as a file comment.';
 const quoteReaders = new WeakMap<ReviewEditor, ReturnType<typeof renderedQuoteReader>>();
 
 function readRenderedQuote(editor: ReviewEditor, from: number, to: number): AnchorQuote {
@@ -50,7 +52,7 @@ function sourceSpot(info: SourceInfo, from: number, to: number, startLine: numbe
 function sourceLineAt(source: SourceEditor, pos: number): number | null {
   const { info } = source.source;
   const at = source.offset(pos);
-  if (info.lineCount === 0 || (at === info.text.length && info.text.endsWith('\n'))) return null;
+  if (info.lineCount === 0 || (at === info.text.length && (info.text.endsWith('\n') || info.text.endsWith('\r')))) return null;
   const line = lineOfOffset(info, at);
   return source.blankLines.has(line) ? null : line;
 }
@@ -92,7 +94,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
   onShowSource(): void; gutter: Ref<CommentGutter>;
 }) {
   const [choice, setChoice] = useState<Choice | null>(null);
-  const [open, setOpen] = useState<{ point: Point; spot: Spot } | null>(null);
+  const [open, setOpen] = useState<{ point: Point; spot: Spot; showFileNote?: true } | null>(null);
   const currentOpen = useRef(open);
   currentOpen.current = open;
   const notice = useRef<HTMLButtonElement>(null);
@@ -142,7 +144,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
     function readTarget(): Target | null {
       // Moving focus to the button can clear the DOM selection. Keep the selection that offered that button.
       if (button.current && document.activeElement === button.current && target) return target;
-      if (source?.view.hasFocus) {
+      if (source && source.view.root.activeElement === source.view.contentDOM) {
         endpoints = null;
         const { from, to } = source.view.state.selection.main;
         return sourceSelection(source, from, to, () => source.view.coordsAtPos(from));
@@ -162,8 +164,10 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
         return from < to ? sourceSelection(source, from, to, measure) : null;
       }
       if (!editor) return null;
-      const from = editor.view.posAtDOM(startContainer, startOffset);
-      const to = editor.view.posAtDOM(endContainer, endOffset);
+      const trimmed = trimRenderedSelection(editor.doc, editor.view.posAtDOM(startContainer, startOffset),
+        editor.view.posAtDOM(endContainer, endOffset));
+      if (!trimmed) return null;
+      const { from, to } = trimmed;
       const lines = renderedSelectionLines(editor.sourceMap, from, to);
       return lines ? { measure, label: 'Comment', spot: () => ({ ...lines, quote: readRenderedQuote(editor, from, to) }) }
         : { measure, label: 'Comment in Source view' };
@@ -194,7 +198,8 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
     }
     function shortcut(event: KeyboardEvent) {
       if (currentOpen.current || !reviewShortcut(event)) return;
-      if (event.key === 'Tab' && !event.shiftKey && source?.view.hasFocus && (dirty || !button.current)) {
+      if (event.key === 'Tab' && !event.shiftKey && source && source.view.root.activeElement === source.view.contentDOM &&
+          (dirty || !button.current)) {
         // Let the browser tab to the current choice even when Tab arrives before the frame paints it.
         if (frame !== null) cancelAnimationFrame(frame);
         frame = null;
@@ -240,11 +245,16 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
   function comment(body: string): Omit<CommentStart, 'reviewId'> {
     return { ...open!.spot, path, blobSha, lineIndex, body };
   }
+  const fileNoteShown = forceFile || open?.showFileNote;
   async function submit(body: string, asFile = false): Promise<SubmitOutcome> {
     const draft = comment(body);
     let attempted: OpResult<'addDraftThread'> | undefined;
     let forcedFile = asFile;
     const result = await add(async (reviewId, reviewForcesFile) => {
+      if (reviewForcesFile && !fileNoteShown) {
+        setOpen((current) => current && current === open ? { ...current, showFileNote: true } : current);
+        return { ok: false, error: { code: 'invalid', message: CONFIRM_FILE_MESSAGE } };
+      }
       forcedFile = asFile || reviewForcesFile;
       const send = forcedFile ? startFileComment : startComment;
       attempted = await send(actions.gateway, actions.pr, { ...draft, reviewId });
@@ -270,7 +280,7 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
         <p role="alert">{SELECTION_LIMIT_MESSAGE}</p>
         <button type="button" ref={notice} onClick={closeNotice}>Cancel</button>
       </div> : <Composer kind="new" hasPending={actions.hasPending} participants={actions.participants} searchMentionable={actions.searchMentionable}
-        note={forceFile ? 'Your pending review started on an earlier version of this pull request, so this comment is added as a file comment.' : undefined}
+        note={fileNoteShown ? FILE_NOTE : undefined}
         tooLong={(body) => commentTooLong(comment(body))} submit={submit} onDone={() => setOpen(null)} onCancel={() => setOpen(null)}
         focusFallback={() => (button.current ?? source?.view.contentDOM)?.focus()} />}
     </div>}

@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
-import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, renderedQuoteReader, renderedSelectionLines, type BlockRange } from './sourcemap';
+import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, renderedQuoteReader, renderedSelectionLines, trimRenderedSelection, type BlockRange } from './sourcemap';
 import { githubShape } from './renderer/github-shape';
 import { createDocParser } from './renderer/schema';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
@@ -422,6 +422,28 @@ describe('R125: the source map follows the footnotes GitHub keeps', () => {
 });
 
 describe('Task 21: reading a selection in the rendered view', () => {
+  test('a triple-click selection ending at a long code block stays on the paragraph', () => {
+    const { doc, map } = build(`one\n\ntwo\n\n\`\`\`text\n${'code\n'.repeat(100)}\`\`\``);
+    const from = map.blocks[1].pmPos + 1;
+    const codeStart = map.blocks[2].pmPos + 1;
+    const trimmed = trimRenderedSelection(doc, from, codeStart);
+    expect(trimmed).toEqual({ from, to: from + 'two'.length });
+    expect(renderedSelectionLines(map, trimmed!.from, trimmed!.to)).toEqual({ startLine: 3, endLine: 3 });
+    expect(renderedQuoteReader(doc)(trimmed!.from, trimmed!.to)).toEqual({ exact: 'two', prefix: '', suffix: '' });
+  });
+
+  test('trims both textblock boundaries across wrappers and skips structural-only selections', () => {
+    const { doc, map } = build('Opening\n\n> Quoted words\n\nClosing');
+    const openingEnd = doc.resolve(1).end();
+    const closingStart = map.blocks[2].pmPos + 1;
+    const quoteStart = map.blocks[1].pmPos + 2;
+    expect(trimRenderedSelection(doc, openingEnd, quoteStart)).toBeNull();
+    const trimmed = trimRenderedSelection(doc, openingEnd, closingStart)!;
+    expect(trimmed.from).toBe(quoteStart);
+    expect(renderedSelectionLines(map, trimmed.from, trimmed.to)).toEqual({ startLine: 3, endLine: 3 });
+    expect(renderedQuoteReader(doc)(trimmed.from, trimmed.to).exact).toBe('Quoted words');
+  });
+
   test.each([
     ['second fenced line', '```ts\nconst a = 1;\nconst b = 2;\n```', 'const b', 3],
     ['later paragraph line', 'Opening line\nselected words\nlast line', 'selected', 2],

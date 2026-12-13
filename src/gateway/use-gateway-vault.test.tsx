@@ -79,7 +79,7 @@ describe('useGateway (your own key)', () => {
   test('a write waiting through a vault event is not respaced: the gateway identity stays the same', async () => {
     await mountVault();
     const g = state.gateway!;
-    const req = { op: 'replyToThread' as const, pr: pr(1), vars: { threadId: 'T', body: 'b' } };
+    const req = { op: 'replyToThread' as const, pr: pr(1), vars: { threadId: 'T', body: 'b', expectedPending: false } };
     const p = g.call(req);
     await act(async () => { created[0]!.emit('unlocked'); });
     await settle();

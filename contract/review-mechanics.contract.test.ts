@@ -17,7 +17,7 @@ describe.skipIf(!HAS_ORG)('review mechanics (S1, S2, S6)', () => {
   test('S1 reply with no pending review posts immediately', async () => {
     const e = ex();
     const { threadId } = await seedThread(e, t.pr);
-    const reply = await must(e, { op: 'replyToThread', pr: t.pr, vars: { threadId, body: 'S1 immediate reply' } });
+    const reply = await must(e, { op: 'replyToThread', pr: t.pr, vars: { threadId, body: 'S1 immediate reply', expectedPending: false } });
     expect(reply.state).toBe('SUBMITTED');
   });
 
@@ -27,7 +27,7 @@ describe.skipIf(!HAS_ORG)('review mechanics (S1, S2, S6)', () => {
     const info = await must(e, { op: 'getPullRequest', pr: t.pr, vars: {} });
     trackReviewer(e, t.pr);
     await must(e, { op: 'createPendingReview', pr: t.pr, vars: { commitOid: info.headOid } });
-    const reply = await must(e, { op: 'replyToThread', pr: t.pr, vars: { threadId, body: 'S1 pending reply' } });
+    const reply = await must(e, { op: 'replyToThread', pr: t.pr, vars: { threadId, body: 'S1 pending reply', expectedPending: true } });
     expect(reply.state).toBe('PENDING');
   });
 
