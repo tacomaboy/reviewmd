@@ -248,6 +248,11 @@ describe('mock GitHub: one M1 pull request per browser project, and putting one 
     expect(['chromium', 'firefox', 'webkit'].map((p) => m1Number(p))).toEqual([1, 2, 3]);
     expect(m1Number('chromium', 1)).toBe(4);
     expect(m1Number('webkit', 2)).toBe(9);
+    // Every project and repeat pair has a copy of its own; an index with none throws instead of wrapping onto another's (G1).
+    const numbers = ['chromium', 'firefox', 'webkit'].flatMap((p) => [0, 1, 2].map((r) => m1Number(p, r)));
+    expect(new Set(numbers).size).toBe(numbers.length);
+    expect(() => m1Number('chromium', 3)).toThrow(/at most 3 repeats/);
+    expect(() => m1Number('webkit', 4)).toThrow(/at most 3 repeats/);
     expect((await call('getPullRequest', {}, m1(9))).ok).toBe(true);
     const files = async (pr: PrRef) => {
       const r = await call('listPrFiles', { page: 1 }, pr);

@@ -410,11 +410,14 @@ const m1Files = (): FixtureFile[] => [
 export const M1_PROJECT_NUMBERS: Readonly<Record<string, number>> = { chromium: 1, firefox: 2, webkit: 3 };
 /** `--repeat-each` runs repeats side by side (fullyParallel), so each of the first three repeats has its own copies too. */
 export const M1_REPEAT_COPIES = 3;
-/** The copy one run uses: its project's, shifted by 3 for each repeat (1–3, 4–6, 7–9). */
+/** The copy one run uses: its project's, shifted by 3 for each repeat (1–3, 4–6, 7–9). Never wraps: a repeat without a copy of its own fails. */
 export function m1Number(project: string, repeatEachIndex = 0): number {
   const base = M1_PROJECT_NUMBERS[project];
   if (base === undefined) throw new Error(`No M1 pull request for the "${project}" project`);
-  return base + Object.keys(M1_PROJECT_NUMBERS).length * (repeatEachIndex % M1_REPEAT_COPIES);
+  if (!Number.isInteger(repeatEachIndex) || repeatEachIndex < 0 || repeatEachIndex >= M1_REPEAT_COPIES) {
+    throw new Error(`The M1 flow supports at most ${M1_REPEAT_COPIES} repeats (--repeat-each ${M1_REPEAT_COPIES}); repeat ${repeatEachIndex + 1} has no pull request of its own`);
+  }
+  return base + Object.keys(M1_PROJECT_NUMBERS).length * repeatEachIndex;
 }
 /** The open thread's id on copy `number` (thread ids are unique across the mock). */
 export const m1ThreadId = (number: number) => (number === 1 ? M1_THREAD : `${M1_THREAD}_${number}`);

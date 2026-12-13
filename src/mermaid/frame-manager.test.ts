@@ -454,6 +454,21 @@ test('a diagram still drawing when the theme changes finishes, then draws again 
   expect(again.port1.postMessage.mock.calls[0]![0].theme).toBe('light');
 });
 
+test('a draw scrolled out of view before it finishes in the old theme waits for the view instead of starting a replacement (G3)', async () => {
+  const { host, result } = render();
+  const first = load(host);
+  expect(observe).toHaveBeenLastCalledWith(host); // observed again when its frame started, so visibility updates arrive during the draw
+  frames.setTheme('light');
+  report(false, host); // the reader scrolls away while it is still drawing in dark
+  answer(first.port1, first.id);
+  await expect(result).resolves.toBe('rendered');
+  expect(first.frame.isConnected).toBe(false);
+  expect(host.querySelector('iframe')).toBeNull(); // no off-screen replacement
+  report(true, host);
+  expect(host.querySelectorAll('iframe')).toHaveLength(1);
+  expect(loadQuietly(host).theme).toBe('light');
+});
+
 test('a diagram not yet drawn, and one asked for after the change, draw in the theme of the moment', () => {
   const waiting = render(); // asked for in dark, not yet near the view
   frames.setTheme('light');

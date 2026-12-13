@@ -79,7 +79,8 @@ export class MermaidFrames implements MermaidRenderer {
    * §7.14: diagrams follow the theme. A diagram waiting to draw uses the new theme; one drawn in another theme is
    * unloaded and draws again in this one (straight away if it is near the view, otherwise when it comes near); one still
    * drawing draws again once it finishes. Redraws do not count against the limit. A redraw that fails calls `onLost`.
-   * A draw that fails after the theme changed is tried once more in the current theme before it counts as failed.
+   * A draw that fails after the theme changed is tried again in the current theme before it counts as failed: once per
+   * theme change, so the retries are bounded by the reader's theme changes, not once in total.
    */
   setTheme(theme: 'light' | 'dark'): void {
     if (this.disposed || theme === this.theme) return;
@@ -176,8 +177,10 @@ export class MermaidFrames implements MermaidRenderer {
       const current = this.theme;
       if (result !== 'rendered') {
         remove();
-        // Drawn in a theme the app has since left: before giving up (the source, or onLost), draw once more in the
-        // current one. Bounded: a draw in the current theme that fails is a failure as before.
+        // Drawn in a theme the app has since left: before giving up (the source, or onLost), draw again in the
+        // current one. Once per theme change (bounded by the reader's theme changes): a draw in the current theme that
+        // fails is a failure as before.
+        this.observer?.unobserve(job.host); // nothing is resident now; a retry waits in the queue unobserved
         if (!this.disposed && current !== null && job.theme !== current) {
           this.active--;
           this.waiting.push({ ...job, theme: current });
@@ -233,6 +236,9 @@ export class MermaidFrames implements MermaidRenderer {
     const timer = setTimeout(() => finish('timeout'), this.o.timeoutMs);
     frame.addEventListener('load', load);
     job.host.append(frame);
+    // enqueue stopped observing the host; observe it again so `visible` stays current while the frame draws (an observer
+    // reports a target when observing starts). If the reader scrolls away before the draw ends, `unload` then knows.
+    this.observer?.observe(job.host);
   }
 
   disposeAll(): void {

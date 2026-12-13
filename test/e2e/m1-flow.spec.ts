@@ -242,7 +242,7 @@ async function expectNoSeriousAxe(page: Page, state: string): Promise<void> {
  * underline and the active card's outline need 3:1 against what is next to them. An earmark is measured against what is
  * painted under its middle (in the rendered view it sits in the gutter, `position: absolute`, outside its paragraph).
  */
-function measureContrast(root: Element): { highlights: number; threads: string[]; earmarks: number; outlines: number; failures: string[] } {
+function measureContrast(root: Element): { highlights: number; threads: string[]; earmarks: number; earmarkThreads: string[]; outlines: number; failures: string[] } {
   const scope: ParentNode = root.shadowRoot ?? root;
   const up = (el: Element): Element | null => {
     const parent = el.parentNode;
@@ -321,7 +321,9 @@ function measureContrast(root: Element): { highlights: number; threads: string[]
     check(`active card outline ${card.getAttribute('data-review-card') ?? ''}`, over(parse(getComputedStyle(card).borderTopColor), backdrop(card.parentElement)), backdrop(card.parentElement), 3);
   }
   const threads = [...new Set(highlights.map((h) => h.getAttribute('data-thread') ?? ''))].filter(Boolean);
-  return { highlights: threads.length, threads, earmarks: earmarks.length, outlines, failures };
+  // Every earmark above was measured; these are the threads they belong to (an earmark carries its thread in data-earmark-thread).
+  const earmarkThreads = [...new Set(earmarks.map((m) => m.getAttribute('data-earmark-thread') ?? ''))].filter(Boolean);
+  return { highlights: threads.length, threads, earmarks: earmarks.length, earmarkThreads, outlines, failures };
 }
 
 /** One step of the keyboard walk. `id` is 0 when the document itself has focus. */
@@ -550,7 +552,14 @@ function flow(makeMode: () => Mode): void {
       await expect(page.locator('body')).toHaveCSS('background-color', theme === 'dark' ? 'rgb(13, 17, 23)' : 'rgb(255, 255, 255)');
     };
     /** Measures contrast in both themes, rendered and Source; `minThreads` distinct highlighted threads, `drafts` of them not the open thread. */
-    const expectContrast = async (what: string, o: { minThreads: number; minOthers: number; activeCard: Locator }) => {
+    const expectContrast = async (what: string, o: { minThreads: number; minOthers: number; activeCard: Locator; drafts?: Locator[] }) => {
+      // Each expected pending draft, by its thread id (the card's data-review-card).
+      const draftIds: string[] = [];
+      for (const draft of o.drafts ?? []) {
+        const id = await draft.getAttribute('data-review-card');
+        expect(id, `${what}: a draft card with a thread id`).toBeTruthy();
+        draftIds.push(id!);
+      }
       const header = o.activeCard.locator('.rmd-thread-header');
       await header.click();
       await expect(header).toHaveAttribute('aria-current', 'true');
@@ -565,6 +574,10 @@ function flow(makeMode: () => Mode): void {
         expect(found.earmarks, `${what}, ${theme}: earmarks measured`).toBeGreaterThanOrEqual(1);
         expect(found.outlines, `${what}, ${theme}: outlines measured`).toBeGreaterThanOrEqual(2);
         expect(found.failures, `${what}, ${theme}: contrast below the minimum`).toEqual([]);
+        for (const id of draftIds) {
+          expect(found.threads, `${what}, ${theme}: highlight of draft ${id} measured`).toContain(id);
+          expect(found.earmarkThreads, `${what}, ${theme}: earmark of draft ${id} measured`).toContain(id);
+        }
 
         // The same highlights in the Source view (rmd-hl and rmd-hl-active in SourceView.tsx), then back.
         await page.getByRole('button', { name: 'Source', exact: true }).click();
@@ -576,6 +589,10 @@ function flow(makeMode: () => Mode): void {
         expect(inSource.earmarks, `${what}, ${theme}, Source: earmarks measured`).toBeGreaterThanOrEqual(1);
         expect(inSource.outlines, `${what}, ${theme}, Source: outlines measured`).toBeGreaterThanOrEqual(2);
         expect(inSource.failures, `${what}, ${theme}, Source: contrast below the minimum`).toEqual([]);
+        for (const id of draftIds) {
+          expect(inSource.threads, `${what}, ${theme}, Source: highlight of draft ${id} measured`).toContain(id);
+          expect(inSource.earmarkThreads, `${what}, ${theme}, Source: earmark of draft ${id} measured`).toContain(id);
+        }
         await page.getByRole('button', { name: 'Rendered', exact: true }).click();
         await expect(docBody().getByText('Reviewers sign off at the end.')).toBeVisible();
       }
@@ -587,6 +604,8 @@ function flow(makeMode: () => Mode): void {
       // The line draft is the active thread: its highlight carries the underline and its card the outline.
       await expectContrast('pending drafts', {
         minThreads: 2, minOthers: 1, activeCard: page.locator('[data-review-card]', { hasText: inside }),
+        // Both pending drafts (the line draft and the file draft with its quote), not just any two highlights.
+        drafts: [page.locator('[data-review-card]', { hasText: inside }), page.locator('[data-review-card]', { hasText: outside })],
       });
       await expectMutations({ submitReview: 0 }); // nothing was submitted here
     });
