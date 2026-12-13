@@ -136,6 +136,27 @@ describe('only the sanitizer and the Trusted Types tests may import inertDocumen
   });
 });
 
+describe('only the sanitizer and the Trusted Types tests may dynamically import trusted.ts (R235)', () => {
+  test.each([
+    ['src/doc/x.ts', "import('./trusted');"],
+    ['src/doc/renderer/x.ts', "import('.././trusted.ts');"],
+    ['src/doc/parse-guard.ts', "import('./trusted.js');"],
+    ['src/doc/x.test.ts', "import('./trusted');"],
+    ['src/pr/x.tsx', 'import(`../doc/trusted`);'],
+    ['worker/x.ts', "import('../src/doc/trusted.ts');"],
+    ['scripts/x.mjs', "import('../src/doc/trusted.ts');"],
+  ])('rejects a dynamic import in %s (%s)', async (file, code) => {
+    expect(await messages(code, file)).toEqual(expect.arrayContaining([expect.stringMatching(/^no-restricted-syntax:.*R235/)]));
+  });
+
+  test('the allowed importers and unrelated dynamic imports lint clean', async () => {
+    for (const file of ['src/doc/sanitize.ts', 'src/doc/sanitize-root.test.ts', 'src/doc/trusted.test.ts']) {
+      expect(await messages("import('./trusted');", file)).toEqual([]);
+    }
+    expect(await messages("import('./url');", 'src/doc/x.ts')).toEqual([]);
+  });
+});
+
 // N5: GuardedText (text that has been through the parse guard, R95) is made only by parse-guard.ts.
 describe('GuardedText is minted only by the parse guard (N5)', () => {
   const CASTS = {

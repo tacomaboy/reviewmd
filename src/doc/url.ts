@@ -3,15 +3,15 @@
 
 // Control characters (C0, DEL, C1), and the invisible characters browsers drop or treat as spaces when they read a URL.
 // eslint-disable-next-line no-control-regex
-const CONTROL_OR_INVISIBLE = new RegExp('[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]');
+const CONTROL_OR_INVISIBLE = /[\u034f\u0000-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
 const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
 const LINK_SCHEMES = new Set(['http', 'https', 'mailto']);
 const IMAGE_SCHEMES = new Set(['http', 'https']);
 
 /** R225: make controls visible wherever a file path is shown. */
 export function visibleControls(text: string): string {
-  return text.replace(new RegExp(CONTROL_OR_INVISIBLE.source, 'g'), (ch) =>
-    `⟪U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}⟫`);
+  return text.replace(new RegExp(CONTROL_OR_INVISIBLE, 'gu'), (ch) =>
+    `⟪U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟫`);
 }
 
 /**

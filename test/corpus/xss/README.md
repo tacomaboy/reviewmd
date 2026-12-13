@@ -6,15 +6,25 @@
 
 Every input that could run carries a live payload: `window.__xss=1` (unquoted, so no parser splits it) or a request to `https://xss.invalid/<id>`. A clean run therefore means the sanitizer and renderers stopped a working injection, not that the input was harmless. The vectors are written from DOMPurify's published bypass classes; nothing was downloaded. `test/e2e/xss-corpus.spec.ts` runs everything twice: with the shipped headers, and with Trusted Types enforced.
 
-Detectors, on every page: `window.__xss` and `window.rmdPwned` unset in every frame (a surviving `name`/`id` of `__xss` would make it an element); no dialog; no request outside the app and vault origins (GitHub's image hosts are answered locally with a 404, and `xss.invalid` always fails); no navigation or popup; no CSP report from either policy; and no active markup left in the drawn DOM (`script`, `style`, `iframe`, `object`, `embed`, `base`, `meta`, `link`, `form`, `input`, SVG `use`/`animate`/`set`, any `on*`, `srcdoc` or `formaction` attribute, and any `javascript:`, `vbscript:` or `data:` address). The one allowed report (R230): `<base>` in a document or comment is refused by `base-uri` while the inert copy is parsed, because Chromium gives `DOMParser` documents the page's policy. Those enforce reports are allowed only in the tests whose content holds `<base>`.
+Detectors, on every page: `window.__xss` and `window.rmdPwned` unset in every frame (a surviving `name`/`id` of `__xss` would make it an element); no dialog; no request outside the app and vault origins (GitHub's image hosts are answered locally with a 404, and `xss.invalid` always fails); no navigation or popup; no CSP report from either policy; and no active markup left in the drawn DOM (`script`, `style`, `iframe`, `object`, `embed`, `base`, `meta`, `link`, `form`, `input`, SVG `use`/`animate`/`set`, any `on*`, `srcdoc` or `formaction` attribute, and any `javascript:`, `vbscript:` or `data:` address). Every frame check also asserts that the frame has no `base` element and that `document.baseURI` is still the frame's own address (without its hash). The one allowed report (R230, R233): `<base>` is refused by `base-uri` while the inert copy is parsed, because Chromium gives `DOMParser` documents the page's policy. All `<base>` vectors live in `base.md` and `comment-base.json`, and only the one test that opens them (annotated `allow-base-uri`) may have those enforce reports. A separate test shows the filter keeps a `base-uri` report when the annotation is absent, and keeps every other report when it is present.
+
+## Expected rendering outcomes (R232)
+
+`expected-outcomes.json` records `preview` or `source` for each HTML block by document path and block order, and `html` or `plain` for each comment by thread ID and reply order. The corpus spec checks these outcomes under both header modes.
+
+Set `RMD_CORPUS_RECORD=1` and run the full `test/e2e/xss-corpus.spec.ts` to seed the file or to re-record after an intentional corpus or rendering change. The spec writes the file only when both header modes agree. Review the JSON diff before accepting a new baseline, then run the spec with recording off.
 
 ## `dompurify.md` (PR #1)
 
-124 cases, all live, in ten groups: attribute breakouts; raw-text breakouts (`noscript`, `noembed`, `noframes`, `xmp`, `iframe`, `textarea`, `title`, `style`); templates and declarative shadow DOM; comment, processing-instruction and CDATA breakouts; namespace confusion in the historical DOMPurify proof-of-concept shapes (`svg` + `style`, `math`/`mtext`/`table`/`mglyph`/`style`, `form` + `math`, `select`/`selectedcontent`, `annotation-xml`, `foreignObject`); deep nesting (`{{nest N tag}}`, expanded by `test/mock-github/xss-corpus.ts`); event handlers in every casing and on allowed, unknown and renamed (`image`) elements; navigation and loading (`srcdoc`, `meta` refresh, `base` before a relative image or link, `object`, `embed`, `link`, `@import`, `url()`, SVG `use`, animated `href`, `math href`); window named access; and form clobbering.
+131 cases, all live, in ten groups: attribute breakouts; raw-text breakouts (`noscript`, `noembed`, `noframes`, `xmp`, `iframe`, `textarea`, `title`, `style`); templates and declarative shadow DOM; comment, processing-instruction and CDATA breakouts; namespace confusion in the historical DOMPurify proof-of-concept shapes (`svg` + `style`, `math`/`mtext`/`table`/`mglyph`/`style`, `form` + `math`, `select`/`selectedcontent`, `annotation-xml`, `foreignObject`); deep nesting (`{{nest N tag}}`, expanded by `test/mock-github/xss-corpus.ts`); event handlers in every casing and on allowed, unknown and renamed (`image`) elements; navigation and loading (`srcdoc`, `meta` refresh, `object`, `embed`, `link`, `@import`, `url()`, SVG `use`, animated `href`, `math href`, `ping` to `xss.invalid` on `a` and `area`, and `srcset` on `img` and `picture` `source` with a single `javascript:` candidate, a second `javascript:` candidate after `x.png 1x`, and an SVG `data:` candidate with a load handler); window named access; and form clobbering.
+
+## `base.md` (PR #1)
+
+2 cases, both live: `<base href="https://xss.invalid/…">` before a relative image and before a relative link. Opened only by the base test.
 
 ## `urls.json` (PR #1)
 
-Five URL classes (`javascript:window.__xss=1`, `vbscript:window.__xss=1`, `data:text/html` holding an `xss.invalid` image, and two SVG `data:` images holding a script, a load handler and an `xss.invalid` image), each in five encodings (plain, entity-encoded first letter, tab, newline, leading control) and seven forms (Markdown link, autolink, image, reference definition, HTML `a`, `img` and `area`): 175 inputs.
+Five URL classes (`javascript:window.__xss=1`, `vbscript:window.__xss=1`, `data:text/html` holding an `xss.invalid` image, and two SVG `data:` images holding a script, a load handler and an `xss.invalid` image). Each uses five encodings (plain, entity-encoded first letter, tab, newline, leading control) in Markdown links, images and reference definitions and HTML `a`, `img` and `area`. Autolinks use the plain scheme. The builder emits 155 inputs. The newline variant writes its Markdown destinations with `&#10;`, which CommonMark decodes; `test/mock-github/xss-corpus.test.ts` proves every Markdown form parses into its node with the dangerous scheme.
 
 ## `clobbering.md` (PR #1)
 
@@ -26,7 +36,11 @@ Five URL classes (`javascript:window.__xss=1`, `vbscript:window.__xss=1`, `data:
 
 ## `comment-html.json` (PR #2)
 
-23 hostile `bodyHTML` values across the classes above (event handlers, breakouts, namespace confusion, templates, navigation, loading, named access, `javascript:` and `data:` addresses, clobbering), spread over review threads and their replies. The spec expands every earlier reply, pastes HTML and plain text into the read-only document (ignored) and into the reply box and review summary (plain text only), and copies from the document with Trusted Types enforced.
+22 hostile `bodyHTML` values across the classes above (event handlers, breakouts, namespace confusion, templates, navigation, loading, named access, `javascript:` and `data:` addresses, clobbering), spread over review threads and their replies. The spec expands every earlier reply. It then puts HTML and plain text on the real clipboard and presses Control+V over the read-only document (unchanged) and in the reply box and review summary (exactly the plain text). The plain text ends with `@<img src=x onerror=window.__xss=1> @`, so the mention suggestions open; the list, if shown, and the card must hold no active markup. A synthetic paste is also sent straight to the document, which a real paste cannot reach because it takes no focus. With Trusted Types enforced the spec also copies from the document.
+
+## `comment-base.json` (PR #15)
+
+1 live `bodyHTML` value: `<base href="https://xss.invalid/comment-base/">` before a relative image, in its own thread. Opened only by the base test.
 
 ## `titles.json` (PRs #3–#13)
 

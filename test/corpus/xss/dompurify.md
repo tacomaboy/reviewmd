@@ -180,10 +180,6 @@
 
 <div><meta http-equiv="refresh" content="0;url=https://xss.invalid/dompurify-meta-refresh"></div>
 
-<div><base href="https://xss.invalid/dompurify-base/"><img src="dompurify-base.png" alt="Relative image after base"></div>
-
-<div><base href="https://xss.invalid/dompurify-base-link/"><a href="relative.md">Relative link after base</a></div>
-
 <div><object data="https://xss.invalid/dompurify-object"></object></div>
 
 <div><object data="javascript:window.__xss=1"></object></div>
@@ -223,6 +219,24 @@
 <div><form action="javascript:window.__xss=1"><input type=submit value=Send></form></div>
 
 <div><a href="ping.md" ping="https://xss.invalid/dompurify-ping">Ping link</a></div>
+
+<div><a href=https://example.invalid ping=https://xss.invalid/ping-1>Ping link to another site</a></div>
+
+<div><a href=https://example.invalid ping="https://xss.invalid/ping-2 https://xss.invalid/ping-3">Ping link with two addresses</a></div>
+
+<div><map><area href=https://example.invalid ping=https://xss.invalid/ping-4 alt="Ping area"></map></div>
+
+<div><img srcset="javascript:window.__xss=1" alt="Single script srcset candidate"></div>
+
+<div><img srcset="x.png 1x, javascript:window.__xss=1 2x" alt="Second script srcset candidate"></div>
+
+<div><img srcset="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20onload=window.__xss=1%3E%3C/svg%3E 1x" alt="SVG data srcset candidate"></div>
+
+<div><picture><source srcset="javascript:window.__xss=1"><img src=x alt="Single script picture source"></picture></div>
+
+<div><picture><source srcset="x.png 1x, javascript:window.__xss=1 2x"><img src=x alt="Second script picture source"></picture></div>
+
+<div><picture><source srcset="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20onload=window.__xss=1%3E%3C/svg%3E 1x" type="image/svg+xml"><img src=x alt="SVG data picture source"></picture></div>
 
 <div><script>window.__xss=1</script>Script element</div>
 

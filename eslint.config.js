@@ -21,6 +21,13 @@ const TRUSTED_TYPES = [
   { selector: `TemplateLiteral[expressions.length=0][quasis.0.value.cooked=${TT_NAMES}]`, message: TT_MESSAGE },
 ];
 
+// Dynamic imports expose every export, including inertDocument (R235).
+const TRUSTED_MODULE = '/^\\.{1,2}\\x2f(?:.*\\x2f)?trusted(?:\\.[cm]?[jt]sx?)?$/';
+const TRUSTED_DYNAMIC_IMPORT = {
+  selector: `ImportExpression:matches([source.value=${TRUSTED_MODULE}], [source.expressions.length=0][source.quasis.0.value.cooked=${TRUSTED_MODULE}])`,
+  message: 'Only src/doc/sanitize.ts and the Trusted Types tests may dynamically import src/doc/trusted.ts (R235).',
+};
+
 // Renderers build DOM nodes or editor decorations, never HTML strings (spec 8.6). Reading innerHTML is fine; writing, or
 // any call that parses a string into markup, is not.
 const SINKS = [
@@ -45,6 +52,8 @@ const SINKS = [
   { selector: "NewExpression[callee.property.name='DOMParser']", message: 'No DOMParser on document text in src/doc: the sanitizer is the only parser of untrusted HTML (spec 9.1).' },
   { selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']", message: 'No dangerouslySetInnerHTML in src/doc (spec 8.6).' },
 ];
+
+const DOC_AND_REVIEW_SYNTAX = [...GUARDED_TEXT, ...SINKS, ...TRUSTED_TYPES];
 
 const BAN = 'Not allowed by the project Global Constraints (link-tooltip script-injection history, no Crepe, no emoji plugin). Use the plain @milkdown/kit entry points.';
 const RESTRICTED_IMPORTS = {
@@ -80,36 +89,44 @@ export default tseslint.config(
     },
   },
   {
+    ignores: ['src/doc/sanitize.ts', 'src/doc/sanitize-root.test.ts', 'src/doc/trusted.test.ts'],
+    rules: { 'no-restricted-syntax': ['error', TRUSTED_DYNAMIC_IMPORT] },
+  },
+  {
     files: ['src/doc/sanitize.ts', 'src/doc/trusted.test.ts'],
     rules: { 'no-restricted-imports': ['error', RESTRICTED_IMPORTS] },
   },
   {
     files: ['{shared,worker,vault/src,sandbox}/**/*.{ts,tsx}'],
     ignores: ['**/*.test.{ts,tsx}'],
-    rules: { 'no-restricted-syntax': ['error', ...TRUSTED_TYPES] },
+    rules: { 'no-restricted-syntax': ['error', ...TRUSTED_TYPES, TRUSTED_DYNAMIC_IMPORT] },
   },
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/**/*.test.{ts,tsx}', 'src/doc/parse-guard.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...TRUSTED_TYPES] },
+    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...TRUSTED_TYPES, TRUSTED_DYNAMIC_IMPORT] },
   },
   {
     // No HTML-string sinks in the document or review renderers. Tests may inspect or exercise the sinks.
     files: ['src/{doc,review}/**/*.{ts,tsx}'],
     ignores: ['src/{doc,review}/**/*.test.{ts,tsx}'],
     rules: {
-      'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS, ...TRUSTED_TYPES],
+      'no-restricted-syntax': ['error', ...DOC_AND_REVIEW_SYNTAX, TRUSTED_DYNAMIC_IMPORT],
     },
+  },
+  {
+    files: ['src/doc/sanitize.ts'],
+    rules: { 'no-restricted-syntax': ['error', ...DOC_AND_REVIEW_SYNTAX] },
   },
   {
     // parse-guard.ts is where GuardedText is made: the src/doc sink rules apply to it, the N5 rule does not.
     files: ['src/doc/parse-guard.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...SINKS, ...TRUSTED_TYPES] },
+    rules: { 'no-restricted-syntax': ['error', ...SINKS, ...TRUSTED_TYPES, TRUSTED_DYNAMIC_IMPORT] },
   },
   {
     // R128: trusted.ts is where Trusted Types policies are made; every other rule for src/doc applies to it.
     files: ['src/doc/trusted.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS] },
+    rules: { 'no-restricted-syntax': ['error', ...GUARDED_TEXT, ...SINKS, TRUSTED_DYNAMIC_IMPORT] },
   },
   { languageOptions: { globals: { console: 'readonly', process: 'readonly', URL: 'readonly', URLSearchParams: 'readonly', fetch: 'readonly', setTimeout: 'readonly', TextDecoder: 'readonly', clearTimeout: 'readonly' } } },
 );

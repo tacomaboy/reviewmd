@@ -25,7 +25,7 @@ export function expandNesting(text: string): string {
  * the vector (`https://xss.invalid/url-3-2`). Values are percent-encoded where a Markdown destination or an HTML
  * attribute would end them (`<`, `>`, `"`, space).
  */
-function urlDocument(): string {
+export function urlDocument(): string {
   const groups = corpusJson<{ class: string; scheme: string; value: string }[]>('urls.json');
   const lines = ['# URL cases', '', '<div><strong>Corpus preview</strong></div>'];
   for (const [group, { class: label, scheme, value }] of groups.entries()) {
@@ -36,9 +36,15 @@ function urlDocument(): string {
     for (const [variant, form] of forms.entries()) {
       const id = `url-${group + 1}-${variant + 1}`;
       const href = `${form}:${value.split('{id}').join(id)}`;
+      // R231: a literal line ending cannot sit in a Markdown destination, so the newline variant's Markdown forms carry it
+      // as an entity, which CommonMark decodes into the URL. The HTML forms keep the literal newline.
+      const md = variant === 3 ? `${first}&#10;${tail}:${value.split('{id}').join(id)}` : href;
+      lines.push('', `[Link ${id}](<${md}>)`);
+      // CommonMark requires a plain scheme in an autolink.
+      if (variant === 0) lines.push('', `<${href}>`);
       lines.push(
-        '', `[Link ${id}](<${href}>)`, '', `<${href}>`, '', `![Image ${id}](<${href}>)`,
-        '', `[Reference ${id}][${id}]`, '', `[${id}]: <${href}>`,
+        '', `![Image ${id}](<${md}>)`,
+        '', `[Reference ${id}][${id}]`, '', `[${id}]: <${md}>`,
         '', `<div><a href="${href}">HTML link ${id}</a></div>`,
         '', `<div><img src="${href}" alt="HTML image ${id}"></div>`,
         '', `<div><map><area href="${href}" alt="Area ${id}"></map></div>`,
@@ -63,6 +69,13 @@ export const XSS_DOCUMENTS = [
   { path: 'docs/clobbering.md', heading: 'DOM clobbering cases', html: true },
   { path: 'docs/fence-languages.md', heading: 'Fence language cases', html: false },
 ] as const;
+
+/** R233: the `<base>` vectors live apart, so only one test opens them and carries the `allow-base-uri` annotation. */
+export const XSS_BASE_DOCUMENT = { path: 'docs/base.md', heading: 'Base element cases' } as const;
+export const XSS_BASE_THREAD = 'PRRT_xss_base';
+export const corpusBaseComments = () => corpusJson<{ class: string; html: string }[]>('comment-base.json');
+/** The `<base>` comment PR comes after the title PRs (#3 on) and the path PR. */
+export const xssBasePrNumber = () => corpusTitles().length + 4;
 
 export function corpusDocuments(): string[] {
   return [expandNesting(corpusText('dompurify.md')), urlDocument(), corpusText('clobbering.md'), fenceDocument()];

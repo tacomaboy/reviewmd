@@ -3,7 +3,10 @@
 import { encodeAnchorComment, encodeProposalComment, type AnchorMeta, type ProposalMeta } from '../../shared/metadata.ts';
 import { MOCK_VIEWER } from './app.ts';
 import { solidPng } from './image-fixtures.ts';
-import { corpusComments, corpusDocuments, corpusPaths, corpusTitles, XSS_COMMENT_FILE, XSS_COMMENT_TEXT, XSS_DOCUMENTS, XSS_REPO } from './xss-corpus.ts';
+import {
+  corpusBaseComments, corpusComments, corpusDocuments, corpusPaths, corpusText, corpusTitles, XSS_BASE_DOCUMENT, XSS_BASE_THREAD, XSS_COMMENT_FILE,
+  XSS_COMMENT_TEXT, XSS_DOCUMENTS, XSS_REPO, xssBasePrNumber,
+} from './xss-corpus.ts';
 
 export const HEAD_OID = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
 export const BASE_OID = 'b2c3d4e5f60718293a4b5c6d7e8f901234567890';
@@ -258,7 +261,10 @@ export function fixtureXssPrs(): FixturePr[] {
   const documents = corpusDocuments();
   const titles = corpusTitles();
   return [
-    base({ ...XSS_REPO, number: 1, title: 'Document corpus', files: XSS_DOCUMENTS.map(({ path }, i) => file(path, documents[i])) }),
+    base({ ...XSS_REPO, number: 1, title: 'Document corpus', files: [
+      ...XSS_DOCUMENTS.map(({ path }, i) => file(path, documents[i])),
+      file(XSS_BASE_DOCUMENT.path, corpusText('base.md')),
+    ] }),
     base({ ...XSS_REPO, number: 2, title: 'Comment corpus', files: [file(XSS_COMMENT_FILE)], threads: comments.map((_, i) =>
       thread(`PRRT_xss_${i}`, XSS_COMMENT_FILE, { line: 3, comments: Array.from({ length: 5 }, (_, j) => {
         const body = `Corpus comment ${i + 1}.${j + 1}`;
@@ -270,6 +276,12 @@ export function fixtureXssPrs(): FixturePr[] {
     }),
     ...titles.map(({ title }, i) => base({ ...XSS_REPO, number: i + 3, title, files: [file('docs/title.md')] })),
     base({ ...XSS_REPO, number: titles.length + 3, title: 'Path corpus', files: corpusPaths().map(({ path }) => file(path)) }),
+    base({ ...XSS_REPO, number: xssBasePrNumber(), title: 'Base comment corpus', files: [file(XSS_COMMENT_FILE)], threads: [
+      thread(XSS_BASE_THREAD, XSS_COMMENT_FILE, { line: 3, comments: corpusBaseComments().map(({ html }, j) => {
+        const body = `Base comment ${j + 1}`;
+        return { ...comment({ author: null, body }), id: `PRRC_xss_base_${j}`, bodyHTML: `<p>${body}</p>${html}` };
+      }) }),
+    ] }),
   ];
 }
 

@@ -154,6 +154,17 @@ test('unsafe elements and attributes are discarded and a null sanitizer result u
   expect(host.querySelector('.rmd-comment-body strong')).toBeNull();
 });
 
+test('comment bodies carry their render outcome once drawn', () => {
+  vi.mocked(sanitizeHtml).mockImplementationOnce(() => document.createDocumentFragment()).mockReturnValueOnce(null);
+  const p = placement('first', [comment(0), comment(1)]);
+  act(() => root.render(<Review placements={[p]}>Document</Review>));
+  act(() => intersect(host.querySelector('[data-review-card]')!, true));
+  const bodies = [...host.querySelectorAll('.rmd-comment-body')];
+  expect(bodies.map((body) => body.getAttribute('data-body'))).toEqual([null, null]);
+  flush();
+  expect(bodies.map((body) => body.getAttribute('data-body'))).toEqual(['html', 'plain']);
+});
+
 test('omitted comment bodies show the GitHub files link and preserve author details', () => {
   const omitted = { body: '', bodyHtml: '', bodyOmitted: true } as const;
   const p = placement('first', [comment(0, omitted), comment(1, omitted)]);

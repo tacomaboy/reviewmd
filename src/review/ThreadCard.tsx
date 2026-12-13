@@ -243,6 +243,7 @@ function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prU
         img.replaceWith(document.createTextNode(imagePlaceholderText(img.getAttribute('alt') ?? '')));
       }
       el.replaceChildren(html ?? document.createTextNode(comment.body));
+      el.dataset.body = html === null ? 'plain' : 'html';
     });
   }, [comment, schedule]);
   return <>

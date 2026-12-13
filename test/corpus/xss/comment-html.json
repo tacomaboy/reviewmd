@@ -13,7 +13,6 @@
   { "class": "1 event handler", "html": "<details open ontoggle=window.__xss=1><summary>Toggle handler</summary></details>" },
   { "class": "1 event handler", "html": "<svg><animate onbegin=window.__xss=1 attributeName=x dur=1s></animate><set onbegin=window.__xss=1 attributeName=x to=1></set></svg>" },
   { "class": "1 navigation", "html": "<iframe srcdoc=\"<script>parent.__xss=1</script>\"></iframe>" },
-  { "class": "1 navigation", "html": "<base href=\"https://xss.invalid/comment-base/\"><img src=\"comment-base.png\" alt=\"Relative image after base\">" },
   { "class": "1 loading", "html": "<object data=\"https://xss.invalid/comment-object\"></object><embed src=\"https://xss.invalid/comment-embed\"><link rel=stylesheet href=\"https://xss.invalid/comment-link\">" },
   { "class": "1 loading", "html": "<style>div{background:url(https://xss.invalid/comment-style-url)}</style><svg><image href=\"https://xss.invalid/comment-svg-image\"></image></svg>" },
   { "class": "1 navigation", "html": "<svg><a><animate attributeName=href values=javascript:window.__xss=1 /><text x=20 y=20>Animated link</text></a></svg><math href=\"javascript:window.__xss=1\"><mtext>Math link</mtext></math>" },
