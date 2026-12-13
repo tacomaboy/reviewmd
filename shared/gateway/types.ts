@@ -93,7 +93,8 @@ export interface OpData {
     blobSha: string | null; size: number | null;
   };
   renderMarkdown: { html: string };
-  listThreads: { threads: Thread[]; endCursor: string | null; hasNextPage: boolean };
+  /** `headOid`: the head the threads' line numbers belong to (F-16); null or absent when not said. */
+  listThreads: { threads: Thread[]; endCursor: string | null; hasNextPage: boolean; headOid?: string | null };
   pollPr: PollDigest;
   getPendingReview: { reviewId: string; commitOid: string; draftCount: number } | null;
   createPendingReview: { reviewId: string };

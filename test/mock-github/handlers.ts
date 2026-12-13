@@ -288,6 +288,7 @@ export function createMockGitHub(): MockGitHub {
           data: {
             repository: {
               pullRequest: {
+                headRefOid: headOf(pr),
                 reviewThreads: { pageInfo: { endCursor: end < pr.threads.length ? `c_${end}` : null, hasNextPage: end < pr.threads.length }, nodes: page.map(threadNode) },
               },
             },

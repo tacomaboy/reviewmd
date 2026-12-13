@@ -159,6 +159,8 @@ describe('mock GitHub: answers what the catalog sends', () => {
     if (!r.ok) throw new Error('threads');
     const t = r.data.threads;
     expect(r.data.hasNextPage).toBe(false);
+    // F-16: each page says which head its line numbers belong to.
+    expect(r.data.headOid).toBe(HEAD_OID);
     const by = (id: string) => t.find((x) => x.id === id)!;
     expect(by('PRRT_line')).toMatchObject({ subjectType: 'LINE', line: 3, startLine: null });
     expect(by('PRRT_multi')).toMatchObject({ subjectType: 'LINE', startLine: 5, line: 7 });

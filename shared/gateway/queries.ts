@@ -38,6 +38,7 @@ export const RMD_resolvePath = `query RmdResolvePath($owner: String!, $repo: Str
 export const RMD_listThreads = `query RmdListThreads($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
+      headRefOid
       reviewThreads(first: 50, after: $after) {
         pageInfo { endCursor hasNextPage }
         nodes {

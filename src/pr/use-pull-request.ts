@@ -40,7 +40,13 @@ async function readFiles(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<
   return { files, incomplete: true };
 }
 
-async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promise<ReviewThread[] | null> {
+const sameOid = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/**
+ * Every review thread. GitHub gives a LINE thread's line numbers for the PR's head at the time of the read, so a line
+ * thread read from a page that names another head than `head` (the one on screen) is marked as on a newer version (F-16).
+ */
+async function readThreads(gw: Gateway, pr: PrRef, head: string, signal?: AbortSignal): Promise<ReviewThread[] | null> {
   const threads: ReviewThread[] = [];
   let chars = 0;
   let after: string | null = null;
@@ -48,7 +54,10 @@ async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promis
     if (signal?.aborted) return null;
     const r: OpResult<'listThreads'> = await gw.call({ op: 'listThreads', pr, vars: { after } });
     if (signal?.aborted || !r.ok) return null;
-    for (const thread of r.data.threads) {
+    const pageHead = r.data.headOid ?? null;
+    const newer = pageHead !== null && !sameOid(pageHead, head);
+    for (const read of r.data.threads) {
+      const thread: ReviewThread = newer && read.subjectType === 'LINE' ? { ...read, newerVersion: true } : read;
       const comments = thread.comments.map((comment): ReviewComment => {
         chars += comment.body.length + comment.bodyHtml.length;
         return chars <= MAX_COMMENT_CHARS ? comment : { ...comment, body: '', bodyHtml: '', bodyOmitted: true };
@@ -65,6 +74,21 @@ async function readThreads(gw: Gateway, pr: PrRef, signal?: AbortSignal): Promis
     after = r.data.endCursor;
   }
   return null;
+}
+
+/**
+ * F-16: after the head moved, a thread already on screen keeps the position it has there, and only its comments, resolved
+ * state and permissions are taken from the new read. A line thread GitHub placed on the newer version stays marked.
+ */
+function keepPositions(previous: ReviewThread[] | null, fresh: ReviewThread[]): ReviewThread[] {
+  if (!fresh.some((t) => t.newerVersion)) return fresh;
+  const before = new Map(previous?.map((t) => [t.id, t]));
+  return fresh.map((t) => {
+    const old = t.newerVersion ? before.get(t.id) : undefined;
+    if (!old) return t;
+    const { path, subjectType, line, startLine, originalLine, diffSide, startDiffSide, isOutdated, newerVersion } = old;
+    return { ...t, path, subjectType, line, startLine, originalLine, diffSide, startDiffSide, isOutdated, newerVersion };
+  });
 }
 
 function countComments(threads: ReviewThread[]): Record<string, number> {
@@ -92,7 +116,7 @@ export async function loadPullRequest(gw: Gateway, pr: PrRef, signal?: AbortSign
   const [access, files, threads] = await Promise.all([
     gw.call({ op: 'getWriteAccess', pr, vars: {} }),
     readFiles(gw, pr, signal),
-    readThreads(gw, pr, signal),
+    readThreads(gw, pr, first.data.headOid, signal),
   ]);
   if (signal?.aborted) return { status: 'cancelled' };
   if ('code' in files) return { status: 'error', error: files };
@@ -129,6 +153,8 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
     let refreshing = false;
     let queued = false;
     let lastDigestRefresh = -Infinity;
+    /** The head this load shows, once known. */
+    let headOnScreen: string | null = null;
 
     const refreshThreads: RefreshThreads = async (fromDigest = false) => {
       if (ctl.signal.aborted) return false;
@@ -145,12 +171,15 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
 
       refreshing = true;
       try {
-        const threads = await readThreads(gateway, ref, ctl.signal).catch(() => null);
-        if (ctl.signal.aborted || threads === null) return false;
-        const counts = countComments(threads);
-        setDone((current) => current?.refreshThreads === refreshThreads && current.result.status === 'ready'
-          ? { ...current, result: { status: 'ready', data: { ...current.result.data, threads, counts } } }
-          : current);
+        const head = headOnScreen;
+        if (head === null) return false;
+        const read = await readThreads(gateway, ref, head, ctl.signal).catch(() => null);
+        if (ctl.signal.aborted || read === null) return false;
+        setDone((current) => {
+          if (current?.refreshThreads !== refreshThreads || current.result.status !== 'ready') return current;
+          const threads = keepPositions(current.result.data.threads, read);
+          return { ...current, result: { status: 'ready', data: { ...current.result.data, threads, counts: countComments(threads) } } };
+        });
         return true;
       } finally {
         refreshing = false;
@@ -162,6 +191,7 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
     };
 
     void loadPullRequest(gateway, ref, ctl.signal, installCheck).then((r) => {
+      if (r.status === 'ready') headOnScreen = r.data.info.headOid;
       if (!ctl.signal.aborted && r.status !== 'cancelled') setDone({ id, gateway, result: r, refreshThreads });
     });
     return () => ctl.abort();

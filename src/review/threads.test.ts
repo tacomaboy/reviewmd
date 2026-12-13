@@ -155,6 +155,16 @@ describe('placeThreads', () => {
     expect(placeThreads([t], ctx)).toEqual([{ kind: 'outdated', thread: t }]);
   });
 
+  test('a line thread GitHub placed on a newer version has no place in the text on screen (F-16)', () => {
+    const body = encodeAnchorComment('A line anchor', anchor, { visibleQuote: false });
+    const plain = { ...thread(), newerVersion: true as const };
+    const anchored = { ...thread({ id: 't2', comments: [comment({ body })] }), newerVersion: true as const };
+    const outdated = { ...thread({ id: 't3', isOutdated: true }), newerVersion: true as const };
+    expect(placeThreads([plain, anchored, outdated], ctx)).toEqual([
+      { kind: 'newer', thread: plain }, { kind: 'newer', thread: anchored }, { kind: 'newer', thread: outdated },
+    ]);
+  });
+
   test('places a thread with no comments without metadata', () => {
     const t = thread({ comments: [] });
     expect(placeThreads([t], ctx)).toEqual([{ kind: 'line', thread: t, startLine: 4, endLine: 4 }]);

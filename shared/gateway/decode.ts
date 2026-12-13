@@ -304,11 +304,13 @@ const DECODERS: { [N in OpName]: Decoder<N> } = {
   },
   renderMarkdown: (b) => ({ html: str(b) }),
   listThreads: (d) => {
-    const rt = rec(prNode(d)['reviewThreads']);
+    const p = prNode(d);
+    const rt = rec(p['reviewThreads']);
     const info = rec(rt['pageInfo']);
     return {
       threads: nodes(rt).map(decodeThread),
       endCursor: strOrNull(info['endCursor']), hasNextPage: bool(info['hasNextPage']),
+      headOid: strOrNull(p['headRefOid']),
     };
   },
   pollPr: (d) => {

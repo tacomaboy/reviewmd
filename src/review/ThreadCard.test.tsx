@@ -244,6 +244,18 @@ test('file comments have an earmark above the document and outdated cards come f
     .toEqual(['outdated', 'file', 'line']);
 });
 
+test('line comments written on a newer version are grouped, after Outdated, until the latest version is shown (F-16)', () => {
+  const line = placement('line', [comment(0)]);
+  const newer: Placement = { kind: 'newer', thread: placement('newer', [comment(1)]).thread };
+  const outdated: Placement = { kind: 'outdated', thread: placement('outdated', [comment(2)]).thread };
+  act(() => root.render(<Review placements={[newer, line, outdated]} anchors={new Map([['line', 1]])}><p>Document</p></Review>));
+  const margin = host.querySelector('.rmd-margin')!;
+  expect([...margin.querySelectorAll('h3')].map((h) => h.textContent?.trim())).toEqual(['Outdated', 'On a newer version']);
+  expect(margin.textContent).toContain('These comments were written on a newer version of this file. Show the latest version to see them in place.');
+  expect([...margin.querySelectorAll<HTMLElement>('[data-review-card]')].map((card) => card.dataset.reviewCard))
+    .toEqual(['outdated', 'newer', 'line']);
+});
+
 test.each([true, false])('one layout pass bounds coord lookups (all anchors decorated: %s)', (allDecorated) => {
   const positions = Array.from({ length: 130 }, (_, i) => i + 1);
   const dom = document.createElement('div');

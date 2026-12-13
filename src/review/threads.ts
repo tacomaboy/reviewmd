@@ -5,6 +5,8 @@ export type ReviewComment = Comment & { bodyOmitted?: true };
 export type ReviewThread = Omit<Thread, 'comments'> & {
   comments: ReviewComment[];
   omittedBodyMeta?: ReturnType<typeof parseReviewMdMeta>;
+  /** F-16: a line thread GitHub placed on a newer head than the one on screen, so its line numbers are not this text's. */
+  newerVersion?: true;
 };
 
 export type Placement =
@@ -17,6 +19,8 @@ export type Placement =
   | { kind: 'anchored'; thread: ReviewThread; line: number; endLine: number; quote: AnchorQuote; changed?: true }
   | { kind: 'proposal'; thread: ReviewThread; meta: ProposalMeta; consistent: boolean; collapsed: boolean }
   | { kind: 'file'; thread: ReviewThread }
+  /** F-16: written on a newer version of the file; it has no place in the text on screen. */
+  | { kind: 'newer'; thread: ReviewThread }
   | { kind: 'outdated'; thread: ReviewThread };
 
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR']);
@@ -32,6 +36,7 @@ function inRange(line: number, lineCount: number): boolean {
 type PlaceContext = { path: string; lineCount: number; /** The open file's blob, when known. */ blobSha?: string | null };
 
 function placeThread(thread: ReviewThread, { lineCount, blobSha }: PlaceContext): Placement {
+  if (thread.newerVersion) return { kind: 'newer', thread };
   const line = thread.subjectType === 'LINE' ? thread.line : null;
   if (thread.subjectType === 'LINE' &&
     (thread.isOutdated || thread.diffSide === 'LEFT' || line === null || !inRange(line, lineCount))) {

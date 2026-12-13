@@ -255,7 +255,7 @@ describe('worker gateway', () => {
     const f = fakeWorker({ opBody: () => new Response(JSON.stringify({ data: { repository: { pullRequest } } }), { headers: { 'X-RMD-Raw': '1' } }) });
     const gw = start(f);
     expect(await gw.call({ op: 'listThreads', pr: REQ.pr, vars: { after: null } }))
-      .toEqual({ ok: true, data: { threads: [], endCursor: 'next', hasNextPage: true } });
+      .toEqual({ ok: true, data: { threads: [], endCursor: 'next', hasNextPage: true, headOid: 'head' } });
     expect(await gw.call({ op: 'pollPr', pr: REQ.pr, vars: {} }))
       .toEqual({ ok: true, data: { headOid: 'head', updatedAt: '2026-12-12', threads: [] } });
   });

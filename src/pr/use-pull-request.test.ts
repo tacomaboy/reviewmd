@@ -145,6 +145,19 @@ describe('loadPullRequest', () => {
     expect(r.data.incomplete).toBe(true);
   });
 
+  test('F-16: threads read after a push during the load are marked as on a newer version (line threads only)', async () => {
+    const fileThread = { ...thread('file', 'docs/a.md', 1), subjectType: 'FILE' as const, line: null, originalLine: null };
+    const { gw } = gateway({
+      ...base,
+      listThreads: (req) => req.vars.after === null
+        ? ok<'listThreads'>({ threads: [thread('same', 'docs/a.md', 1)], endCursor: 'C', hasNextPage: true, headOid: info.headOid })
+        : ok<'listThreads'>({ threads: [thread('later', 'docs/a.md', 1), fileThread], endCursor: null, hasNextPage: false, headOid: 'e'.repeat(40) }),
+    });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error('not ready');
+    expect(r.data.threads).toEqual([thread('same', 'docs/a.md', 1), { ...thread('later', 'docs/a.md', 1), newerVersion: true }, fileThread]);
+  });
+
   test('a failed thread load still shows the list, with counts null', async () => {
     const { gw } = gateway({ ...base, listThreads: () => err('upstream') });
     const r = await loadPullRequest(gw, PR);
@@ -327,6 +340,50 @@ describe('usePullRequest thread refresh', () => {
     await act(async () => { finish(page([fresh], 'NEXT')); refreshOld(); });
     expect(current.load).toBe(updated);
     expect(calls.filter((c) => c.op === 'listThreads' && c.pr.number === PR.number)).toHaveLength(2);
+  });
+
+  test('F-16: a re-read after the head moved keeps the positions on screen and takes only replies and resolved state', async () => {
+    const newer = 'e'.repeat(40);
+    const placed = { ...thread('placed', path, 1), line: 4, startLine: 2, startDiffSide: 'RIGHT' as const, originalLine: 4 };
+    const fileThread = { ...thread('file', path, 1), subjectType: 'FILE' as const, line: null, originalLine: null };
+    let reads = 0;
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => {
+        reads++;
+        if (reads === 1) return ok<'listThreads'>({ threads: [placed, fileThread], endCursor: null, hasNextPage: false, headOid: info.headOid });
+        // GitHub answers for the new head: 30 lines were added above, one thread is outdated there, and a reply came in.
+        const moved = { ...thread('placed', path, 2), line: 34, startLine: 32, startDiffSide: 'RIGHT' as const, originalLine: 4, isResolved: true, isOutdated: true };
+        const added = { ...thread('added', path, 1), line: 40, originalLine: 40 };
+        const addedFile = { ...thread('added-file', path, 1), subjectType: 'FILE' as const, line: null, originalLine: null };
+        return ok<'listThreads'>({ threads: [moved, fileThread, added, addedFile], endCursor: null, hasNextPage: false, headOid: newer });
+      },
+    });
+    await render(gw);
+    await act(async () => { current.refreshThreads(); });
+    if (current.load.status !== 'ready') throw new Error('not ready');
+    const [kept, file, added, addedFile] = current.load.data.threads!;
+    expect(kept).toMatchObject({ id: 'placed', line: 4, startLine: 2, originalLine: 4, isOutdated: false, isResolved: true, comments: thread('placed', path, 2).comments });
+    expect(kept.newerVersion).toBeUndefined();
+    expect(file).toEqual(fileThread);
+    // A thread written on the newer version has no place in the text on screen yet.
+    expect(added).toMatchObject({ id: 'added', newerVersion: true });
+    expect(addedFile.newerVersion).toBeUndefined();
+    expect(current.load.data.counts).toEqual({ [path]: 5 });
+    expect(placeThreads(current.load.data.threads!, { path, lineCount: 50 }).map((p) => [p.thread.id, p.kind])).toEqual([
+      ['placed', 'line'], ['file', 'file'], ['added', 'newer'], ['added-file', 'file'],
+    ]);
+  });
+
+  test('F-16: the same head takes GitHub\'s positions as they are', async () => {
+    let reads = 0;
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => ok<'listThreads'>({ threads: [{ ...thread('t', path, 1), line: ++reads === 1 ? 4 : 6 }], endCursor: null, hasNextPage: false, headOid: info.headOid.toUpperCase() }),
+    });
+    await render(gw);
+    await act(async () => { current.refreshThreads(); });
+    expect(current.load).toMatchObject({ status: 'ready', data: { threads: [{ id: 't', line: 6 }] } });
   });
 });
 

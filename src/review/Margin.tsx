@@ -143,6 +143,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
   const fileHeading = useRef<HTMLHeadingElement>(null);
   const unplacedHeading = useId();
   const unsavedHeading = useId();
+  const newerHeading = useId();
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const orderedCards = useRef<readonly Placement[]>([]);
   const pendingCardFocus = useRef<{ id: string; header: HTMLButtonElement; following: string[] } | null>(null);
@@ -151,6 +152,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
   const ordered = useMemo(() => {
     const file: Placement[] = [];
     const outdated: Placement[] = [];
+    const newer: Placement[] = [];
     const retained: Placement[] = [];
     const inline: { placement: Placement; pos: number }[] = [];
     const unplaced: { placement: Placement; start: number; end: number; known: boolean }[] = [];
@@ -162,6 +164,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
       if (hidden && !hasEdit) continue;
       if (p.kind === 'file') file.push(p);
       else if (p.kind === 'outdated') outdated.push(p);
+      else if (p.kind === 'newer') newer.push(p);
       else {
         const pos = anchors?.get(id);
         if (pos !== undefined) inline.push({ placement: p, pos });
@@ -177,9 +180,9 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     const unplacedLines = orderByPosition(unplaced, (p) => p.start);
     const positioned = file.concat(retained, lines.map((p) => p.placement));
     return {
-      file, outdated, unplaced: unplacedLines, positioned, missing,
+      file, outdated, newer, unplaced: unplacedLines, positioned, missing,
       positions: new Set(lines.map((p) => p.pos)),
-      cards: outdated.concat(unplacedLines.map((p) => p.placement), positioned),
+      cards: outdated.concat(newer, unplacedLines.map((p) => p.placement), positioned),
     };
   }, [placements, showResolved, anchors, unsavedEdits]);
   const rememberCardFocus = useCallback((id: string, header: HTMLButtonElement) => {
@@ -334,7 +337,7 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
       </div>
       {withMargin && <aside aria-label="Review margin" className="rmd-margin" ref={margin}>
         {placements === null ? <p>Review-MD couldn't read this pull request's comments. <a href={prUrl} target="_blank" rel={EXTERNAL_REL}>Open the pull request on GitHub</a></p> : null}
-        {(ordered.missing.size > 0 || ordered.outdated.length > 0 || ordered.unplaced.length > 0) && <div ref={groups}>
+        {(ordered.missing.size > 0 || ordered.outdated.length > 0 || ordered.newer.length > 0 || ordered.unplaced.length > 0) && <div ref={groups}>
           {ordered.missing.size > 0 && <section className="rmd-margin-group" aria-labelledby={unsavedHeading}>
             <h3 id={unsavedHeading}>Unsaved edits</h3>
             {Array.from(ordered.missing).flatMap(([threadId, edits]) => edits.map((edit) => (
@@ -345,6 +348,11 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
             <h3><GroupEarmark kind="grey" count={outdatedCount} /> Outdated</h3>
             {ordered.outdated.map((p) => renderCard(p))}
           </div>}
+          {ordered.newer.length > 0 && <section className="rmd-margin-group" aria-labelledby={newerHeading}>
+            <h3 id={newerHeading}>On a newer version</h3>
+            <p className="muted">These comments were written on a newer version of this file. Show the latest version to see them in place.</p>
+            {ordered.newer.map((p) => renderCard(p))}
+          </section>}
           {ordered.unplaced.length > 0 && <section className="rmd-margin-group" aria-labelledby={unplacedHeading}>
             <h3 id={unplacedHeading}>Comments on lines this view can't show</h3>
             {onShowSource && <button type="button" className="rmd-margin-source" onClick={onShowSource}>Show the source</button>}
