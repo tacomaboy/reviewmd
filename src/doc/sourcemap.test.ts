@@ -272,7 +272,10 @@ describe('locateQuote', () => {
     expect(match?.source).toEqual({ from, to: from + 6 });
   });
 
-  test.each(['paragraph', 'code block'])('quote search in a %s takes less than six times as long on four times the text', (kind) => {
+  // Linear work takes about 4x as long on four times the text and quadratic work about 16x; 8x is the midpoint (geometric
+  // mean) between them. Each sample runs for at least 40 ms and the two sizes alternate, best of five: 15 calls of
+  // 0.2 ms each (3 ms) swung the ratio from 3.4x to 6.8x on CI's runner with no change in the code.
+  test.each(['paragraph', 'code block'])('quote search in a %s takes less than eight times as long on four times the text', (kind) => {
     const code = kind === 'code block';
     const inputs = [20_000, 80_000].map((length) => {
       const row = `${'x'.repeat(98)}a${code ? '\n' : ' '}`;
@@ -287,16 +290,22 @@ describe('locateQuote', () => {
         expect(match).toEqual({ from: doc.content.size - 3, to: doc.content.size - 2 });
       }
     }
-    const timings = inputs.map(({ doc, map, line }) => {
-      return Math.min(...Array.from({ length: 3 }, () => {
-        const start = performance.now();
-        for (let i = 0; i < 15; i++) locateQuote(doc, map, line, needle);
-        return (performance.now() - start) / 15;
-      }));
-    });
+    const sample = ({ doc, map, line }: (typeof inputs)[number]) => {
+      const start = performance.now();
+      let calls = 0;
+      let elapsed: number;
+      do {
+        locateQuote(doc, map, line, needle);
+        calls++;
+        elapsed = performance.now() - start;
+      } while (elapsed < 40);
+      return elapsed / calls;
+    };
+    const timings = [Infinity, Infinity];
+    for (let trial = 0; trial < 5; trial++) inputs.forEach((input, i) => { timings[i] = Math.min(timings[i], sample(input)); });
     const ratio = timings[1] / timings[0];
     console.log(`R137 ${kind} linearity (20k / 80k): ${timings.map((n) => n.toFixed(3)).join(' / ')} ms (${ratio.toFixed(2)}x)`);
-    expect(ratio).toBeLessThan(6);
+    expect(ratio).toBeLessThan(8);
   });
 
   test('finds the quote on its own line, using prefix/suffix as tie-breakers', () => {
