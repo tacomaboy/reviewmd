@@ -40,7 +40,11 @@ const isDigestThread = (x: unknown): x is DigestThread =>
 function isDigest(x: unknown): x is PollDigest {
   if (!isRecord(x) || typeof x['headOid'] !== 'string' || typeof x['updatedAt'] !== 'string') return false;
   const threads = x['threads'];
-  return Array.isArray(threads) && threads.length <= DIGEST_THREAD_CAP && threads.every(isDigestThread);
+  if (!Array.isArray(threads) || threads.length > DIGEST_THREAD_CAP) return false;
+  for (let i = 0; i < threads.length; i++) {
+    if (!Object.hasOwn(threads, i) || !isDigestThread(threads[i])) return false;
+  }
+  return true;
 }
 
 /** Only `{ type: 'digest', digest, at }` and `{ type: 'wait', until }`, exactly. Anything else is ignored. */
@@ -80,7 +84,8 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
   const base = o.intervalMs ?? POLL_INTERVAL_MS;
   const idleMs = o.idleMs ?? IDLE_MS;
   const name = 'rmd-poll:' + o.key;
-  const locks = lockManager();
+  const waitKey = 'rmd-poll-wait:' + o.key;
+  let locks = lockManager();
   const channel = openChannel(name);
   const win = typeof window !== 'undefined' ? window : null;
   const doc = typeof document !== 'undefined' ? document : null;
@@ -111,7 +116,27 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
   const visible = () => (o.isVisible ? o.isVisible() : doc === null || doc.visibilityState === 'visible');
   const idle = () => (o.isIdle ? o.isIdle() : Date.now() - lastActivity >= idleMs);
   const post = (m: Message) => { try { channel?.postMessage(m); } catch { /* nothing to tell */ } };
-  const clampWait = (until: number) => Math.min(until, Date.now() + MAX_WAIT_MS);
+
+  function keepWait(until: number): void {
+    waitUntil = Math.max(waitUntil, Math.min(until, Date.now() + MAX_WAIT_MS));
+  }
+
+  function readWait(): void {
+    try {
+      const raw = win?.localStorage.getItem(waitKey);
+      if (raw == null) return;
+      const stored = Number(raw);
+      if (Number.isFinite(stored)) keepWait(stored);
+    } catch { /* storage is optional */ }
+  }
+
+  function shareWait(until: number): void {
+    readWait();
+    keepWait(until);
+    // Only the leader writes, so a follower handling an old broadcast cannot overwrite a newer wait.
+    try { win?.localStorage.setItem(waitKey, String(waitUntil)); } catch { /* storage is optional */ }
+    post({ type: 'wait', until: waitUntil });
+  }
 
   function deliver(d: PollDigest): void {
     if (stopped) return;
@@ -144,31 +169,48 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
       r = null;
     }
     ticking = false;
-    if (stopped) return; // stop already released everything; a late result is dropped
-    if (r !== null && r.ok) {
-      interval = base;
-      const at = Date.now();
-      lastAt = at;
-      post({ type: 'digest', digest: r.data, at });
-      deliver(r.data);
-    } else {
-      const retry = r !== null && r.error.code === 'rate_limited' ? r.error.retryAfterSec : undefined;
-      if (retry !== undefined && Number.isFinite(retry) && retry > 0) {
-        waitUntil = clampWait(Date.now() + retry * 1000);
+    try {
+      if (stopped) return; // drop the result, then release the lock
+      if (r !== null && r.ok) {
+        interval = base;
+        const at = Date.now();
+        lastAt = Math.max(lastAt, at);
+        post({ type: 'digest', digest: r.data, at });
+        deliver(r.data);
       } else {
-        interval = Math.min(interval * 2, MAX_BACKOFF_MS);
-        waitUntil = Date.now() + interval;
+        const retry = r !== null && r.error.code === 'rate_limited' ? r.error.retryAfterSec : undefined;
+        let delay: number;
+        if (retry !== undefined && Number.isFinite(retry) && retry > 0) {
+          delay = retry * 1000;
+        } else {
+          interval = Math.min(interval * 2, MAX_BACKOFF_MS);
+          delay = interval;
+        }
+        shareWait(Date.now() + Math.max(base, delay));
       }
-      post({ type: 'wait', until: waitUntil });
+    } finally {
+      if (releaseAfterTick) { const done = releaseAfterTick; releaseAfterTick = null; done(); }
+      if (leader) schedule();
+      else evaluate();
     }
-    if (releaseAfterTick) { const done = releaseAfterTick; releaseAfterTick = null; done(); }
-    if (leader) schedule();
-    else evaluate();
+  }
+
+  function lead(): void {
+    readWait();
+    leader = true;
+    schedule();
+  }
+
+  function locksFailed(): void {
+    locks = null;
+    lockCtl = null;
+    contending = false;
+    evaluate();
   }
 
   function contend(): void {
     contending = true;
-    if (!locks) { leader = true; schedule(); return; }
+    if (!locks) { lead(); return; }
     const ctl = new AbortController();
     lockCtl = ctl;
     let granted: Promise<unknown>;
@@ -177,20 +219,21 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
         if (stopped || lockCtl !== ctl) return undefined; // given up while the grant was on its way
         return new Promise<void>((resolve) => {
           release = resolve;
-          leader = true;
-          schedule();
+          lead();
         });
       });
     } catch {
-      // A lock manager that refuses outright: act as our own leader rather than never polling.
-      lockCtl = null;
-      leader = true;
-      schedule();
+      locksFailed();
       return;
     }
-    granted.catch(() => {
-      // Aborted while waiting (expected), or refused: let the next event try again.
-      if (lockCtl === ctl) { lockCtl = null; contending = false; }
+    void granted.catch((error: unknown) => {
+      if (lockCtl !== ctl) return; // already withdrawn
+      if (isRecord(error) && error['name'] === 'AbortError') {
+        lockCtl = null;
+        contending = false;
+      } else {
+        locksFailed();
+      }
     });
   }
 
@@ -247,7 +290,7 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
       lastAt = Math.max(lastAt, Math.min(m.at, Date.now()));
       deliver(m.digest);
     } else {
-      waitUntil = clampWait(m.until);
+      keepWait(m.until);
     }
     if (leader) schedule();
   };
@@ -256,19 +299,19 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
   win?.addEventListener('focus', onActivity);
   doc?.addEventListener('visibilitychange', onVisibility);
   channel?.addEventListener('message', onMessage);
+  readWait();
   armIdleTimer();
   evaluate();
 
   return () => {
     if (stopped) return;
-    relinquish();
     stopped = true;
-    if (releaseAfterTick) { const r = releaseAfterTick; releaseAfterTick = null; r(); }
-    clearTimer();
+    relinquish();
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
     for (const t of ACTIVITY_EVENTS) win?.removeEventListener(t, onActivity, { capture: true });
     win?.removeEventListener('focus', onActivity);
     doc?.removeEventListener('visibilitychange', onVisibility);
+    channel?.removeEventListener('message', onMessage);
     try { channel?.close(); } catch { /* already closed */ }
   };
 }
@@ -302,7 +345,7 @@ export function digestChange(base: DigestBase, next: PollDigest, loadedHead: str
   }
   if (next.threads.length < DIGEST_THREAD_CAP) {
     if (idsDiffer || seen.size !== known.size) threads = true;
-  } else if (base.updatedAt === null || base.updatedAt !== next.updatedAt) {
+  } else if (base.updatedAt !== null && base.updatedAt !== next.updatedAt) {
     // At the cap, threads past the first 100 are seen only through the PR's updatedAt.
     threads = true;
   }

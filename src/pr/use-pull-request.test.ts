@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PollDigest, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
 import { encodeAnchorComment } from '../../shared/metadata';
+import { threadDigest } from '../live/poller';
 import { placeThreads } from '../review/threads';
 import { loadPullRequest, MAX_FILE_PAGES, usePullRequest } from './use-pull-request';
 
@@ -388,6 +389,83 @@ describe('usePullRequest live updates (R204)', () => {
     expect(reads).toBe(2);
     expect(current.newHead).toBeNull();
     expect(calls.filter((c) => c.op === 'getPullRequest')).toHaveLength(1);
+  });
+
+  test('the first matching digest at the cap establishes updatedAt without a new thread read', async () => {
+    const threads = Array.from({ length: 100 }, (_, i) => thread(`t${i}`, path, 1));
+    let digest = { ...same, threads: threadDigest(threads) };
+    const { gw, calls } = gateway({
+      ...base,
+      listThreads: () => ok<'listThreads'>({ threads, endCursor: null, hasNextPage: false }),
+      pollPr: () => ok<'pollPr'>(digest),
+    });
+    await render(gw);
+    await wait(30_000);
+    expect(calls.filter((c) => c.op === 'listThreads')).toHaveLength(1);
+
+    digest = { ...digest, updatedAt: 'U2' };
+    await wait(30_000);
+    expect(calls.filter((c) => c.op === 'listThreads')).toHaveLength(2);
+  });
+
+  test('a failed thread refresh is retried by the next unchanged digest', async () => {
+    const fresh = thread('t1', path, 2);
+    let reads = 0;
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => {
+        reads++;
+        if (reads === 2) return err('upstream');
+        return ok<'listThreads'>({ threads: [reads === 1 ? loaded : fresh], endCursor: null, hasNextPage: false });
+      },
+      pollPr: () => ok<'pollPr'>({ ...same, threads: threadDigest([fresh]) }),
+    });
+    await render(gw);
+    await wait(30_000);
+    expect(reads).toBe(2);
+    expect(current.load).toMatchObject({ status: 'ready', data: { threads: [loaded] } });
+
+    await wait(30_000);
+    expect(reads).toBe(3);
+    expect(current.load).toMatchObject({ status: 'ready', data: { threads: [fresh] } });
+    await wait(30_000);
+    expect(reads).toBe(3);
+  });
+
+  test('two changed digests within one interval keep the second refresh owed', async () => {
+    const channel = Object.assign(new EventTarget(), { close: vi.fn(), postMessage: vi.fn() });
+    vi.stubGlobal('BroadcastChannel', vi.fn(function () { return channel; }));
+    const receive = (d: PollDigest) => act(async () => {
+      channel.dispatchEvent(new MessageEvent('message', { data: { type: 'digest', digest: d, at: Date.now() } }));
+    });
+    const first = thread('t1', path, 2);
+    const latest = thread('t1', path, 3);
+    const latestDigest = { ...same, threads: threadDigest([latest]) };
+    let finish!: (r: OpResult<'listThreads'>) => void;
+    const read = new Promise<OpResult<'listThreads'>>((resolve) => { finish = resolve; });
+    let reads = 0;
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => {
+        reads++;
+        if (reads === 2) return read;
+        return ok<'listThreads'>({ threads: [reads === 1 ? loaded : latest], endCursor: null, hasNextPage: false });
+      },
+      pollPr: () => ok<'pollPr'>(latestDigest),
+    });
+    await render(gw);
+    await receive({ ...same, threads: threadDigest([first]) });
+    await wait(1000);
+    await receive(latestDigest);
+    await act(async () => { finish(ok<'listThreads'>({ threads: [first], endCursor: null, hasNextPage: false })); });
+
+    await wait(28_999);
+    await receive(latestDigest);
+    expect(reads).toBe(2);
+    await wait(1);
+    await receive(latestDigest);
+    expect(reads).toBe(3);
+    expect(current.load).toMatchObject({ status: 'ready', data: { threads: [latest] } });
   });
 
   test('a new head is reported once, and reload clears it', async () => {

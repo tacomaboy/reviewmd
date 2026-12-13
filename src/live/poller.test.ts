@@ -99,6 +99,7 @@ function setVisible(t: Tab, v: boolean): void {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(T0);
+  window.localStorage.clear();
   locks = new FakeLocks();
   vi.stubGlobal('navigator', { locks });
   vi.stubGlobal('BroadcastChannel', FakeChannel);
@@ -262,6 +263,63 @@ describe('startSharedPoller', () => {
     expect(b.ticks).toBe(1);
   });
 
+  test('a past wait cannot shorten a later cooldown, and a broadcast wait is capped at an hour', async () => {
+    const a = tab();
+    const other = new FakeChannel('rmd-poll:k');
+    other.postMessage({ type: 'wait', until: T0 + 7_200_000 });
+    await to(40_000);
+    other.postMessage({ type: 'wait', until: T0 + 35_000 });
+    other.close();
+    await to(3_599_999);
+    expect(a.ticks).toBe(0);
+    await to(3_600_000);
+    expect(a.ticks).toBe(1);
+  });
+
+  test('an older digest cannot move the next tick earlier and a future digest is clamped to now', async () => {
+    const a = tab();
+    const other = new FakeChannel('rmd-poll:k');
+    await to(20_000);
+    other.postMessage({ type: 'digest', digest: digest(1), at: T0 + 100_000 });
+    other.postMessage({ type: 'digest', digest: digest(2), at: T0 + 10_000 });
+    other.close();
+    await to(49_999);
+    expect(a.ticks).toBe(0);
+    await to(50_000);
+    expect(a.ticks).toBe(1);
+  });
+
+  test.each(['before', 'after'])('a follower started %s back-off reads the shared cooldown without broadcasts', async (when) => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const a = tab();
+    const startBefore = when === 'before' ? tab() : null;
+    a.answer = () => limited(120);
+    await to(30_000);
+    expect(window.localStorage.getItem('rmd-poll-wait:k')).toBe(String(T0 + 150_000));
+    const b = startBefore ?? tab();
+    a.stop();
+    await to(149_999);
+    expect(b.ticks).toBe(0);
+    await to(150_000);
+    expect(b.ticks).toBe(1);
+  });
+
+  test('a wait from GitHub is clamped to between the poll interval and an hour', async () => {
+    const a = tab();
+    a.answer = () => limited(1);
+    await to(30_000);
+    await to(59_999);
+    expect(a.ticks).toBe(1);
+    a.answer = () => limited(7200);
+    await to(60_000);
+    expect(a.ticks).toBe(2);
+    expect(window.localStorage.getItem('rmd-poll-wait:k')).toBe(String(T0 + 3_660_000));
+    await to(3_659_999);
+    expect(a.ticks).toBe(2);
+    await to(3_660_000);
+    expect(a.ticks).toBe(3);
+  });
+
   test('a leader that hides mid-tick keeps the lock until that tick ends, so two tabs never tick at once', async () => {
     const a = tab();
     const b = tab();
@@ -299,7 +357,7 @@ describe('startSharedPoller', () => {
     expect(a.got).toEqual([digest(1), digest(2)]);
   });
 
-  test('stop drops a late tick and releases the lock', async () => {
+  test('stop keeps the lock until the tick settles and drops its result', async () => {
     const a = tab();
     const b = tab();
     await settle();
@@ -307,11 +365,14 @@ describe('startSharedPoller', () => {
     a.answer = () => new Promise((resolve) => { finish = resolve; });
     await to(30_000);
     a.stop();
+    await to(100_000);
+    expect(b.ticks).toBe(0);
+    expect(locks.waiting).toBe(1);
     finish(ok(digest(9)));
     await settle();
     expect(a.got).toEqual([]);
     expect(b.got).toEqual([]); // nothing was broadcast
-    await to(30_000);
+    await to(100_000);
     expect(b.ticks).toBe(1); // B took over at once: the next tick was already due
     expect(b.got).toEqual([digest(1)]);
     await to(300_000);
@@ -348,6 +409,7 @@ describe('startSharedPoller', () => {
       { type: 'digest', digest: { ...good, threads: 'none' }, at: 1 },
       { type: 'digest', digest: { ...good, threads: [null] }, at: 1 },
       { type: 'digest', digest: { ...good, threads: [{ id: 'x' }] }, at: 1 },
+      { type: 'digest', digest: { ...good, threads: new Array(1) }, at: 1 },
       { type: 'wait', until: 'later' },
       { type: 'wait', until: T0 + 500_000, extra: 1 },
       { type: 'other', until: T0 + 500_000 },
@@ -370,6 +432,21 @@ describe('startSharedPoller', () => {
     await to(30_000);
     expect(a.ticks).toBe(1);
     expect(a.got).toEqual([digest(1)]);
+  });
+
+  test('an asynchronous Web Lock failure falls back to polling for the life of the poller', async () => {
+    const request = vi.fn(async () => { throw new DOMException('Locks unavailable', 'NotSupportedError'); });
+    vi.stubGlobal('navigator', { locks: { request } });
+    const a = tab();
+    await to(30_000);
+    expect(a.ticks).toBe(1);
+    setVisible(a, false);
+    await to(60_000);
+    expect(a.ticks).toBe(1);
+    setVisible(a, true);
+    await to(60_000);
+    expect(a.ticks).toBe(2);
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   test('without BroadcastChannel it still polls, and sends nothing', async () => {
@@ -416,8 +493,11 @@ describe('digestChange', () => {
     const atCap: DigestBase = { updatedAt: 'U1', threads: hundred };
     expect(digestChange(atCap, next(hundred), HEAD).threads).toBe(false);
     expect(digestChange(atCap, next(hundred, { updatedAt: 'U2' }), HEAD).threads).toBe(true);
-    // After a load the PR's updatedAt is unknown: one refresh, then the baseline is the digest.
-    expect(digestChange({ updatedAt: null, threads: hundred }, next(hundred), HEAD).threads).toBe(true);
+    // The first digest establishes updatedAt, but its thread changes still count.
+    const justLoaded: DigestBase = { updatedAt: null, threads: hundred };
+    expect(digestChange(justLoaded, next(hundred), HEAD).threads).toBe(false);
+    const resolved = [dt('t0', { isResolved: true }), ...hundred.slice(1)];
+    expect(digestChange(justLoaded, next(resolved), HEAD).threads).toBe(true);
     // Below the cap, updatedAt alone (a new commit, a label) is not a thread change.
     expect(digestChange(base, next([dt('a'), dt('b')], { updatedAt: 'U7' }), HEAD).threads).toBe(false);
   });

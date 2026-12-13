@@ -211,6 +211,22 @@ export function PrPage(p: PrPageProps) {
   const fileOutcomes = headOid !== undefined && outcomes.key === `${prKey}@${headOid}` ? outcomes.map : NO_OUTCOMES;
   const loadedThreads = load.status === 'ready' ? load.data.threads : null;
   const draftCount = useMemo(() => countPending(loadedThreads), [loadedThreads]);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusAfterReload = useRef<{ prKey: string; gateway: Gateway } | null>(null);
+  function showLatest() {
+    focusAfterReload.current = { prKey, gateway };
+    reload();
+  }
+  useEffect(() => {
+    const requested = focusAfterReload.current;
+    if (requested === null) return;
+    if (requested.prKey !== prKey || requested.gateway !== gateway || load.status === 'error') {
+      focusAfterReload.current = null;
+    } else if (load.status === 'ready') {
+      focusAfterReload.current = null;
+      heading.current?.focus();
+    }
+  }, [prKey, gateway, load.status]);
   // While the load is in error, ANY vault event may be the fix (a replaced key for the same owner), so it reloads once per event.
   // While loaded, ordinary events do not reload: only the quiet key above (locking, or a key for this owner coming or going) does, and the hook handles that itself.
   const seenVault = useRef(p.vault);
@@ -229,48 +245,52 @@ export function PrPage(p: PrPageProps) {
   }, [loaded, onLoaded, pr.owner, pr.repo, pr.number]);
 
   const title = `${pr.owner}/${pr.repo}#${pr.number}`;
+  const info = load.status === 'ready' ? load.data.info : null;
+  let content: ReactNode;
   if (load.status === 'loading') {
-    return <section className="pr"><h1>{title}</h1><p className="muted" role="status">Opening this pull request…</p></section>;
-  }
-  if (load.status === 'error') {
-    return (
-      <section className="pr">
-        <h1>{title}</h1>
+    content = <p className="muted" role="status">Opening this pull request…</p>;
+  } else if (load.status === 'error') {
+    content = (
+      <>
         <ErrorPanel error={load.error} p={p} retry={reload} />
         <p><a href="#/">Back to start</a></p>
-      </section>
+      </>
+    );
+  } else {
+    const { data } = load;
+    const tokenKind: TokenKind | null = p.mode === 'vault' ? (p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.kind ?? null) : null;
+    const states = prStates(data.info, data.access, { mode: p.mode, tokenKind });
+    const pending = hasPending ?? draftCount > 0;
+    content = (
+      <>
+        {states.canComment ? <SubmitReview gateway={gateway} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
+          files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={draftCount} hasPending={pending}
+          reviewId={reviewId} forget={forget} refreshThreads={refreshThreads} /> : null}
+        {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
+        <StateBanner reasons={states.reasons} />
+        {p.file !== undefined ? (
+          <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} onOutcome={reportOutcome} commenting={states.canComment ? {
+            add, forceFile, refreshThreads, participants: data.info.participants, hasPending: pending,
+          } : undefined} />
+        ) : (
+          <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />
+        )}
+        <p><a href="#/">Back to start</a></p>
+      </>
     );
   }
 
-  const { data } = load;
-  const tokenKind: TokenKind | null = p.mode === 'vault' ? (p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.kind ?? null) : null;
-  const states = prStates(data.info, data.access, { mode: p.mode, tokenKind });
-  const pending = hasPending ?? draftCount > 0;
   return (
     <section className="pr">
-      <h1>{data.info.title}</h1>
-      <p className="muted">
-        {title}{data.info.author ? ` · by ${data.info.author}` : ''}{data.info.isDraft ? ' · Draft' : ''}
-      </p>
-      {newHead !== null ? (
-        <div className="panel" data-role="new-commits">
-          <p role="status">This pull request has new commits since you opened it.</p>
-          <button type="button" className="primary" onClick={reload}>Show the latest version</button>
-        </div>
-      ) : null}
-      {states.canComment ? <SubmitReview gateway={gateway} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
-        files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={draftCount} hasPending={pending}
-        reviewId={reviewId} forget={forget} refreshThreads={refreshThreads} /> : null}
-      {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
-      <StateBanner reasons={states.reasons} />
-      {p.file !== undefined ? (
-        <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} onOutcome={reportOutcome} commenting={states.canComment ? {
-          add, forceFile, refreshThreads, participants: data.info.participants, hasPending: pending,
-        } : undefined} />
-      ) : (
-        <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />
-      )}
-      <p><a href="#/">Back to start</a></p>
+      <h1 ref={heading} tabIndex={-1}>{info?.title ?? title}</h1>
+      {info !== null ? <p className="muted">{title}{info.author ? ` · by ${info.author}` : ''}{info.isDraft ? ' · Draft' : ''}</p> : null}
+      <div className={newHead === null ? undefined : 'panel'} data-role="new-commits">
+        <p role="status" style={newHead === null ? { margin: 0 } : undefined}>
+          {newHead === null ? null : 'This pull request has new commits since you opened it.'}
+        </p>
+        {newHead !== null ? <button type="button" className="primary" onClick={showLatest}>Show the latest version</button> : null}
+      </div>
+      {content}
     </section>
   );
 }

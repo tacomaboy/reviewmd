@@ -38,16 +38,20 @@ afterEach(() => {
 });
 
 const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const status = () => host.querySelector('[data-role="new-commits"] [role="status"]');
 const banners = () => [...host.querySelectorAll('[role="status"]')].filter((el) => el.textContent === BANNER);
 const button = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name);
 
 describe('PrPage new-commits banner (R205)', () => {
-  test('shows once when the head moves, and "Show the latest version" loads it', async () => {
+  test('announces in the mounted status region and focuses the heading once the button reload finishes', async () => {
     let head = OLD;
     let opens = 0;
+    let finishReload!: () => void;
+    const reloading = new Promise<void>((resolve) => { finishReload = resolve; });
     const digest = (): PollDigest => ({ headOid: NEW, updatedAt: 'U1', threads: [] });
     const gateway: Gateway = {
       async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
+        if (req.op === 'getPullRequest' && ++opens === 2) await reloading;
         const answers: { [K in OpName]?: OpResult<K> } = {
           getPullRequest: { ok: true, data: { ...info, headOid: head } },
           getWriteAccess: { ok: true, data: access },
@@ -56,30 +60,44 @@ describe('PrPage new-commits banner (R205)', () => {
           getPendingReview: { ok: true, data: null },
           pollPr: { ok: true, data: digest() },
         };
-        if (req.op === 'getPullRequest') opens++;
         return answers[req.op] as OpResult<N>;
       },
     };
     const props: PrPageProps = { gateway, userKey: 'gh:1', mode: 'worker', pr: PR, vault: null, appSlug: null, onOpenKeys: vi.fn() };
     await act(async () => { root.render(<PrPage {...props} />); });
-    expect(host.querySelector('h1')!.textContent).toBe('Rewrite the guide');
+    const heading = host.querySelector('h1')!;
+    expect(heading.textContent).toBe('Rewrite the guide');
+    expect(document.activeElement).not.toBe(heading);
+    const region = status();
+    expect(region?.textContent).toBe('');
     expect(banners()).toHaveLength(0);
 
     await wait(30_000);
-    expect(banners()).toHaveLength(1);
+    expect(banners()).toEqual([region]);
     await wait(60_000);
-    expect(banners()).toHaveLength(1);
+    expect(banners()).toEqual([region]);
 
     head = NEW;
-    await act(async () => { button('Show the latest version')!.click(); });
+    const latest = button('Show the latest version')!;
+    latest.focus();
+    await act(async () => { latest.click(); });
     expect(opens).toBe(2);
+    expect(status()).toBe(region);
     expect(banners()).toHaveLength(0);
-    expect(host.querySelector('h1')!.textContent).toBe('Rewrite the guide');
+    expect(host.textContent).toContain('Opening this pull request…');
+    expect(document.activeElement).not.toBe(heading);
+
+    await act(async () => { finishReload(); });
+    expect(heading.textContent).toBe('Rewrite the guide');
+    expect(heading.tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(heading);
+    expect(status()).toBe(region);
     await wait(30_000);
     expect(banners()).toHaveLength(0); // the page now shows the new head
   });
 
-  test('no banner while the head is the one the page loaded', async () => {
+  test('the banner clears when the loaded head returns and reappears if it moves again', async () => {
+    let head = OLD.toUpperCase();
     const gateway: Gateway = {
       async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
         const answers: { [K in OpName]?: OpResult<K> } = {
@@ -88,7 +106,7 @@ describe('PrPage new-commits banner (R205)', () => {
           listPrFiles: { ok: true, data: { files: [file('docs/guide.md')], nextPage: null } },
           listThreads: { ok: true, data: { threads: [], endCursor: null, hasNextPage: false } },
           getPendingReview: { ok: true, data: null },
-          pollPr: { ok: true, data: { headOid: OLD.toUpperCase(), updatedAt: 'U1', threads: [] } },
+          pollPr: { ok: true, data: { headOid: head, updatedAt: 'U1', threads: [] } },
         };
         return answers[req.op] as OpResult<N>;
       },
@@ -97,5 +115,18 @@ describe('PrPage new-commits banner (R205)', () => {
     await wait(90_000);
     expect(banners()).toHaveLength(0);
     expect(button('Show the latest version')).toBeUndefined();
+
+    head = NEW;
+    await wait(30_000);
+    expect(banners()).toHaveLength(1);
+
+    head = OLD.toUpperCase();
+    await wait(30_000);
+    expect(status()?.textContent).toBe('');
+    expect(button('Show the latest version')).toBeUndefined();
+
+    head = NEW;
+    await wait(30_000);
+    expect(banners()).toHaveLength(1);
   });
 });

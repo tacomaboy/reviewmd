@@ -118,10 +118,14 @@ test('a moved head shows the new-commits banner, and its button loads the latest
   await expect(banner).toHaveCount(1);
   expect(sent('getPullRequest')).toHaveLength(1);
 
+  const readsBeforeReload = sent('getFileText').length;
   await page.getByRole('button', { name: 'Show the latest version', exact: true }).click();
   await expect(banner).toHaveCount(0);
   await expect(page.locator('[data-role="doc-body"]').getByText(DOC_TEXT)).toBeVisible();
   expect(sent('getPullRequest'), 'the button loads the pull request again').toHaveLength(2);
+  expect(sent('getFileText').slice(readsBeforeReload)).toContainEqual({
+    op: 'getFileText', pr: LIVE_PR, vars: { ref: NEW_HEAD, path: LIVE_FILE },
+  });
 });
 
 test('polling stops after 10 idle minutes and resumes on a key press', async ({ page }) => {
