@@ -4,7 +4,7 @@ import { Decoration, EditorView, type DecorationSet, type GutterMarker } from '@
 import { useEffect, useRef } from 'react';
 import type { GuardedSource } from './parse-guard';
 import { putAway } from './put-away';
-import { setSourceMarkers, sourceState } from './source-state';
+import { setSourceMarkers, sourceOffset, sourceState } from './source-state';
 
 export { sourceInput, sourceState, type SourceStateOptions } from './source-state';
 
@@ -55,14 +55,34 @@ export function createSourceEditor(host: HTMLElement, source: GuardedSource, o: 
   const syntax = source.syntax === true;
   const initialReview = o.review ?? null;
   let review = initialReview;
+  const listeners = new Set<() => void>();
+  // Index GitHub's lines once so the first caret change does no whole-file work.
+  const offset = sourceOffset(source.info);
+  const blankLines = new Set<number>();
+  const blank = /[^\S\n]*(?:\n|$)/y;
+  source.info.lineStarts.forEach((from, i) => {
+    blank.lastIndex = from;
+    if (blank.test(source.info.text)) blankLines.add(i + 1);
+  });
   const state = sourceState(source.info, {
-    syntax, markers: initialReview?.markers, onGutterClick: o.onGutterClick,
-    extra: [themes.of(themeExtension(o.theme)), initialReview ? highlights.init(() => initialReview.decorations) : highlights, reviewTheme],
+    syntax, keyboard: true, markers: initialReview?.markers, onGutterClick: o.onGutterClick,
+    extra: [
+      themes.of(themeExtension(o.theme)), initialReview ? highlights.init(() => initialReview.decorations) : highlights, reviewTheme,
+      EditorView.updateListener.of((update) => {
+        if (update.selectionSet && !update.startState.selection.eq(update.state.selection)) {
+          for (const listener of listeners) listener();
+        }
+      }),
+    ],
   });
   const view = new EditorView({ root: shadow, parent: mount, state });
   if (syntax) ensureSyntaxTree(view.state, view.state.doc.length, FINISH_TREE_MS);
   return {
-    source, view, themes, host,
+    source, view, themes, host, offset, blankLines,
+    onSelectionChange(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     lineTop: (pos: number) => view.documentTop + view.lineBlockAt(pos).top,
     setReview: (next: SourceReview | null) => {
       if (next === review) return;

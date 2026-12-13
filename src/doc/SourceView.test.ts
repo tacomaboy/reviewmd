@@ -76,6 +76,25 @@ describe('SourceView state', () => {
 
 // R105: a cleared Source view finishes its syntax tree once, when it is created, so scrolling never starts a parse again.
 describe('createSourceEditor', () => {
+  test('the Source editor is a tab stop with a drawn caret and selection, and stays read-only', () => {
+    const host = document.createElement('div');
+    const { view } = createSourceEditor(host, source('one', false), { theme: 'light' });
+    try {
+      expect(view.state.readOnly).toBe(true);
+      expect(view.contentDOM.tabIndex).toBe(0);
+      expect(view.contentDOM.getAttribute('aria-readonly')).toBe('true');
+      expect(view.contentDOM.getAttribute('contenteditable')).toBe('false');
+      expect(view.contentDOM.getAttribute('spellcheck')).toBe('false');
+      expect(view.contentDOM.getAttribute('autocorrect')).toBe('off');
+      expect(view.dom.querySelector('.cm-cursorLayer')).not.toBeNull();
+      expect(view.dom.querySelector('.cm-selectionLayer')).not.toBeNull();
+      view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true }));
+      expect(view.state.doc.toString()).toBe('one');
+    } finally {
+      view.destroy();
+    }
+  });
+
   test('draws the initial earmark and highlight without dispatching, and skips the same review', () => {
     const host = document.createElement('div');
     document.body.append(host);

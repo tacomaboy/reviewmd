@@ -201,8 +201,7 @@ export function lineToPos(map: SourceMap, doc: PmNode, line: number, insideClosi
   return start + Math.round(node.content.size * ((line - block.startLine) / spanLines));
 }
 
-/** The source line for an editor position (the start line of the deepest block holding it), or null. */
-export function posToLine(map: SourceMap, pos: number): number | null {
+function blockAtPos(map: SourceMap, pos: number): BlockRange | null {
   if (map.coarse || pos < 0) return null;
   let found: BlockRange | null = null;
   let level = map.blocks;
@@ -213,7 +212,29 @@ export function posToLine(map: SourceMap, pos: number): number | null {
     if (!hit.children) break;
     level = hit.children;
   }
-  return found ? found.startLine : null;
+  return found;
+}
+
+/** The source line for an editor position (the start line of the deepest block holding it), or null. */
+export function posToLine(map: SourceMap, pos: number): number | null {
+  return blockAtPos(map, pos)?.startLine ?? null;
+}
+
+function quoteRunAt(runs: readonly QuoteRun[], pos: number): QuoteRun | undefined {
+  const run = runs[firstAtLeast(runs, pos + 1, (r) => r.pos) - 1];
+  return run && pos < run.pos + run.length ? run : undefined;
+}
+
+/** Lines for the first and last selected characters, using the holding blocks at unmapped endpoints. */
+export function renderedSelectionLines(map: SourceMap, from: number, to: number) {
+  if (map.coarse || from >= to) return null;
+  function line(pos: number, edge: 'startLine' | 'endLine') {
+    const run = map.quoteRuns && quoteRunAt(map.quoteRuns, pos);
+    return run ? lineOfOffset(map.info, run.from + pos - run.pos) : blockAtPos(map, pos)?.[edge];
+  }
+  const startLine = line(from, 'startLine');
+  const endLine = line(to - 1, 'endLine');
+  return startLine === undefined || endLine === undefined ? null : { startLine, endLine };
 }
 
 /** Index the immutable rendered document once so reading a quote skips text before the selection. */
@@ -262,8 +283,8 @@ export function renderedQuoteReader(doc: PmNode): (from: number, to: number) => 
     const end = blocks[last];
     return {
       exact: selected.join('\n'),
-      prefix: start?.textblock && start.from < from ? read(start, from - 32, from) : '',
-      suffix: end?.textblock && to < end.to ? read(end, to, to + 32) : '',
+      prefix: start?.textblock && start.from < from ? read(start, from - 32, from).replace(/^[\uDC00-\uDFFF]/, '') : '',
+      suffix: end?.textblock && to < end.to ? read(end, to, to + 32).replace(/[\uD800-\uDBFF]$/, '') : '',
     };
   };
 }
@@ -391,7 +412,7 @@ function scanMatches(text: string, exact: string, table: Uint32Array, visit: (at
 
 function withSource(match: QuoteMatch | null, runs: readonly QuoteRun[] | undefined): QuoteMatch | null {
   if (!match || !runs?.length) return match;
-  const run = runs[firstAtLeast(runs, match.from + 1, (r) => r.pos) - 1];
+  const run = quoteRunAt(runs, match.from);
   if (run && match.to <= run.pos + run.length) {
     match.source = { from: run.from + match.from - run.pos, to: run.from + match.to - run.pos };
   }

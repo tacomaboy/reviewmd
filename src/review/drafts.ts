@@ -1,25 +1,29 @@
 import type { LineIndex } from '../../shared/diff/hunks';
+import { gwError } from '../../shared/gateway/errors';
 import type { Gateway, GatewayError, OpResult, OpVars, PrRef } from '../../shared/gateway/types';
 import { encodeAnchorComment } from '../../shared/metadata';
 import type { AnchorMeta, AnchorQuote } from '../../shared/metadata';
 
 export type PendingReviewResult =
-  | { ok: true; data: { reviewId: string; adopted: boolean } }
+  | { ok: true; data: { reviewId: string; commitOid: string; adopted: boolean } }
   | { ok: false; error: GatewayError };
 
 /** Adopts the viewer's pending review, otherwise creates one on the viewed head. A `conflict` re-queries once. */
-export async function ensurePendingReview(gw: Gateway, pr: PrRef, viewedHeadOid: string): Promise<PendingReviewResult> {
+export async function ensurePendingReview(
+  gw: Gateway, pr: PrRef, viewedHeadOid: string, isCurrent: () => boolean = () => true,
+): Promise<PendingReviewResult> {
   const first = await gw.call({ op: 'getPendingReview', pr, vars: {} });
   if (!first.ok) return first;
-  if (first.data) return { ok: true, data: { reviewId: first.data.reviewId, adopted: true } };
+  if (first.data) return { ok: true, data: { reviewId: first.data.reviewId, commitOid: first.data.commitOid, adopted: true } };
+  if (!isCurrent()) return { ok: false, error: gwError('invalid') };
 
   const created = await gw.call({ op: 'createPendingReview', pr, vars: { commitOid: viewedHeadOid } });
-  if (created.ok) return { ok: true, data: { reviewId: created.data.reviewId, adopted: false } };
-  if (created.error.code !== 'conflict') return created;
+  if (created.ok) return { ok: true, data: { reviewId: created.data.reviewId, commitOid: viewedHeadOid, adopted: false } };
+  if (created.error.code !== 'conflict' || !isCurrent()) return created;
 
   const again = await gw.call({ op: 'getPendingReview', pr, vars: {} });
   if (!again.ok) return again;
-  if (again.data) return { ok: true, data: { reviewId: again.data.reviewId, adopted: true } };
+  if (again.data) return { ok: true, data: { reviewId: again.data.reviewId, commitOid: again.data.commitOid, adopted: true } };
   return created;
 }
 

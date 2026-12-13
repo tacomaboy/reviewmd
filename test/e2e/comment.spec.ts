@@ -177,3 +177,40 @@ test('the Source gutter opens the composer for its line and Cancel restores focu
   await expect(panel).toHaveCount(0);
   await expect(source.locator('.cm-scroller')).toBeFocused();
 });
+
+test('keyboard only: a Source caret offers its line, Tab reaches the button, and c opens a selection', async ({ page }) => {
+  const drafts = watch(page);
+  await page.getByRole('button', { name: 'Source', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  const content = page.locator('[data-role="source-view"] .cm-content');
+  await expect(content).toBeVisible();
+  await content.focus();
+  await expect(content).toBeFocused();
+  // Line 7 is the line this PR changed ("The checklist now has a second step.").
+  for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowDown');
+  // Wait for the button, as a person would see it before tabbing (a Tab before it is drawn failed once under load).
+  const choice = page.locator('.rmd-comment-choice');
+  await expect(choice).toHaveText('Comment on line 7');
+  await page.keyboard.press('Tab');
+  await expect(choice).toBeFocused();
+  await page.keyboard.press('Enter');
+  const panel = page.locator('.rmd-comment-panel');
+  const field = panel.getByRole('combobox', { name: 'Comment' });
+  await expect(field).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(panel).toHaveCount(0);
+
+  await content.focus();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+End');
+  await page.keyboard.press('c');
+  await expect(field).toBeFocused();
+  await page.keyboard.type('Typed without a mouse');
+  await page.keyboard.press('Control+Enter');
+  await expect(panel).toHaveCount(0);
+  await expect.poll(() => drafts.length).toBe(1);
+  expect(drafts[0]!.vars).toMatchObject({ path: COMMENT_FILE, subjectType: 'LINE', line: 7 });
+  expect(drafts[0]!.vars).not.toHaveProperty('startLine');
+  expect(drafts[0]!.vars.body).toContain('Typed without a mouse');
+  await expect(page.locator(DRAFT_CARD)).toHaveCount(1);
+});

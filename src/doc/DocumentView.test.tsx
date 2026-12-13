@@ -11,6 +11,7 @@ import type { HighlightPlan } from './guard-protocol';
 import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
 import { sourceInput } from './source-state';
 import { createReviewEditor, type ReviewEditor } from './renderer/editor';
+import * as sourcemap from './sourcemap';
 import { guarded } from './test-support/inprocess-worker';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -46,6 +47,7 @@ describe('document commenting', () => {
   const button = (label: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === label);
   const field = () => host.querySelector('textarea');
   const click = (label: string) => act(async () => { button(label)!.click(); });
+  const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   const post = async (body: string) => {
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), body);
@@ -54,7 +56,8 @@ describe('document commenting', () => {
     await click('Add to review');
   };
 
-  async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean } = {}) {
+  async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean; forceFile?: boolean;
+    createEditor?: typeof createReviewEditor } = {}) {
     const writes: OpRequest<'addDraftThread'>['vars'][] = [];
     const responses = [...(options.responses ?? [])];
     const refreshThreads = vi.fn();
@@ -68,9 +71,9 @@ describe('document commenting', () => {
     } };
     const commenting: DocumentViewProps['commenting'] = options.canComment === false ? undefined : {
       blobSha, patch: options.patch === undefined ? patch : options.patch, hasPending: false,
-      participants: ['alice'], refreshThreads, add: (write) => write('review'),
+      participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false, add: (write) => write('review', options.forceFile ?? false),
     };
-    const deps = { guard: guarded };
+    const deps = { guard: guarded, createEditor: options.createEditor };
     await show(gateway, deps, { commenting });
     const reload = (threads: Thread[]) => show(gateway, deps, { commenting, threads });
     return { writes, refreshThreads, reload };
@@ -90,15 +93,16 @@ describe('document commenting', () => {
         document.getSelection()!.addRange(range);
       }
       document.dispatchEvent(new Event('selectionchange'));
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      await frame();
     });
   }
 
-  test('Comment opens from a rendered selection, sends a LINE draft and focuses its card after refresh', async () => {
+  test('Comment opens from a rendered selection, sends a LINE draft and restores focus through refresh', async () => {
     const { writes, refreshThreads, reload } = await open('one\n\ntwo');
     const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
     await select(two, 1, two, 3);
     expect(button('Comment')).toBeDefined();
+    const opener = button('Comment');
     await click('Comment');
     expect(document.activeElement).toBe(field());
     await post('A line comment');
@@ -106,8 +110,74 @@ describe('document commenting', () => {
     expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { blobSha, line: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } });
     expect(refreshThreads).toHaveBeenCalledOnce();
     expect(field()).toBeNull();
+    expect(document.activeElement).toBe(opener);
     await reload([lineThread(3, { id: saved.data.threadId })]);
-    expect(document.activeElement?.closest('[data-review-card]')?.getAttribute('data-review-card')).toBe(saved.data.threadId);
+    expect(host.querySelector(`[data-review-card="${saved.data.threadId}"]`)).not.toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  test('scroll frames measure the button without resolving DOM endpoints again', async () => {
+    const positions = vi.fn();
+    const measure = vi.spyOn(Range.prototype, 'getBoundingClientRect');
+    try {
+      await open('one\n\ntwo', { createEditor: async (el, options) => {
+        const editor = await createReviewEditor(el, options);
+        const posAtDOM = editor.view.posAtDOM.bind(editor.view);
+        editor.view.posAtDOM = (node, offset) => { positions(); return posAtDOM(node, offset); };
+        return editor;
+      } });
+      const node = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+      await select(node, 0, node, 3);
+      expect(button('Comment')).toBeDefined();
+      expect(positions).toHaveBeenCalledTimes(2);
+      measure.mockClear();
+      await act(async () => {
+        window.dispatchEvent(new Event('scroll'));
+        window.dispatchEvent(new Event('scroll'));
+        await frame();
+      });
+      expect(positions).toHaveBeenCalledTimes(2);
+      expect(measure).toHaveBeenCalledOnce();
+      await select(node, 0, node, 3);
+      expect(positions).toHaveBeenCalledTimes(2);
+      await select(node, 1, node, 3);
+      expect(positions).toHaveBeenCalledTimes(4);
+    } finally {
+      measure.mockRestore();
+    }
+  });
+
+  test('the rendered quote index is lazy and survives a round trip through Source', async () => {
+    const index = vi.spyOn(sourcemap, 'renderedQuoteReader');
+    try {
+      await open('one');
+      const one = host.querySelector('.ProseMirror p')!.firstChild!;
+      await select(one, 0, one, 3);
+      expect(index).not.toHaveBeenCalled();
+      await click('Comment');
+      await click('Cancel');
+      await click('Source');
+      await click('Rendered');
+      await select(one, 1, one, 3);
+      await click('Comment');
+      expect(field()).not.toBeNull();
+      expect(index).toHaveBeenCalledOnce();
+    } finally {
+      index.mockRestore();
+    }
+  });
+
+  test('an earlier pending review warns before sending and forces a quoted file comment', async () => {
+    const { writes } = await open('one\n\ntwo', { forceFile: true, responses: [invalid] });
+    const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    await select(two, 1, two, 3);
+    await click('Comment');
+    expect(host.querySelector('form')?.textContent).toContain('Your pending review started on an earlier version of this pull request, so this comment is added as a file comment.');
+    expect(writes).toHaveLength(0);
+    await post('A file comment');
+    expect(writes).toEqual([{ reviewId: 'review', path, subjectType: 'FILE', body: expect.stringMatching(/^> wo\n\nA file comment/) }]);
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { blobSha, line: 3, quote: { exact: 'wo', prefix: 't', suffix: '' } } });
+    expect(button('Post as a file comment')).toBeUndefined();
   });
 
   test('a rendered selection across blocks outside the patch becomes a FILE draft with the visible quote', async () => {
@@ -172,6 +242,90 @@ describe('document commenting', () => {
     expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { line: 1, quote: {
       exact: 'a'.repeat(999), prefix: '', suffix: '😀z\r\nsecond',
     } } });
+  });
+
+  const sourceContent = () => host.querySelector('[data-role="source-view"]')!.shadowRoot!.querySelector<HTMLElement>('.cm-content')!;
+  function sourceView(content: HTMLElement) {
+    return EditorView.findFromDOM(content.closest('.cm-editor') as HTMLElement)!;
+  }
+  async function focusSource(content: HTMLElement, afterFocus?: () => void) {
+    // happy-dom fires selectionchange synchronously inside CM's update and gives text no layout.
+    Object.defineProperty(content.getRootNode(), 'getSelection', { value: () => null });
+    sourceView(content).coordsAtPos = () => new DOMRect();
+    await act(async () => { content.focus(); afterFocus?.(); await frame(); });
+  }
+  async function sourceKey(content: HTMLElement, key: string, shiftKey = false) {
+    await act(async () => {
+      content.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, composed: true, cancelable: true, shiftKey }));
+      await frame();
+    });
+  }
+
+  test('the Source caret offers the whole line at the next tab stop and c opens it', async () => {
+    const { writes } = await open(`first\r\n${'a'.repeat(999)}😀z`);
+    await click('Source');
+    const content = sourceContent();
+    await focusSource(content, () => {
+      const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, composed: true, cancelable: true });
+      content.dispatchEvent(tab);
+      expect(tab.defaultPrevented).toBe(false);
+      expect(button('Comment on line 1')).toBeDefined();
+    });
+    await sourceKey(content, 'End');
+    await sourceKey(content, 'ArrowRight');
+    const choice = button('Comment on line 2')!;
+    expect(choice).toBeDefined();
+    expect(choice.tabIndex).toBe(0);
+    // The light-DOM button immediately follows the Source host in the tab order.
+    expect(content.getRootNode()).toBe(choice.previousElementSibling?.shadowRoot);
+    await sourceKey(content, 'c');
+    expect(document.activeElement).toBe(field());
+    await post('Whole line with the keyboard');
+    expect((content.getRootNode() as ShadowRoot).activeElement).toBe(content);
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { line: 2, quote: { exact: 'a'.repeat(999) } } });
+  });
+
+  test('Shift+Arrow selects exact Source text and the Comment button keeps it when focused', async () => {
+    const { writes } = await open('one');
+    await click('Source');
+    const content = sourceContent();
+    await focusSource(content);
+    await sourceKey(content, 'ArrowRight');
+    await sourceKey(content, 'ArrowRight', true);
+    const choice = button('Comment')!;
+    expect(choice).toBeDefined();
+    await act(async () => { choice.focus(); await frame(); });
+    await click('Comment');
+    await post('Selected with the keyboard');
+    expect(parseReviewMdMeta(writes[0].body, path)).toMatchObject({ meta: { quote: { exact: 'n', prefix: 'o', suffix: 'e' } } });
+    expect(document.activeElement).toBe(choice);
+  });
+
+  test('blank Source lines offer no comment from the gutter or caret', async () => {
+    const { writes } = await open('one\n\n \t\n');
+    await click('Source');
+    const content = sourceContent();
+    const shadow = content.getRootNode() as ShadowRoot;
+    const gutter = shadow.querySelector('.cm-earmark-gutter')!;
+    const cm = sourceView(content);
+    const lineAtHeight = vi.spyOn(cm, 'lineBlockAtHeight');
+    for (const line of [2, 3, 4]) {
+      lineAtHeight.mockReturnValueOnce(cm.lineBlockAt(cm.state.doc.line(line).from));
+      await act(async () => { gutter.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true })); });
+      expect(field()).toBeNull();
+    }
+    lineAtHeight.mockRestore();
+    await focusSource(content);
+    await sourceKey(content, 'End');
+    for (const line of [2, 3, 4]) {
+      await sourceKey(content, 'ArrowRight');
+      expect(cm.state.doc.lineAt(cm.state.selection.main.head).number).toBe(line);
+      expect(host.querySelector('.rmd-comment-choice')).toBeNull();
+      await sourceKey(content, 'c');
+      expect(field()).toBeNull();
+      await sourceKey(content, 'End');
+    }
+    expect(writes).toHaveLength(0);
   });
 
   test('a coarse rendered map offers Source view, without starting a draft', async () => {

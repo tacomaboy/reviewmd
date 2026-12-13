@@ -20,8 +20,8 @@ export type OpSpec = {
   stream: boolean;
   /** Needs the freshly read PR (BoundPr) before the request can be built. */
   bind: boolean;
-  /** The named node must belong to the PR (and, for `mine`, be the viewer's own pending item). */
-  own?: { field: 'reviewId' | 'threadId' | 'commentId'; kind: 'review' | 'thread' | 'comment'; mine: boolean };
+  /** The named node must belong to the PR (and, for `mine`, be the viewer's own item). */
+  own?: { field: 'reviewId' | 'threadId' | 'commentId'; kind: 'review' | 'thread' | 'comment'; mine: boolean; liveDraft?: true };
   /** GraphQL (POST /graphql) or REST. */
   gql: boolean;
   /** Fixed `Accept` header. */
@@ -61,8 +61,8 @@ export const CATALOG: Record<OpName, OpSpec> = {
     },
   }),
   replyToThread: op({ write: true, own: { field: 'threadId', kind: 'thread', mine: false }, fields: { threadId: nodeId, body: body(1) } }),
-  updateDraft: op({ write: true, own: { field: 'commentId', kind: 'comment', mine: true }, fields: { commentId: nodeId, body: body(1) } }),
-  deleteDraft: op({ write: true, own: { field: 'commentId', kind: 'comment', mine: true }, fields: { commentId: nodeId } }),
+  updateDraft: op({ write: true, own: { field: 'commentId', kind: 'comment', mine: true, liveDraft: true }, fields: { commentId: nodeId, body: body(1) } }),
+  deleteDraft: op({ write: true, own: { field: 'commentId', kind: 'comment', mine: true, liveDraft: true }, fields: { commentId: nodeId } }),
   submitReview: op({
     write: true, bind: true, own: { field: 'reviewId', kind: 'review', mine: true },
     fields: { reviewId: nodeId, event: { k: 'enum', values: ['COMMENT', 'APPROVE', 'REQUEST_CHANGES'] }, body: body(0), expectedHeadOid: sha },

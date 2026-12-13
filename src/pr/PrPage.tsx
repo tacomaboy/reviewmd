@@ -181,7 +181,7 @@ export function PrPage(p: PrPageProps) {
   const hasKey = p.vault?.owners.some((o) => o.owner.toLowerCase() === pr.owner.toLowerCase()) ?? false;
   const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}`;
   const { load, reload, refreshThreads } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker');
-  const { reviewId, add } = usePendingReview(gateway, pr, load.status === 'ready' ? load.data.info.headOid : undefined, p.userKey);
+  const { hasPending, forceFile, add } = usePendingReview(gateway, pr, load.status === 'ready' ? load.data.info.headOid : undefined, p.userKey);
   // While the load is in error, ANY vault event may be the fix (a replaced key for the same owner), so it reloads once per event.
   // While loaded, ordinary events do not reload: only the quiet key above (locking, or a key for this owner coming or going) does, and the hook handles that itself.
   const seenVault = useRef(p.vault);
@@ -226,8 +226,8 @@ export function PrPage(p: PrPageProps) {
       <StateBanner reasons={states.reasons} />
       {p.file !== undefined ? (
         <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} commenting={states.canComment ? {
-          add, refreshThreads, participants: data.info.participants,
-          hasPending: reviewId !== null || (data.threads?.some((t) => t.comments.some((c) => c.state === 'PENDING')) ?? false),
+          add, forceFile, refreshThreads, participants: data.info.participants,
+          hasPending: hasPending ?? (data.threads?.some((t) => t.comments.some((c) => c.state === 'PENDING')) ?? false),
         } : undefined} />
       ) : (
         <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />

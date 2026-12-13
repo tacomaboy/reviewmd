@@ -27,7 +27,7 @@ export type DocumentViewProps = {
   threads: ReviewThread[] | null;
   /** Provided when the page allows commenting. */
   commenting?: Pick<CommentActions, 'participants' | 'hasPending' | 'refreshThreads'> & {
-    blobSha: string; patch: string | null; add: AddToPendingReview;
+    blobSha: string; patch: string | null; add: AddToPendingReview; forceFile: boolean;
   };
   userKey?: UserKey | null;
   /** Overrides the sandboxed diagram renderer in tests. */
@@ -71,7 +71,6 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
   const [drawFailed, setDrawFailed] = useState(false);
   const [showResolved, setShowResolved] = useShowResolved(userKey);
   const [selected, setSelected] = useState<{ source: GuardedSource | null; id: string } | null>(null);
-  const [focusThread, setFocusThread] = useState<string | null>(null);
   const [rendered, setRendered] = useState<{ guarded: GuardedText; editor: ReviewEditor; isLive: () => boolean } | null>(null);
   const [sourceEditor, setSourceEditor] = useState<SourceEditor | null>(null);
   const theme = useAppTheme();
@@ -210,13 +209,13 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
   const clickGutter = (pos: number, event: MouseEvent) => gutter.current?.click(pos, event) ?? false;
   const margin = (content: ReactNode, toolbar?: ReactNode) => (
     <Margin placements={placements} prUrl={prUrl} showResolved={showResolved} onShowResolved={setShowResolved}
-      active={active} onActive={select} focusThread={focusThread} actions={actions}
+      active={active} onActive={select} actions={actions}
       anchors={showingSource ? sourceMarks?.anchors : renderedMarks?.anchors ?? (drawFailed ? NO_ANCHORS : undefined)}
       geometry={geometry} onShowSource={showingSource ? undefined : showSource} toolbar={toolbar}>
       {content}
       {commenting && actions && <DocumentComments key={`${headOid}:${path}:${attempt}`} editor={showingSource ? null : editor}
         source={showingSource ? cm : null} actions={actions} path={path} blobSha={commenting.blobSha} lineIndex={lineIndex}
-        add={commenting.add} onAdded={setFocusThread} onShowSource={showSource} gutter={gutter} />}
+        add={commenting.add} forceFile={commenting.forceFile} onShowSource={showSource} gutter={gutter} />}
     </Margin>
   );
 

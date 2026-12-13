@@ -11,12 +11,14 @@ type ComposerProps = {
   kind: 'new' | 'reply' | 'edit';
   initialText?: string;
   hasPending: boolean;
+  note?: string;
   participants: string[];
   searchMentionable: (query: string) => Promise<string[] | null>;
   tooLong?: (text: string) => boolean;
   submit: (text: string) => Promise<SubmitOutcome>;
   onDone: () => void;
   onCancel: () => void;
+  focusFallback?: () => void;
 };
 
 const COPY = {
@@ -104,7 +106,7 @@ function useMentionSearch(query: string | null, search: ComposerProps['searchMen
   return result?.query === query ? result.logins : NO_LOGINS;
 }
 
-export function Composer({ kind, initialText = '', hasPending, participants, searchMentionable, tooLong, submit, onDone, onCancel }: ComposerProps) {
+export function Composer({ kind, initialText = '', hasPending, note, participants, searchMentionable, tooLong, submit, onDone, onCancel, focusFallback }: ComposerProps) {
   const id = useId();
   const listId = `${id}-mentions`;
   const field = useRef<HTMLTextAreaElement>(null);
@@ -159,10 +161,14 @@ export function Composer({ kind, initialText = '', hasPending, participants, sea
       outcome = { ok: false, message: 'Could not save your comment. Try again.' };
     }
     inFlight.current = false;
-    if (cancelled.current) return;
+    if (cancelled.current || !field.current) return;
     setSaving(false);
-    if (outcome.ok) onDone();
-    else setFailure(outcome);
+    if (outcome.ok) {
+      onDone();
+      const previous = opener.current;
+      if (previous && previous !== document.body) previous.focus();
+      if (!previous || previous === document.body || focusedElement() !== previous) focusFallback?.();
+    } else setFailure(outcome);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLFormElement>) {
@@ -211,6 +217,7 @@ export function Composer({ kind, initialText = '', hasPending, participants, sea
     </ul>}
     {(kind === 'new' || hasPending) && <p>People you mention are notified when you submit your review</p>}
     {kind === 'reply' && <p>{replyHint(hasPending)}</p>}
+    {note && <p>{note}</p>}
     <div aria-live="polite">{message}</div>
     {retry && <button type="button" disabled={saving || !canSubmit} onClick={() => void save(retry)}>Post as a file comment</button>}
     <button type="submit" disabled={saving || !canSubmit}>{saving ? 'Saving…' : COPY[kind].button}</button>

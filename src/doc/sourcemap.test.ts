@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { analyzeSource, parseMdast } from './source';
-import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, renderedQuoteReader, type BlockRange } from './sourcemap';
+import { buildSourceMap, lineToPos, locateQuote, locateQuoteMatch, posToLine, renderedQuoteReader, renderedSelectionLines, type BlockRange } from './sourcemap';
 import { githubShape } from './renderer/github-shape';
 import { createDocParser } from './renderer/schema';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
@@ -422,6 +422,26 @@ describe('R125: the source map follows the footnotes GitHub keeps', () => {
 });
 
 describe('Task 21: reading a selection in the rendered view', () => {
+  test.each([
+    ['second fenced line', '```ts\nconst a = 1;\nconst b = 2;\n```', 'const b', 3],
+    ['later paragraph line', 'Opening line\nselected words\nlast line', 'selected', 2],
+    ['link text', 'Opening line\n[a link](https://example.org) and more', 'a link', 2],
+  ] as const)('maps %s through the real parser', (_name, text, selected, line) => {
+    const { doc, map } = build(text);
+    const from = doc.firstChild!.textContent.indexOf(selected) + 1;
+    expect(doc.textBetween(from, from + selected.length)).toBe(selected);
+    expect(renderedSelectionLines(map, from, from + selected.length)).toEqual({ startLine: line, endLine: line });
+  });
+
+  test('a selection ending in a block with no literal run uses the end of that block', () => {
+    const { doc, map } = build('opening\nselected\n\nbefore &amp;\nafter');
+    const from = doc.firstChild!.textContent.indexOf('selected') + 1;
+    const to = map.blocks[1].pmPos + 1 + 'before &'.length;
+    expect(doc.textBetween(from, to, '\n')).toBe('selected\nbefore &');
+    expect(renderedSelectionLines(map, from, to)).toEqual({ startLine: 2, endLine: 5 });
+    expect(renderedSelectionLines(map, to - 1, to)).toEqual({ startLine: 4, endLine: 5 });
+  });
+
   // The previous linear lookup, kept here as the reference for the binary search that replaced it.
   function posToLineLinear(map: ReturnType<typeof build>['map'], pos: number): number | null {
     if (map.coarse || pos < 0) return null;
@@ -459,6 +479,13 @@ describe('Task 21: reading a selection in the rendered view', () => {
       }
     }
     expect(ranges).toBeGreaterThan(1000);
+    const before = 'a'.repeat(31);
+    const after = 'b'.repeat(31);
+    const { doc } = build(`😀${before}pick${after}😀`);
+    const read = renderedQuoteReader(doc);
+    const from = 1 + 2 + before.length;
+    expect(read(from, from + 4)).toEqual({ exact: 'pick', prefix: before, suffix: after });
+    expect(read(from - 1, from + 5)).toEqual({ exact: 'apickb', prefix: `😀${before.slice(1)}`, suffix: `${after.slice(1)}😀` });
   });
 
   test('posToLine (binary search) agrees with a linear scan at every position of every corpus file', () => {

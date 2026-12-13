@@ -3,6 +3,7 @@ import * as Q from './queries';
 import { CATALOG } from './catalog';
 import { createExecutor } from './execute';
 import { decodeResponse } from './decode';
+import { gwError } from './errors';
 import { WriteLimiter } from './limiter';
 import type { BoundPr, GatewayError, OpName, OpRequest, OpResult, PrRef } from './types';
 
@@ -352,7 +353,28 @@ describe('ownership (Own) checks', () => {
     expect(await mine.x.call(R('deleteDraft', { commentId: 'PRRC_1' }))).toEqual({ ok: true, data: {} });
   });
 
-  test('an injected knownIds cache skips the node query, and listThreads results refresh it', async () => {
+  test.each([false, true])('draft edits and deletes check live state with known IDs enabled: %s', async (cache) => {
+    const commentId = 'PRRC_1';
+    const knownIds = cache ? { threads: new Set<string>(), reviews: new Set<string>(), comments: new Set([commentId]) } : undefined;
+    let state = 'PENDING';
+    const { x, calls } = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewComment', { viewerDidAuthor: true, state })),
+      RMD_updateDraft: () => gql({ updatePullRequestReviewComment: { pullRequestReviewComment: { id: commentId } } }),
+      RMD_deleteDraft: () => gql({ deletePullRequestReviewComment: { clientMutationId: null } }),
+    }, { knownIds });
+    const update = R('updateDraft', { commentId, body: 'x' });
+    const remove = R('deleteDraft', { commentId });
+    expect(await x.call(update)).toEqual({ ok: true, data: {} });
+    expect(await x.call(remove)).toEqual({ ok: true, data: {} });
+    state = 'SUBMITTED';
+    for (const request of [update, remove]) {
+      knownIds?.comments.add(commentId);
+      expect(await x.call(request)).toEqual({ ok: false, error: gwError('conflict') });
+    }
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_updateDraft, Q.RMD_node, Q.RMD_deleteDraft, Q.RMD_node, Q.RMD_node]);
+  });
+
+  test('listThreads remembers drafts, but a draft submitted since that read cannot be edited or deleted', async () => {
     const knownIds = { threads: new Set<string>(), reviews: new Set<string>(), comments: new Set<string>() };
     const thread = (id: string, comments: { id: string; state: string }[]) => ({
       id, path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
@@ -362,18 +384,35 @@ describe('ownership (Own) checks', () => {
     const { x, calls } = executor({
       RMD_listThreads: () => gql({ repository: { pullRequest: { reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [thread('PRRT_1', [{ id: 'PRRC_pending', state: 'PENDING' }, { id: 'PRRC_other', state: 'SUBMITTED' }])] } } } }),
       RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
-      RMD_deleteDraft: () => gql({ deletePullRequestReviewComment: { clientMutationId: null } }),
-      RMD_node: () => gql(nodeData('PullRequestReviewComment', { viewerDidAuthor: false, state: 'SUBMITTED' })),
+      RMD_node: () => gql(nodeData('PullRequestReviewComment', { viewerDidAuthor: true, state: 'SUBMITTED' })),
     }, { knownIds });
     await x.call(R('listThreads', { after: null }));
     expect([...knownIds.threads]).toEqual(['PRRT_1']);
     expect([...knownIds.comments]).toEqual(['PRRC_pending']); // only drafts: they can only be the viewer’s own
     expect((await x.call(R('resolveThread', { threadId: 'PRRT_1' }))).ok).toBe(true);
-    expect((await x.call(R('deleteDraft', { commentId: 'PRRC_pending' }))).ok).toBe(true);
     expect(calls.some((c) => c.query === Q.RMD_node)).toBe(false);
-    // a submitted comment from the cache does not count as ours: falls back to the node query, which says no
-    expect(err(await x.call(R('deleteDraft', { commentId: 'PRRC_other' }))).code).toBe('forbidden');
-    expect(calls.some((c) => c.query === Q.RMD_node)).toBe(true);
+    const commentId = 'PRRC_pending';
+    expect(err(await x.call(R('updateDraft', { commentId, body: 'x' }))).code).toBe('conflict');
+    expect(err(await x.call(R('deleteDraft', { commentId }))).code).toBe('conflict');
+    expect(calls.slice(2).map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_node]);
+    expect(knownIds.comments.has(commentId)).toBe(false);
+  });
+
+  test('a queued edit checks the draft after a preceding write has submitted it', async () => {
+    const limiter = new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 2 });
+    let state = 'PENDING';
+    let submit!: () => void;
+    const submitted = new Promise<void>((resolve) => { submit = resolve; });
+    const before = limiter.run(async () => { await submitted; state = 'SUBMITTED'; });
+    const { x, calls } = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewComment', { viewerDidAuthor: true, state })),
+    }, { limiter });
+    const edit = x.call(R('updateDraft', { commentId: 'PRRC_1', body: 'x' }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    submit();
+    await before;
+    expect(err(await edit).code).toBe('conflict');
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node]);
   });
 
   test('the knownIds cache never carries IDs from one PR over to another', async () => {

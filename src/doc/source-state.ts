@@ -2,8 +2,8 @@
 // build it through `sourceState`, so the Worker clears exactly the text CodeMirror will parse, split into lines exactly as
 // CodeMirror splits them (R105).
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { EditorState, RangeSet, StateEffect, StateField, Text, type Extension } from '@codemirror/state';
-import { EditorView, gutter, lineNumbers, type GutterMarker } from '@codemirror/view';
+import { EditorSelection, EditorState, RangeSet, StateEffect, StateField, Text, type Extension, type SelectionRange } from '@codemirror/state';
+import { drawSelection, EditorView, gutter, keymap, lineNumbers, type GutterMarker } from '@codemirror/view';
 import { analyzeSource, type SourceInfo } from './source';
 import { sourceMarkdown } from './source-language';
 
@@ -12,6 +12,39 @@ const sourceMarkers = StateField.define<RangeSet<GutterMarker>>({
   create: () => RangeSet.empty,
   update: (markers, tr) => tr.effects.find((effect) => effect.is(setSourceMarkers))?.value ?? markers.map(tr.changes),
 });
+
+// A non-editable content element has no native keyboard caret. Use CodeMirror's selection and movement commands.
+const sourceKeys = keymap.of([
+  cursorKey('ArrowLeft', (view, range) => view.moveByChar(range, false), 'from'),
+  cursorKey('ArrowRight', (view, range) => view.moveByChar(range, true), 'to'),
+  cursorKey('ArrowUp', (view, range) => view.moveVertically(range, false)),
+  cursorKey('ArrowDown', (view, range) => view.moveVertically(range, true)),
+  cursorKey('Home', (view, range) => view.moveToLineBoundary(range, false)),
+  cursorKey('End', (view, range) => view.moveToLineBoundary(range, true)),
+  { key: 'Mod-a', run(view) {
+    view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+    return true;
+  } },
+]);
+
+function cursorKey(key: string, move: (view: EditorView, range: SelectionRange) => SelectionRange, collapse?: 'from' | 'to') {
+  return {
+    key,
+    run(view: EditorView) {
+      const range = view.state.selection.main;
+      const selection = collapse && !range.empty ? EditorSelection.cursor(range[collapse]) : move(view, range);
+      view.dispatch({ selection, scrollIntoView: true });
+      return true;
+    },
+    shift(view: EditorView) {
+      const range = view.state.selection.main;
+      const head = move(view, range);
+      view.dispatch({ selection: EditorSelection.range(range.anchor, head.head, head.goalColumn, head.bidiLevel ?? undefined),
+        scrollIntoView: true });
+      return true;
+    },
+  };
+}
 
 /**
  * R112: the exact input the Source view holds for a file's text, made the same way on both sides: the page builds its
@@ -27,6 +60,7 @@ export type SourceStateOptions = {
   syntax?: boolean;
   markers?: RangeSet<GutterMarker>;
   onGutterClick?: (pos: number, event: MouseEvent) => boolean;
+  keyboard?: boolean;
   extra?: Extension[];
 };
 
@@ -78,6 +112,7 @@ export function sourceState(info: SourceInfo, o: SourceStateOptions = {}): Edito
   const extensions: Extension[] = [
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
+    ...(o.keyboard ? [EditorView.contentAttributes.of({ tabindex: '0', 'aria-label': 'Source text' }), sourceKeys, drawSelection()] : []),
     ...(o.syntax === true ? [sourceMarkdown(), syntaxHighlighting(defaultHighlightStyle)] : []),
     markers === undefined ? sourceMarkers : sourceMarkers.init(() => markers),
     gutter({ class: 'cm-earmark-gutter', markers: (view) => view.state.field(sourceMarkers),

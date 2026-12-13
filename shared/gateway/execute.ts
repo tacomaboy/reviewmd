@@ -26,7 +26,7 @@ export type ExecutorOptions = {
   appMode: boolean;
   now?: () => number;
   /**
-   * Optional IDs already known to belong to the open PR, so the vault can skip the `node(id)` check.
+   * Optional IDs already known to belong to the open PR, so the vault can skip cacheable `node(id)` checks.
    * The executor refreshes it from the results it decodes and drops it when the PR changes.
    * Only the viewer's own drafts are recorded as comments. The Worker is stateless and passes none.
    */
@@ -215,7 +215,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
     if (!own) return;
     const id = (req.vars as Record<string, string>)[own.field]!;
     const known = o.knownIds?.[own.kind === 'review' ? 'reviews' : own.kind === 'thread' ? 'threads' : 'comments'];
-    if (inScope(req.pr, token) && known?.has(id)) return;
+    if (!own.liveDraft && inScope(req.pr, token) && known?.has(id)) return;
     const res = await send(graphql(Q.RMD_node, { id, ...prVars(req.pr) }, token), false);
     const ctx = { pr: req.pr, now: now() };
     const e = gqlEnvelopeError(res, false, ctx);
@@ -224,8 +224,11 @@ export function createExecutor(o: ExecutorOptions): Executor {
     const sameNode = n.typename === KIND_TYPENAME[own.kind];
     const samePr = n.prId !== null && n.prId === n.requestedPrId;
     const mine = !own.mine || n.viewerDidAuthor === true;
-    const pending = own.kind !== 'review' || n.state === 'PENDING';
-    if (!sameNode || !samePr || !mine || !pending) fail('forbidden');
+    if (!sameNode || !samePr || !mine || (own.kind === 'review' && n.state !== 'PENDING')) fail('forbidden');
+    if (own.liveDraft && n.state !== 'PENDING') {
+      if (inScope(req.pr, token)) known?.delete(id);
+      fail('conflict');
+    }
   }
 
   function remember(req: OpRequest, token: string, data: unknown): void {
@@ -243,7 +246,10 @@ export function createExecutor(o: ExecutorOptions): Executor {
       case 'addDraftThread': { const d = data as OpData['addDraftThread']; k.threads.add(d.threadId); k.comments.add(d.commentId); break; }
       case 'replyToThread': { const d = data as OpData['replyToThread']; if (d.state === 'PENDING') k.comments.add(d.commentId); break; }
       case 'deleteDraft': k.comments.delete((req.vars as OpVars['deleteDraft']).commentId); break;
-      case 'submitReview': case 'discardReview': k.reviews.delete((req.vars as OpVars['discardReview']).reviewId); break;
+      case 'submitReview': case 'discardReview':
+        k.reviews.delete((req.vars as OpVars['discardReview']).reviewId);
+        k.comments.clear();
+        break;
       default: break;
     }
   }
@@ -279,8 +285,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
     const token = await requireToken(req.pr);
     scopeKnownIds(req.pr, token);
     const bound = spec.bind ? await bind(req.pr, token, req.op === 'submitReview') : null;
-    await checkOwnership(req, token);
-    // Rules run before the limiter so a refused request never uses up write quota.
+    if (!spec.own?.liveDraft) await checkOwnership(req, token);
     return { ok: true, req, token, up: prepare(req, bound, token) };
   }
 
@@ -301,7 +306,10 @@ export function createExecutor(o: ExecutorOptions): Executor {
       if (typeof inst !== 'boolean') return inst;
       return { ok: true, data: { ...(r.data as OpData['getWriteAccess']), appInstalled: inst } };
     };
-    const result = CATALOG[req.op].write ? await o.limiter.run(exchange) : await exchange();
+    const spec = CATALOG[req.op];
+    // Check a draft after any queued writes, since a queued submission may have published it.
+    const check = spec.own?.liveDraft ? () => checkOwnership(req, token) : undefined;
+    const result = spec.write ? await o.limiter.run(exchange, check) : await exchange();
     if (result.ok) remember(req, token, result.data);
     return result;
   }

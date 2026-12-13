@@ -102,8 +102,8 @@ describe('startComment', () => {
 
 describe('ensurePendingReview', () => {
   test('adopts existing pending review instead of creating one', async () => {
-    const { gw, calls } = gateway({ getPendingReview: () => ok<'getPendingReview'>({ reviewId: 'R9', commitOid: HEAD, draftCount: 2 }) });
-    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R9', adopted: true } });
+    const { gw, calls } = gateway({ getPendingReview: () => ok<'getPendingReview'>({ reviewId: 'R9', commitOid: BLOB, draftCount: 2 }) });
+    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R9', commitOid: BLOB, adopted: true } });
     expect(calls.map((c) => c.op)).toEqual(['getPendingReview']);
   });
 
@@ -112,17 +112,27 @@ describe('ensurePendingReview', () => {
       getPendingReview: () => ok<'getPendingReview'>(null),
       createPendingReview: () => ok<'createPendingReview'>({ reviewId: 'R2' }),
     });
-    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R2', adopted: false } });
+    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R2', commitOid: HEAD, adopted: false } });
     expect((calls[1] as OpRequest<'createPendingReview'>).vars).toEqual({ commitOid: HEAD });
   });
 
   test('conflict on create re-queries once and adopts', async () => {
     const { gw, calls } = gateway({
-      getPendingReview: (_r, n) => ok<'getPendingReview'>(n === 1 ? null : { reviewId: 'R7', commitOid: HEAD, draftCount: 0 }),
+      getPendingReview: (_r, n) => ok<'getPendingReview'>(n === 1 ? null : { reviewId: 'R7', commitOid: BLOB, draftCount: 0 }),
       createPendingReview: () => err('conflict'),
     });
-    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R7', adopted: true } });
+    expect(await ensurePendingReview(gw, PR, HEAD)).toEqual({ ok: true, data: { reviewId: 'R7', commitOid: BLOB, adopted: true } });
     expect(calls.map((c) => c.op)).toEqual(['getPendingReview', 'createPendingReview', 'getPendingReview']);
+  });
+
+  test('a scope change during create prevents the conflict re-read', async () => {
+    let current = true;
+    const { gw, calls } = gateway({
+      getPendingReview: () => ok<'getPendingReview'>(null),
+      createPendingReview: () => { current = false; return err('conflict'); },
+    });
+    expect(await ensurePendingReview(gw, PR, HEAD, () => current)).toEqual(err('conflict'));
+    expect(calls.map((c) => c.op)).toEqual(['getPendingReview', 'createPendingReview']);
   });
 
   test('conflict with nothing found, and other errors, are returned', async () => {

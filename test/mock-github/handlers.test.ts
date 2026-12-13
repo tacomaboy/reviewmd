@@ -92,7 +92,7 @@ describe('mock GitHub: answers what the catalog sends', () => {
   });
 
   test('writes work against in-memory state: draft, reply, resolve, submit', async () => {
-    const { call } = setup();
+    const { call, mock } = setup();
     // the viewer already has a pending review (it holds the fixture's draft), so a second one is refused
     expect(await call('createPendingReview', { commitOid: HEAD_OID })).toMatchObject({ ok: false, error: { code: 'conflict' } });
     const pending = await call('getPendingReview', {});
@@ -108,6 +108,11 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect(await call('unresolveThread', { threadId: 'PRRT_line' })).toMatchObject({ ok: true, data: { isResolved: false } });
     expect(await call('replyToThread', { threadId: 'PRRT_line', body: 'Reply' })).toMatchObject({ ok: true });
     expect(await call('submitReview', { reviewId: created.data.reviewId, event: 'COMMENT', body: '', expectedHeadOid: HEAD_OID })).toMatchObject({ ok: true });
+    mock.reset();
+    const { commentId } = draft.data;
+    expect(await call('updateDraft', { commentId, body: 'Too late' })).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    expect(await call('deleteDraft', { commentId })).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    expect(mock.requests.map(({ op }) => op)).toEqual(['node', 'node']);
     const after = await call('listThreads', { after: null });
     if (!after.ok) throw new Error('after');
     expect(after.data.threads.find((x) => x.id === draft.data.threadId)!.comments[0]).toMatchObject({ body: 'Edited', state: 'SUBMITTED' });

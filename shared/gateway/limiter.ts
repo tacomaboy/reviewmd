@@ -20,13 +20,13 @@ export class WriteLimiter {
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  run<T>(fn: () => Promise<T>): Promise<T> {
-    const job = this.tail.then(() => this.start(fn));
+  run<T>(fn: () => Promise<T>, check?: () => Promise<void>): Promise<T> {
+    const job = this.tail.then(() => this.start(fn, check));
     this.tail = job.catch(() => undefined);
     return job;
   }
 
-  private async start<T>(fn: () => Promise<T>): Promise<T> {
+  private async start<T>(fn: () => Promise<T>, check?: () => Promise<void>): Promise<T> {
     const t0 = this.now();
     this.starts = this.starts.filter((s) => t0 - s < 60_000);
     if (this.starts.length >= this.maxPerMinute) {
@@ -35,6 +35,7 @@ export class WriteLimiter {
     }
     const wait = this.lastStart + this.minSpacingMs - t0;
     if (wait > 0) await this.sleep(wait);
+    if (check) await check();
     this.lastStart = this.now();
     this.starts.push(this.lastStart);
     return fn();

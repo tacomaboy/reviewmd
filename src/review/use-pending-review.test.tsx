@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Gateway, GatewayErrorCode, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
+import type { Gateway, GatewayErrorCode, OpData, OpName, OpRequest, OpResult, PrRef } from '../../shared/gateway/types';
 import { usePendingReview } from './use-pending-review';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -21,65 +21,120 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); });
 
-function setup(pending: (string | null)[]) {
+function setup(pending: (string | OpData['getPendingReview'] | Promise<OpData['getPendingReview']>)[]) {
   const calls: OpRequest[] = [];
   const gateway: Gateway = { async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
     calls.push(req as OpRequest);
     if (req.op === 'getPendingReview') {
-      const reviewId = pending.shift();
-      return { ok: true, data: reviewId ? { reviewId, commitOid: head, totalCount: 0 } : null } as OpResult<N>;
+      const review = await pending.shift();
+      const data = typeof review === 'string' ? { reviewId: review, commitOid: head, draftCount: 0 } : review ?? null;
+      return { ok: true, data } as OpResult<N>;
     }
     if (req.op === 'createPendingReview') return { ok: true, data: { reviewId: 'created' } } as OpResult<N>;
     throw new Error(`Unexpected ${req.op}`);
   } };
   let state: ReturnType<typeof usePendingReview>;
-  function Page({ pr, file }: { pr: PrRef; file: string }) {
-    state = usePendingReview(gateway, pr, head);
+  function Page({ pr, file, userKey }: { pr: PrRef; file: string; userKey: string }) {
+    state = usePendingReview(gateway, pr, head, userKey);
     return <p>{file} {state.reviewId}</p>;
   }
-  const render = (file = 'one.md', target = pr) => act(() => root.render(<Page pr={target} file={file} />));
-  render();
+  const render = (file = 'one.md', target = pr, userKey = 'alice') => act(async () => { root.render(<Page pr={target} file={file} userKey={userKey} />); });
   return { calls, render, state: () => state };
 }
 
 test('creates on the viewed head, shares an in-flight ensure, and reuses the review across files', async () => {
   const { calls, render, state } = setup([null]);
-  const write = vi.fn(async (_id: string) => saved);
+  await render();
+  const write = vi.fn(async (_id: string, _forceFile: boolean) => saved);
   await act(async () => { await Promise.all([state().add(write), state().add(write)]); });
-  expect(calls).toEqual([{ op: 'getPendingReview', pr, vars: {} }, { op: 'createPendingReview', pr, vars: { commitOid: head } }]);
-  render('two.md');
+  const read = { op: 'getPendingReview', pr, vars: {} };
+  expect(calls).toEqual([read, read, { op: 'createPendingReview', pr, vars: { commitOid: head } }]);
+  await render('two.md');
   expect(host.textContent).toBe('two.md created');
   await act(async () => { await state().add(write); });
-  expect(write.mock.calls).toEqual([['created'], ['created'], ['created']]);
-  expect(calls).toHaveLength(2);
-  render('two.md', { ...pr, number: 2 });
+  expect(write.mock.calls).toEqual([['created', false], ['created', false], ['created', false]]);
+  expect(calls).toHaveLength(3);
+  await render('two.md', { ...pr, number: 2 });
   expect(state().reviewId).toBeNull();
+  expect(state().hasPending).toBe(false);
+  expect(calls).toHaveLength(4);
+});
+
+test('loads an existing empty pending review once before any add and marks a different commit for file comments', async () => {
+  const { calls, render, state } = setup([{ reviewId: 'earlier', commitOid: 'b'.repeat(40), draftCount: 0 }]);
+  await render();
+  expect(state()).toMatchObject({ reviewId: 'earlier', hasPending: true, forceFile: true });
+  await render('two.md');
+  const write = vi.fn(async (_id: string, _forceFile: boolean) => saved);
+  await act(async () => { expect(await state().add(write)).toEqual(saved); });
+  expect(write.mock.calls).toEqual([['earlier', true]]);
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview']);
 });
 
 test('forgets a missing review, ensures a new one and retries the add once', async () => {
-  const { calls, state } = setup(['old', null]);
-  const write = vi.fn(async (id: string) => id === 'old' ? error('not_found') : saved);
+  const { calls, render, state } = setup(['old', null]);
+  await render();
+  const write = vi.fn(async (id: string, _forceFile: boolean) => id === 'old' ? error('not_found') : saved);
   await act(async () => { expect(await state().add(write)).toEqual(saved); });
-  expect(write.mock.calls).toEqual([['old'], ['created']]);
+  expect(write.mock.calls).toEqual([['old', false], ['created', false]]);
   expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview', 'createPendingReview']);
   expect(state().reviewId).toBe('created');
 });
 
 test('checks a forbidden add for a stale review and keeps a genuine permission error', async () => {
-  const { calls, state } = setup(['old', 'old', null, 'replacement']);
-  const write = vi.fn(async (id: string) => id === 'old' ? error('forbidden') : saved);
+  const { calls, render, state } = setup(['old', 'old', null, 'replacement']);
+  await render();
+  const write = vi.fn(async (id: string, _forceFile: boolean) => id === 'old' ? error('forbidden') : saved);
   await act(async () => { expect(await state().add(write)).toEqual(error('forbidden')); });
-  expect(write.mock.calls).toEqual([['old']]);
+  expect(write.mock.calls).toEqual([['old', false]]);
   await act(async () => { expect(await state().add(write)).toEqual(saved); });
-  expect(write.mock.calls).toEqual([['old'], ['old'], ['replacement']]);
+  expect(write.mock.calls).toEqual([['old', false], ['old', false], ['replacement', false]]);
   expect(calls.map(({ op }) => op)).toEqual(Array.from({ length: 4 }, () => 'getPendingReview'));
   expect(state().reviewId).toBe('replacement');
 });
 
 test('a second missing-review error stops the retry and leaves no stale id', async () => {
-  const { state } = setup(['old', 'replacement']);
-  const write = vi.fn(async (_id: string) => error('not_found'));
+  const { render, state } = setup(['old', { reviewId: 'replacement', commitOid: 'b'.repeat(40), draftCount: 0 }]);
+  await render();
+  const write = vi.fn(async (_id: string, _forceFile: boolean) => error('not_found'));
   await act(async () => { expect(await state().add(write)).toEqual(error('not_found')); });
-  expect(write.mock.calls).toEqual([['old'], ['replacement']]);
+  expect(write.mock.calls).toEqual([['old', false], ['replacement', true]]);
+  expect(state().reviewId).toBeNull();
+});
+
+test('an add that fails after the user key changes cannot start a stale-review retry', async () => {
+  const { calls, render, state } = setup(['old', 'other-user']);
+  const failure = error('forbidden');
+  let finish!: (result: typeof failure) => void;
+  const saving = new Promise<typeof failure>((resolve) => { finish = resolve; });
+  const write = vi.fn(() => saving);
+  await render();
+  let adding!: ReturnType<ReturnType<typeof usePendingReview>['add']>;
+  await act(async () => { adding = state().add(write); });
+  expect(write).toHaveBeenCalledOnce();
+  await render('one.md', pr, 'bob');
+  await act(async () => { finish(failure); expect(await adding).toEqual(failure); });
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview']);
+  expect(write).toHaveBeenCalledOnce();
+  expect(state().reviewId).toBe('other-user');
+});
+
+test.each([null, 'replacement'])('a replacement read resolving after a scope change cannot create or write (%s)', async (reviewId) => {
+  let finish!: (review: OpData['getPendingReview']) => void;
+  const reading = new Promise<OpData['getPendingReview']>((resolve) => { finish = resolve; });
+  const { calls, render, state } = setup(['old', reading, null]);
+  const failure = error('not_found');
+  const write = vi.fn(async () => failure);
+  await render();
+  let adding!: ReturnType<ReturnType<typeof usePendingReview>['add']>;
+  await act(async () => { adding = state().add(write); });
+  expect(calls).toHaveLength(2);
+  await render('one.md', { ...pr, number: 2 });
+  await act(async () => {
+    finish(reviewId === null ? null : { reviewId, commitOid: head, draftCount: 0 });
+    expect(await adding).toEqual(failure);
+  });
+  expect(calls.map(({ op }) => op)).toEqual(['getPendingReview', 'getPendingReview', 'getPendingReview']);
+  expect(write).toHaveBeenCalledOnce();
   expect(state().reviewId).toBeNull();
 });
