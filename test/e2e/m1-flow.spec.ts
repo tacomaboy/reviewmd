@@ -518,7 +518,8 @@ function flow(makeMode: () => Mode): void {
       expect(line!.comments.every((c) => c.state === 'PENDING')).toBe(true);
       const file = withBody(outside);
       expect(file).toMatchObject({ path: M1_SPEC, subjectType: 'FILE', line: null });
-      expect(file!.comments[0]!.body.startsWith(`> ${M1_OUTSIDE_PHRASE}\n\n`), 'the file comment starts with the selected quote').toBe(true);
+      // H2: the visible quote is a fenced block inside a block quote, so its text is shown as written.
+      expect(file!.comments[0]!.body.startsWith(`> \`\`\`\n> ${M1_OUTSIDE_PHRASE}\n> \`\`\`\n\n`), 'the file comment starts with the selected quote').toBe(true);
       const replied = threads.find((th) => th.id === t.thread);
       expect(replied?.comments.find((c) => c.body.includes(reply))).toMatchObject({ state: 'PENDING' });
       expect(replied?.comments.find((c) => c.body.includes(reply))?.body).toContain('@reviewer-a');

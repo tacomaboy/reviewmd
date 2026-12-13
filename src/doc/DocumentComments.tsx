@@ -299,7 +299,10 @@ export function DocumentComments({ editor, source, actions, path, blobSha, lineI
       actions.refreshThreads();
       return { ok: true };
     }
-    if (result === attempted && !forcedFile && result.error.code === 'invalid' && lineIndex.sameHunk(draft.startLine, draft.endLine)) {
+    // GitHub did not take the spot: `invalid` (no thread came back) or, F-13, `conflict` (its UNPROCESSABLE refusal, whose
+    // own words are not plain language). Either way the comment can still go in as a file comment.
+    const spotRefused = result.error.code === 'invalid' || result.error.code === 'conflict';
+    if (result === attempted && !forcedFile && spotRefused && lineIndex.sameHunk(draft.startLine, draft.endLine)) {
       return { ok: false, retryAsFile: (again) => submit(body, again, true) };
     }
     return { ok: false, message: result.error.message };

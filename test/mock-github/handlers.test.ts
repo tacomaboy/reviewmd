@@ -8,7 +8,7 @@ import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
 import { BASE_OID, FIXTURE_COUNTS, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD } from './fixtures.ts';
-import { createMockGitHub } from './handlers.ts';
+import { commentableHunk, createMockGitHub } from './handlers.ts';
 
 const API = 'https://api.github.com';
 const WEB = 'https://github.com';
@@ -236,6 +236,77 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect((await mock.handle(new Request(`${API}/user`, { headers: { authorization: 'Bearer bad-token' } }))).status).toBe(401);
     const { call } = setup('bad-token');
     expect(await call('getViewer', {})).toMatchObject({ ok: false, error: { code: 'unauthorized' } });
+  });
+});
+
+// F-13, R263: the mock refuses what GitHub refuses, so a test cannot pass on a write GitHub would turn down. Each refusal
+// answers UNPROCESSABLE (GitHub's wording, to be confirmed by the contract run), which the gateway reads as `conflict`.
+describe('mock GitHub: refuses what GitHub refuses (F-13)', () => {
+  /** A fresh pending review on SUBMIT_PR or SUBMIT_AUTHOR_PR (`docs/review.md`, one hunk: new lines 2 to 5). */
+  async function pending(pr: PrRef) {
+    const s = setup();
+    const created = await s.call('createPendingReview', { commitOid: HEAD_OID }, pr);
+    if (!created.ok) throw new Error('create');
+    return { ...s, reviewId: created.data.reviewId };
+  }
+  const refused = { ok: false, error: { code: 'conflict' } };
+
+  test('a line comment outside the diff, or a range that starts outside it, is refused; a file comment is not', async () => {
+    const { call, reviewId, mock } = await pending(SUBMIT_PR);
+    const line = (vars: { line: number; startLine?: number; path?: string }) =>
+      call('addDraftThread', { reviewId, path: vars.path ?? SUBMIT_FILE, body: 'x', subjectType: 'LINE', line: vars.line, ...(vars.startLine ? { startLine: vars.startLine } : {}) }, SUBMIT_PR);
+    expect(await line({ line: 1 })).toMatchObject({ ...refused, error: { ...refused.error, message: 'pull_request_review_thread.line must be part of the diff' } });
+    expect(await line({ line: 6 })).toMatchObject(refused);
+    expect(await line({ line: 5, startLine: 1 })).toMatchObject(refused);
+    expect(await line({ line: 2, path: 'docs/other.md' })).toMatchObject(refused);
+    expect(mock.requests.filter((r) => r.op === 'addDraftThread').map((r) => r.status)).toEqual([200, 200, 200, 200]);
+    // inside the one hunk: a line, and a range
+    expect(await line({ line: 2 })).toMatchObject({ ok: true });
+    expect(await line({ line: 5, startLine: 3 })).toMatchObject({ ok: true });
+    expect(await call('addDraftThread', { reviewId, path: SUBMIT_FILE, body: 'x', subjectType: 'FILE' }, SUBMIT_PR)).toMatchObject({ ok: true });
+    const threads = await call('listThreads', { after: null }, SUBMIT_PR);
+    if (!threads.ok) throw new Error('threads');
+    expect(threads.data.threads.filter((t) => t.comments[0]!.state === 'PENDING')).toHaveLength(3);
+  });
+
+  test('which hunk holds a new-side line comes from the hunk headers, as GitHub counts them', () => {
+    const patch = ['@@ -1,2 +1,3 @@', ' a', '+b', ' c', '@@ -10 +11 @@', '-x', '+y', '@@ -20,0 +22,2 @@', '+p', '+q', '\\ No newline at end of file'].join('\n');
+    expect([0, 1, 2, 3, 4, 10, 11, 12, 21, 22, 23, 24].map((line) => commentableHunk(patch, line)))
+      .toEqual([null, 0, 0, 0, null, null, 1, null, null, 2, 2, null]);
+    expect(commentableHunk('@@ -1,3 +0,0 @@\n-a\n-b\n-c', 1)).toBeNull(); // a deleted file has no new-side lines
+    expect(commentableHunk(undefined, 1)).toBeNull(); // no patch (binary, or too large): no line comments
+  });
+
+  test('the author cannot approve, or request changes on, their own pull request; they can comment', async () => {
+    // The gateway itself says no first (forbidden, execute.ts), so these go to the mock as raw GraphQL, as a page that got
+    // past the gateway's check would send them.
+    for (const event of ['APPROVE', 'REQUEST_CHANGES'] as const) {
+      const { call, reviewId, mock } = await pending(SUBMIT_AUTHOR_PR);
+      expect(await call('submitReview', { reviewId, event, body: 'Looks right', expectedHeadOid: HEAD_OID }, SUBMIT_AUTHOR_PR)).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+      const res = await mock.handle(new Request(`${API}/graphql`, {
+        method: 'POST', headers: { authorization: 'Bearer github_pat_mock', 'content-type': 'application/json' },
+        body: JSON.stringify({ query: Q.RMD_submitReview, variables: { reviewId, event, body: 'Looks right' } }),
+      }));
+      expect(await res.json()).toEqual({ data: null, errors: [{ type: 'UNPROCESSABLE', message: expect.stringMatching(/^Review Can not (approve|request changes on) your own pull request$/) }] });
+      expect(mock.reviews(SUBMIT_AUTHOR_PR)).toEqual([]);
+    }
+    const { call, reviewId, mock } = await pending(SUBMIT_AUTHOR_PR);
+    expect(await call('submitReview', { reviewId, event: 'COMMENT', body: 'A note', expectedHeadOid: HEAD_OID }, SUBMIT_AUTHOR_PR)).toMatchObject({ ok: true, data: { state: 'COMMENTED' } });
+    expect(mock.reviews(SUBMIT_AUTHOR_PR)).toEqual([{ id: reviewId, event: 'COMMENT', state: 'COMMENTED' }]);
+  });
+
+  test('requesting changes needs a summary; approving and commenting do not', async () => {
+    for (const body of ['', '  \n\t']) {
+      const { call, reviewId, mock } = await pending(SUBMIT_PR);
+      expect(await call('submitReview', { reviewId, event: 'REQUEST_CHANGES', body, expectedHeadOid: HEAD_OID }, SUBMIT_PR)).toMatchObject(refused);
+      expect(mock.reviews(SUBMIT_PR)).toEqual([]);
+      // the review is still pending after a refusal
+      expect(await call('getPendingReview', {}, SUBMIT_PR)).toMatchObject({ ok: true, data: { reviewId } });
+    }
+    const a = await pending(SUBMIT_PR);
+    expect(await a.call('submitReview', { reviewId: a.reviewId, event: 'REQUEST_CHANGES', body: 'Please add the upgrade', expectedHeadOid: HEAD_OID }, SUBMIT_PR)).toMatchObject({ ok: true, data: { state: 'CHANGES_REQUESTED' } });
+    const b = await pending(SUBMIT_PR);
+    expect(await b.call('submitReview', { reviewId: b.reviewId, event: 'APPROVE', body: '', expectedHeadOid: HEAD_OID }, SUBMIT_PR)).toMatchObject({ ok: true, data: { state: 'APPROVED' } });
   });
 });
 

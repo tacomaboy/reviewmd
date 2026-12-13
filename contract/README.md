@@ -1,12 +1,16 @@
 # Contract tests
 
-These tests run Review-MD's real gateway operations (`createExecutor` from `shared/gateway/execute.ts`) against a throwaway GitHub org with real keys, and record what GitHub actually does (spikes S1 to S7). They never run in normal CI: `.github/workflows/contract.yml` only starts by hand, and `npm test` does not include them.
+These tests run Review-MD's real gateway operations (`createExecutor` from `shared/gateway/execute.ts`) against a throwaway GitHub org with real keys, and record what GitHub actually does (spikes S1 to S7). `npm test` does not include them. `.github/workflows/contract.yml` runs them when started by hand, every Monday, and on pushes and pull requests to `main`.
 
 ```bash
 npm run test:contract
 ```
 
 Any test whose keys are missing is skipped with the reason, never failed. With nothing set, the run prints one line saying what to set and exits 0.
+
+In GitHub Actions a check runs first (`scripts/contract-preflight.mjs`) and names any setting below that is missing (all but the optional `RMD_TEST_OWNER_USER`), never its value. A run started by hand or by the schedule then fails, so a missing secret cannot pass as green. A push or pull request run passes with a warning and a note in the run summary, so a fork without the secrets is not blocked. Either way nothing is checked against GitHub until all of them are there.
+
+The mock GitHub the browser tests use (`test/mock-github/handlers.ts`) refuses what GitHub refuses: a line comment off the diff, approving or requesting changes on your own pull request, and requesting changes with no summary. Its wording is a best guess until a live run confirms it; `review-mechanics.contract.test.ts` checks the first one, which is the one the app's handling depends on.
 
 ## What to set
 

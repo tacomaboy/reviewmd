@@ -73,6 +73,26 @@ type GqlResult = { data?: unknown; errors?: Array<{ type: string; message: strin
 const gqlNotFound = (what: string): GqlResult => ({ data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: `Could not resolve to a ${what}.` }] });
 const gqlUnprocessable = (message: string): GqlResult => ({ data: null, errors: [{ type: 'UNPROCESSABLE', message }] });
 
+const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+/**
+ * F-13: which hunk of `patch` holds new-side line `line` (0 for the first), or null when the line is not in the diff.
+ * GitHub takes a line comment only on a line of the diff, and a range only inside one hunk. Read from the hunk headers
+ * alone (the new side's start and count), so the mock does not share the app's own patch reader.
+ */
+export function commentableHunk(patch: string | undefined, line: number): number | null {
+  if (patch === undefined) return null;
+  let index = 0;
+  for (const text of patch.split(/\r?\n/)) {
+    const m = HUNK_HEADER.exec(text);
+    if (!m) continue;
+    const start = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    if (line >= start && line < start + count) return index;
+    index++;
+  }
+  return null;
+}
+
 export function createMockGitHub(): MockGitHub {
   const prs: FixturePr[] = fixturePrs();
   const requests: RecordedRequest[] = [];
@@ -171,14 +191,22 @@ export function createMockGitHub(): MockGitHub {
       case 'RmdAddDraftThread': {
         const p = touch(prs.find((x) => x.pendingReview?.id === v['reviewId']));
         if (!p) return gqlNotFound('PullRequestReview');
+        const file = v['subjectType'] === 'FILE';
+        const line = typeof v['line'] === 'number' ? v['line'] : null;
+        if (!file) {
+          // F-13: GitHub takes a line comment only on lines of the file's diff, and a range only inside one hunk.
+          const patch = p.files.find((f) => f.filename === v['path'])?.patch;
+          const end = line === null ? null : commentableHunk(patch, line);
+          const start = typeof v['startLine'] === 'number' ? commentableHunk(patch, v['startLine']) : end;
+          if (end === null || start === null) return gqlUnprocessable('pull_request_review_thread.line must be part of the diff');
+          if (start !== end) return gqlUnprocessable('pull_request_review_thread.start_line must be part of the same hunk as the line.');
+        }
         const at = new Date().toISOString();
         const body = String(v['body']);
         const c: FixtureComment = {
           id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
           bodyHTML: `<p>${escapeHtml(body)}</p>`, createdAt: at, updatedAt: at, state: 'PENDING', editor: null,
         };
-        const file = v['subjectType'] === 'FILE';
-        const line = typeof v['line'] === 'number' ? v['line'] : null;
         const t: FixtureThread = {
           id: nextId('PRRT'), path: String(v['path']), subjectType: file ? 'FILE' : 'LINE', line: file ? null : line,
           startLine: typeof v['startLine'] === 'number' ? v['startLine'] : null, originalLine: file ? null : line,
@@ -221,6 +249,11 @@ export function createMockGitHub(): MockGitHub {
       case 'RmdSubmitReview': {
         const p = touch(prs.find((x) => x.pendingReview?.id === v['reviewId']));
         if (!p) return gqlNotFound('PullRequestReview');
+        // F-13: GitHub's refusals. The review stays pending after each.
+        const own = p.author === MOCK_VIEWER.login;
+        if (own && v['event'] === 'APPROVE') return gqlUnprocessable('Review Can not approve your own pull request');
+        if (own && v['event'] === 'REQUEST_CHANGES') return gqlUnprocessable('Review Can not request changes on your own pull request');
+        if (v['event'] === 'REQUEST_CHANGES' && String(v['body'] ?? '').trim() === '') return gqlUnprocessable('Review body is required when requesting changes.');
         for (const t of p.threads) for (const c of t.comments) if (c.state === 'PENDING') c.state = 'SUBMITTED';
         const reviewId = p.pendingReview!.id;
         p.pendingReview = null;

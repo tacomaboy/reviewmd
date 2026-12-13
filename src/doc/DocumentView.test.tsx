@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Gateway, OpName, OpRequest, OpResult, PrRef, Thread } from '../../shared/gateway/types';
 import { encodeAnchorComment, parseReviewMdMeta } from '../../shared/metadata';
 import { MermaidFrames } from '../mermaid/frame-manager';
+import { FILE_FALLBACK_PROMPT } from '../review/drafts';
 import { DocumentView, type DocumentViewProps } from './DocumentView';
 import type { HighlightPlan } from './guard-protocol';
 import type { GuardedSource, GuardedText, GuardResult } from './parse-guard';
@@ -546,6 +547,38 @@ describe('document commenting', () => {
       expect(button('Post as a file comment')).toBeUndefined();
       expect(host.textContent).toContain(invalid.error.message);
     }
+  });
+
+  // F-13: GitHub's GraphQL refuses a line outside its diff with UNPROCESSABLE, which the gateway reads as `conflict` with
+  // GitHub's own words. Those words ("pull_request_review_thread.line must be part of the diff") are not plain language:
+  // the page offers the file comment, as for `invalid`.
+  test('a LINE comment GitHub refuses as outside its diff offers the file comment in plain words', async () => {
+    const refusal = { ok: false, error: { code: 'conflict', message: 'pull_request_review_thread.line must be part of the diff' } } as const;
+    const { writes, refreshThreads } = await open('one', { patch, responses: [refusal] });
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    await click('Comment');
+    await post('Keep this');
+    expect(writes.map((w) => w.subjectType)).toEqual(['LINE']);
+    expect(field()?.value).toBe('Keep this');
+    expect(host.textContent).not.toContain('pull_request_review_thread');
+    expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe(FILE_FALLBACK_PROMPT);
+    await click('Post as a file comment');
+    expect(writes[1]).toMatchObject({ subjectType: 'FILE', body: expect.stringMatching(/^> ```\n> one\n> ```\n\nKeep this\n/) });
+    expect(refreshThreads).toHaveBeenCalledOnce();
+    expect(field()).toBeNull();
+  });
+
+  test('a FILE comment GitHub refuses still says what GitHub said', async () => {
+    const refusal = { ok: false, error: { code: 'conflict', message: 'GitHub could not apply that change.' } } as const;
+    const { writes } = await open('one', { patch: null, responses: [refusal] });
+    const one = host.querySelector('.ProseMirror p')!.firstChild!;
+    await select(one, 0, one, 3);
+    await click('Comment');
+    await post('Keep this');
+    expect(writes.map((w) => w.subjectType)).toEqual(['FILE']);
+    expect(button('Post as a file comment')).toBeUndefined();
+    expect(host.textContent).toContain('GitHub could not apply that change.');
   });
 
   test('a read-only page has no selection button, c shortcut or Source gutter composer', async () => {
