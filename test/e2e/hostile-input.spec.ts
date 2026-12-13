@@ -238,6 +238,12 @@ const INPUTS = {
   'a README with a 60 KB []( paragraph': () => '<p align="center"><img src="docs/logo.png" alt="Logo" width="120"></p>\n\n# Tool\n\n' + fence('js', 'const answer = 42; // highlighted') + '\n<details>\n<summary>More</summary>\n\nBody.\n\n</details>\n\n' + times('[](', 20_000) + '\n',
   'a JS fence, then C fences that are slow to highlight': () => '# Tool\n\n' + fence('js', 'const answer = 42; // highlighted') + '\n' + fence('c', englishLines(250)) + '\n' + fence('c', englishLines(250)) + '\n' + fence('c', englishLines(250)) + '\n',
   '1,400 paragraphs of inline Markdown': () => times('[a](b) *c* `d` <e> **f** ~~g~~\n\n', 1_400),
+  // F-50: each of these is over the 8,000 characters one paragraph may run to
+  'a design file with an 80-row table, a 200-item numbered list and a 250-line fence': () => '# Design\n\nIntro.\n\n'
+    + '| # | Spec | Key | What it covers | Done | Date |\n| - | - | - | - | - | - |\n'
+    + Array.from({ length: 80 }, (_, i) => `| ${i} | [Spec ${i}](docs/spec-${i}.md) | \`key_${i}\` | What row ${i} of the design covers, in a sentence | yes | 2026-12-${String((i % 28) + 1).padStart(2, '0')} |\n`).join('')
+    + '\n' + Array.from({ length: 200 }, (_, i) => `${i + 1}. Run the migration for shard ${i + 1}, then check its logs and its metrics.\n`).join('')
+    + '\n' + fence('js', Array.from({ length: 250 }, (_, i) => `const value${i} = compute(${i}, 'name ${i}');`).join('\n')) + '\nAfter.\n',
   // folded minors
   'an aligned table': () => '| left | centre | right |\n| :--- | :----: | ----: |\n| a | b | c |\n',
   'a six-digit list start in a preview': () => '# List\n\n<ol start="99998"><li>first</li><li>second</li><li>third</li></ol>\n',
@@ -790,6 +796,16 @@ test('R121 (source #3): 1,400 paragraphs of inline Markdown: Source has syntax, 
     expect(await record(name, `Rendered ${n}`)).toBeLessThan(LIMIT_MS);
     await showSource(name, `Source ${n + 1}`);
   }
+  await nothingBlocked();
+});
+
+test('F-50: a design file with an 80-row table, a 200-item numbered list and a 250-line fence: Source has syntax, without a long task', async () => {
+  const name = 'a design file with an 80-row table, a 200-item numbered list and a 250-line fence';
+  expect(await open(name)).toBe('document');
+  await showSource(name, 'Source');
+  const host = page.locator('[data-role="source-view"]');
+  await expect(host).toHaveAttribute('data-syntax', 'markdown');
+  expect(await host.evaluate((h) => h.shadowRoot!.querySelectorAll('.cm-line span:not(.rmd-hl)').length)).toBeGreaterThan(20);
   await nothingBlocked();
 });
 

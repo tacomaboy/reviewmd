@@ -165,7 +165,9 @@ describe('the Worker refuses a document that lost any of its text (R106)', () =>
       const r = parseChecked(parser, text);
       expect(r.ok, name).toBe(true);
     }
-  });
+    // It parses every local note too (2.5 MB of .superpowers files, about 3 s alone), so it gets more than the default
+    // 5 s when the suite runs in parallel.
+  }, 30_000);
 });
 
 describe('links that only look absolute (N1) and fragment handling (N3)', () => {

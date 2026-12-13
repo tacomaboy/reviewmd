@@ -141,14 +141,28 @@ export const HIGHLIGHT_POST_EVERY_MS = 50;
 export const SOURCE_SYNTAX_BUDGET_MS = 150;
 /**
  * R121: the Source view's Markdown parser reads one paragraph's inline syntax in a single step that cannot be stopped,
- * at a cost that grows with the square of its length. When the longest run of lines with no empty line between them is
- * over this many characters, the Worker answers "plain" without building the Markdown state at all. Measured in Node
- * (the same engine as the Worker) on the worst known text, `[](` repeated in one paragraph: 4,000 characters take
+ * at a cost that grows with the square of its length. When a run of lines with no empty line between them is over
+ * this many characters (F-50: and too long or too dense for SOURCE_SYNTAX_RUN_MAX and SOURCE_SYNTAX_RUN_WORK below),
+ * the Worker answers "plain" without building the Markdown state at all. Measured in Node (the same engine as the
+ * Worker) on the worst known text, `[](` repeated in one paragraph: 4,000 characters take
  * 14 ms, 8,000 take 50 ms, 16,000 take 195 ms and 32,000 take 756 ms. 8,000 leaves a 3x margin under the 150 ms budget;
  * between paragraphs the parser can be stopped, so many such paragraphs cost one budget plus at most one more step
  * (a run of empty lines under open list levels is one step too: SOURCE_NESTING_WORK below bounds that).
  */
 export const SOURCE_SYNTAX_RUN_CHARS = 8000;
+/**
+ * F-50: a run over SOURCE_SYNTAX_RUN_CHARS may still keep its syntax when few of its characters can start inline syntax.
+ * Every step of the parser that grows with the square of a paragraph's length is one of these characters (`[ ] ! < \ &
+ * * _` and the backtick, and a space after a space) scanning at most the rest of the paragraph, so a run's cost is at
+ * most about b x (those characters) x (its length), plus a linear part. Measured in Node over the worst known shapes
+ * (`[](` on one line, a run of spaces, `[](x (` titles left open, `*` and `_` left open, `<!A`, `<a`, backticks):
+ * b is at most 1.7 ns, and a plain 32,000-character run costs about 5 ms. A run keeps its syntax when it is at most
+ * SOURCE_SYNTAX_RUN_MAX long and that product is at most SOURCE_SYNTAX_RUN_WORK: about 41 ms at worst, under the
+ * 57-64 ms the 8,000-character limit already admits for `[](`, and under half the 150 ms budget. An 80-row table of
+ * links and code spans (about 9,000 characters, 400 such characters) is 3.6 million.
+ */
+export const SOURCE_SYNTAX_RUN_MAX = 32_000;
+export const SOURCE_SYNTAX_RUN_WORK = 21_000_000;
 /**
  * R127: the same parser reads a run of empty lines in one step that cannot be stopped either, and checks every open
  * list level on each of them. The Worker adds up, over the lines, the list and quote levels that can be open on each

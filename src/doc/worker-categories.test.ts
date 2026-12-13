@@ -1,14 +1,15 @@
 // R116, R121, R122: what the Worker sends is bounded, each category is hard-bounded and posted as soon as it is done,
 // and the parse timer is sized to the input.
+import { ensureSyntaxTree } from '@codemirror/language';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
-  checkDocJson, checkDocMap, containerLines, DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, PARSE_TIMEOUT_MAX_MS, PARSE_TIMEOUT_PER_CONTAINER_KIB_MS, parseTimeoutMs, readWorkerMessage, SOURCE_NESTING_WORK, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES,
+  checkDocJson, checkDocMap, containerLines, DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_SLOW_GRAMMARS, MAX_ATTR_CHARS, MAX_NODE_MARKS, PARSE_TIMEOUT_MAX_MS, PARSE_TIMEOUT_PER_CONTAINER_KIB_MS, parseTimeoutMs, readWorkerMessage, SOURCE_NESTING_WORK, SOURCE_SYNTAX_RUN_CHARS, SOURCE_SYNTAX_RUN_MAX, SOURCE_SYNTAX_RUN_WORK, SOURCE_WINDOW_LINES,
   SOURCE_WINDOW_TOKENS, type DocJson, type WorkerMessage,
 } from './guard-protocol';
-import { answerText, densestWindow, longestRun, nestingWork, planHighlight, sourceAnswer, sourceTokenWindow } from './guard-work';
+import { answerText, densestWindow, longestRun, nestingWork, planHighlight, runCheck, sourceAnswer, sourceTokenWindow } from './guard-work';
 import { guardParse, MAX_DOC_BYTES, type GuardResult, type GuardWorker } from './parse-guard';
 import { createDocParser } from './renderer/schema';
-import { sourceInput } from './source-state';
+import { sourceInput, sourceState } from './source-state';
 import { guardInProcess } from './test-support/inprocess-worker';
 import { corpusNames, corpusText } from '../../test/support/corpus.mjs';
 
@@ -53,7 +54,9 @@ describe('R121: html first, then source, then highlight; each posted when it is 
     expect(longestRun('')).toBe(0);
     expect(longestRun('x'.repeat(50_000))).toBe(50_000);
     expect(SOURCE_SYNTAX_RUN_CHARS).toBeGreaterThan(1000);
-    expect(sourceAnswer('x'.repeat(SOURCE_SYNTAX_RUN_CHARS + 1)).syntax).toBe(false);
+    // F-50: over the limit, a run is plain when many of its characters can start inline syntax, or over SOURCE_SYNTAX_RUN_MAX
+    expect(sourceAnswer('[]('.repeat(SOURCE_SYNTAX_RUN_CHARS / 3 + 1)).syntax).toBe(false);
+    expect(sourceAnswer('x'.repeat(SOURCE_SYNTAX_RUN_MAX + 1)).syntax).toBe(false);
     expect(sourceAnswer('# Title\n\nSome *text*.\n').syntax).toBe(true);
   });
 
@@ -114,6 +117,98 @@ describe('R121: html first, then source, then highlight; each posted when it is 
     expect(hl.at(-1)!.more).toBe(false);
     expect(hl.at(-1)!.plan?.blocks.every((b) => b !== null)).toBe(true);
     for (const m of hl) expect(readWorkerMessage(m)).toEqual(m);
+  });
+});
+
+describe('F-50: one long table, numbered list or fence no longer costs the whole file its Source syntax', () => {
+  // The three shapes the review measured, each over the 8,000 characters one paragraph may run to.
+  const TABLE = '| # | Spec | Key | What it covers | Done | Date |\n| - | - | - | - | - | - |\n'
+    + Array.from({ length: 80 }, (_, i) => `| ${i} | [Spec ${i}](docs/spec-${i}.md) | \`key_${i}\` | What row ${i} of the design covers, in a sentence | yes | 2026-12-${String((i % 28) + 1).padStart(2, '0')} |\n`).join('');
+  const NUMBERED = Array.from({ length: 200 }, (_, i) => `${i + 1}. Run the migration for shard ${i + 1}, then check its logs and its metrics.\n`).join('');
+  const FENCE = '```js\n' + Array.from({ length: 250 }, (_, i) => `const value${i} = compute(${i}, 'name ${i}');`).join('\n') + '\n```\n';
+  // A paragraph the Source parser reads in one step at its worst cost: 12,400 characters of `[](`.
+  const WORST = ('[]('.repeat(10) + '\n').repeat(400);
+
+  test.each([['an 80-row six-column table', TABLE], ['a 200-item numbered list', NUMBERED], ['a 250-line fence', FENCE]])('%s keeps its syntax', (_n, md) => {
+    expect(md.length).toBeGreaterThan(SOURCE_SYNTAX_RUN_CHARS);
+    expect(sourceAnswer('# Design\n\nIntro.\n\n' + md + '\nAfter.\n').syntax).toBe(true);
+  });
+
+  test('the parts: a numbered list ends a run at every item, a fence and an HTML block are no run at all', () => {
+    expect(longestRun(NUMBERED)).toBeLessThan(100);
+    expect(longestRun(FENCE)).toBe(0);
+    expect(longestRun('<div>\n' + 'a line of HTML\n'.repeat(1000) + '</div>\n\nafter\n')).toBe(6);
+    expect(longestRun('<!--\n' + 'a comment\n\n'.repeat(1000) + '-->\nafter\n')).toBe(6);
+    expect(longestRun('```\n' + 'code\n'.repeat(1000) + '```\nafter\n')).toBe(6);
+    expect(longestRun('~~~~\n```\n' + 'code\n'.repeat(1000) + '~~~~~ \nafter\n')).toBe(6);
+  });
+
+  test.each([
+    ['a paragraph after a fence closed at once', '```\n```\n' + WORST],
+    ['a fence line inside an HTML block, then a paragraph', '<div>\n```\n</div>\n\n' + WORST],
+    ['a fence line inside a comment that ends, then a paragraph', '<!--\n```\n-->\n' + WORST],
+    ['a fence in a list item, then a paragraph after the item', '- a\n\n  ```\n\n' + WORST],
+    ['a fence that is not one (a backtick in its info)', '``` a`b\n' + WORST],
+    ['a closing fence with text after it, which does not close', '```\nx\n``` y\n```\n' + WORST],
+    ['a tilde fence closed by tildes, not backticks', '~~~\n```\n~~~\n' + WORST],
+    ['a shorter closing fence, which does not close', '````\n```\n````\n' + WORST],
+    ['HTML that cannot interrupt a paragraph', 'text\n<x-a>\n' + WORST],
+    ['HTML that ends on its first line', '<!-- note -->\n' + WORST],
+    ['numbered lines that continue a paragraph', 'Intro line\n' + WORST.replace(/^/gm, '2. ').slice(0, -3)],
+    ['numbered lines after a comment that ended', '<!--\n1. a -->\nfoo\n' + WORST.replace(/^/gm, '2. ').slice(0, -3)],
+    ['a closing fence ended by a lone CR, where CodeMirror ends the line', '```\nx\n```\r' + WORST],
+    ['a fence two columns in, closed at column 0', '  ```\n  x\n```\n' + WORST],
+    ['HTML two columns in, whose fence line is HTML, then a paragraph', '  <div>\n```\n\n' + WORST],
+    ['a fence in a list item that HTML ends, its fence lines HTML', '- a\n  ```\n<div>\n```\n```\n\n' + WORST],
+    ['numbered lines after a bullet item', '- a\nfoo\n' + WORST.replace(/^/gm, '2. ').slice(0, -3)],
+    ['numbered lines after a fence in a list item, whose numbered line was code', '- ```\n  text\n  1. a\ntext\n' + WORST.replace(/^/gm, '2. ').slice(0, -3)],
+    ['numbered lines after a quote ended the list', '1. a\n> q\n' + WORST.replace(/^/gm, '2. ').slice(0, -3)],
+  ])('%s: still plain', (_n, md) => {
+    expect(sourceAnswer(md).syntax).toBe(false);
+  });
+
+  test('a long run keeps its syntax only while few of its characters can start inline syntax, and it is at most 32,000 characters', () => {
+    const row = (cells: string) => `| ${cells} |\n`;
+    // 400 rows of two links and a code span: 10,400 characters, 2,400 of which can start inline syntax (25 million)
+    expect(sourceAnswer(row('[a](b) | [c](d) | `e`').repeat(400)).syntax).toBe(false);
+    // the same length of plain cells keeps it
+    expect(sourceAnswer(row('aaaaaa | cccccc | eeeee').repeat(400)).syntax).toBe(true);
+    // a plain run over 32,000 characters does not
+    expect(sourceAnswer(row('aaaaaa | cccccc | eeeee').repeat(1200)).syntax).toBe(false);
+    expect(SOURCE_SYNTAX_RUN_MAX).toBe(32_000);
+    expect(SOURCE_SYNTAX_RUN_WORK).toBe(21_000_000);
+  });
+
+  test('it never undercounts: in 20,000 seeded random documents, no paragraph the Source parser reads is longer than the longest run', () => {
+    const lines = ['', '   ', 'text', 'more text', '*em* text', '**b** x', '[a](b)', '_u_ x', '`c` x', '2023 year', '1. a', '2. b', '1.', '3)',
+      '10. x', '1. ```', '1. **b**', '1. <div>', '1.      code', '- a', '-', '* b', '- ```', '  - d', '- 1. a', '> q', '> ```', '>', '> 1. a',
+      '> <div>', '```', '````', '~~~', '``` js', '```a`b', ' ```', '  ```', '   ```', '    ```', '\t```', '``` x', '<div>', '</div>', '<!--',
+      '-->', '<!-- x -->', '<?', '?>', '<x-a>', '<x-a b="c">', '  <div>', ' <!--', '<script>', '</script>', '<![CDATA[', ']]>', '<!A', '<p>',
+      '  <x-a>', '# h', '===', '---', '***', '== x', '-->x', '  indented', '    code', ' 1. a', '  2. b', '   3. c', '    4. d', '  text',
+      '     deep', 'a -->', 'x ?>', '[foo]: /url', '1. a -->', '2. </div>'];
+    const READ = new Set(['Paragraph', 'SetextHeading1', 'SetextHeading2']);
+    let seed = 12345;
+    const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+    for (let k = 0; k < 20_000; k++) {
+      let doc = '';
+      for (let i = 2 + rnd(14); i > 0; i--) {
+        const line = lines[rnd(lines.length)]!;
+        doc += (/[a-z]$/.test(line) && rnd(2) ? line + ' ' + 'y'.repeat(rnd(300)) : line) + (rnd(25) === 0 ? '\r' : rnd(25) === 0 ? '\r\n' : '\n');
+      }
+      const info = sourceInput(doc);
+      const state = sourceState(info, { syntax: true });
+      let read = 0;
+      ensureSyntaxTree(state, state.doc.length, 60_000)!.iterate({ enter: (n) => { if (READ.has(n.name)) read = Math.max(read, n.to - n.from); } });
+      expect(runCheck(info.text).longest, JSON.stringify(doc)).toBeGreaterThanOrEqual(read);
+    }
+  });
+
+  test('the check stays linear: 1 MiB of fence lines, numbered lines and table rows', () => {
+    for (const md of ['```\n' + 'x\n'.repeat(500_000), '1. a\n'.repeat(200_000), '| a |\n'.repeat(170_000)]) {
+      const t0 = performance.now();
+      longestRun(md);
+      expect(performance.now() - t0).toBeLessThan(500);
+    }
   });
 });
 

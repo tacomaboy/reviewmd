@@ -8,7 +8,8 @@ import { codeBlocksOf, htmlBlocksOf, languageOf } from './code-blocks';
 import {
   DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MARGIN_MS, HIGHLIGHT_MAX_RANGES,
   HIGHLIGHT_POST_EVERY_MS, HIGHLIGHT_SLOW_GRAMMARS, HIGHLIGHT_USUAL_MS_PER_CHAR2, HIGHLIGHT_WORST_MS_PER_CHAR2, HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_WORKER_BUDGET_MS,
-  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_NESTING_WORK, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, SOURCE_WINDOW_LINES, SOURCE_WINDOW_TOKENS, splitsPair,
+  MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_NESTING_WORK, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, SOURCE_SYNTAX_RUN_MAX, SOURCE_SYNTAX_RUN_WORK, SOURCE_WINDOW_LINES,
+  SOURCE_WINDOW_TOKENS, splitsPair,
   type DocJson, type HighlightPlan, type WorkerMessage,
 } from './guard-protocol';
 import { githubShape } from './renderer/github-shape';
@@ -449,30 +450,198 @@ export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: bool
 }
 
 /**
- * R121: the length of the longest stretch of the text that the Source view's Markdown parser could read as one
- * paragraph: consecutive lines (split on \n) with no empty line between them. A line that starts a bullet list item
- * or an ATX heading always ends the paragraph before it, so it starts a new stretch. Lines are never split more finely
- * than CodeMirror splits them, and nothing here tracks fences or other state a parser could disagree about, so this
- * never undercounts. Linear.
+ * F-50: @lezer/markdown's HTML block kinds (HTMLBlockStyle in 1.8.3, the Source view's CommonMark parser): how each
+ * starts and how it ends. The last, a lone tag, cannot interrupt a paragraph; the last two end at an empty line.
  */
-export function longestRun(text: string): number {
+const HTML_BLOCK_STYLES: ReadonlyArray<readonly [RegExp, RegExp]> = [
+  [/^<(?:script|pre|style|textarea)(?:\s|>|$)/i, /<\/(?:script|pre|style|textarea)>/i],
+  [/^\s*<!--/, /-->/],
+  [/^\s*<\?/, /\?>/],
+  [/^\s*<![A-Z]/, />/],
+  [/^\s*<!\[CDATA\[/, /\]\]>/],
+  [/^\s*<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i, /^[ \t]*$/],
+  [/^\s*(?:<\/[a-z][\w-]*\s*>|<[a-z][\w-]*(\s+[a-z:_][\w-.]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*>)\s*$/i, /^[ \t]*$/],
+];
+const LONE_TAG = HTML_BLOCK_STYLES.length - 1;
+/** F-50: more possible fences than this and the check stops following fences and HTML blocks (it counts every line). */
+const MAX_FENCE_STATES = 8;
+
+/** Characters whose inline parsers can scan the rest of a paragraph (F-50): `! & * < [ \ ] _` and the backtick. */
+const scansOn = (c: number) => c === 33 || c === 38 || c === 42 || c === 60 || c === 91 || c === 92 || c === 93 || c === 95 || c === 96;
+
+/**
+ * R121, F-50: the longest stretch of the text that the Source view's Markdown parser could read as one paragraph, and
+ * for stretches over SOURCE_SYNTAX_RUN_CHARS the largest (characters that can start inline syntax, counted by scansOn,
+ * and spaces after a space) x (length).
+ *
+ * A stretch is consecutive lines with no empty line between them; lines are split exactly where CodeMirror splits them
+ * (R112: a lone CR ends a line only when the text also has \n). A line that surely starts a new paragraph starts a new
+ * stretch: a bullet item or an ATX heading at most three spaces in, and a numbered item where the parser surely reads
+ * one (any number inside a numbered list whose paragraph is open; `1.` with text after it, at column 0 or inside an
+ * open paragraph; any number at column 0 where no paragraph is open). Lines inside a fence or an HTML block are no
+ * stretch at all.
+ *
+ * The parser's state is followed as a set of every state it could be in: ordinary Markdown, or a fence or HTML block
+ * at the top level. A fence or HTML block that starts at column 0 is always one (every list item's text sits at least
+ * one column in, and a quote's lines start with `>`), and its end is found with the parser's own rules; one that
+ * starts one to three columns in may sit inside a list item instead, so both stay possible. A line is left out of a
+ * stretch only when it is code or HTML in every possible state, so this never undercounts. Linear.
+ */
+export function runCheck(text: string): { longest: number; work: number } {
+  const crSplits = text.includes('\n');
   let longest = 0;
+  let work = 0;
   let run = 0;
+  let scans = 0;
+  // the possible states: ordinary Markdown (with what is known of its open paragraph), top-level fences, HTML blocks
+  let n = true;
+  let para: 0 | 1 | 2 = 0; // no paragraph open / one surely open / either
+  let ol = false; // a numbered list surely holds the open paragraph
+  let fences: Array<readonly [number, number]> = [];
+  let html = 0;
+  let lost = false;
   let start = 0;
   while (start < text.length) {
-    const nl = text.indexOf('\n', start);
-    const end = nl === -1 ? text.length : nl + 1;
-    let i = start;
-    while (i < end && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9 || text.charCodeAt(i) === 13 || text.charCodeAt(i) === 10)) i++;
-    if (i === end) run = 0; // an empty line
-    else {
-      if (startsBlock(text, start, i)) run = 0;
-      run += end - start;
-      if (run > longest) longest = run;
+    let end = start;
+    for (; end < text.length; end++) {
+      const ch = text.charCodeAt(end);
+      if (ch === 10 || (ch === 13 && crSplits)) break;
     }
-    start = end;
+    const next = end >= text.length ? end : end + (text.charCodeAt(end) === 13 && text.charCodeAt(end + 1) === 10 ? 2 : 1);
+    let pos = start;
+    let ind = 0;
+    for (; pos < end; pos++) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 9) ind += 4 - (ind % 4);
+      else if (ch === 32 || ch === 13) ind++;
+      else break;
+    }
+    const blank = pos === end;
+    const c = blank ? -1 : text.charCodeAt(pos);
+    const col0 = pos === start;
+    let line: string | undefined;
+    const lineText = () => (line ??= text.slice(start, end));
+    // the run of c at pos, and whether only white space follows it: a fence's opening or closing line
+    let runEnd = pos;
+    while (runEnd < end && text.charCodeAt(runEnd) === c) runEnd++;
+    let restBlank = true;
+    for (let i = runEnd; i < end && restBlank; i++) { const ch = text.charCodeAt(i); restBlank = ch === 32 || ch === 9 || ch === 13; }
+    let counted = false;
+    let reset = blank;
+    if (lost) {
+      counted = !blank;
+      reset ||= startsBlock(text, start, pos);
+    } else {
+      // the next possible states (`as`: they are set inside toN, which the compiler does not follow)
+      let n2 = false as boolean;
+      let para2 = 0 as 0 | 1 | 2;
+      let ol2 = false as boolean;
+      const fences2: Array<readonly [number, number]> = [];
+      let html2 = 0;
+      const toN = (p: 0 | 1 | 2, o: boolean) => {
+        if (!n2) { n2 = true; para2 = p; ol2 = o; } else { if (para2 !== p) para2 = 2; ol2 &&= o; }
+      };
+      const toFence = (ch: number, len: number) => { if (!fences2.some(([a, b]) => a === ch && b === len)) fences2.push([ch, len]); };
+      for (const [ch, len] of fences) {
+        if (ind < 4 && c === ch && runEnd - pos >= len && restBlank) toN(0, false);
+        else toFence(ch, len);
+      }
+      for (let t = 0; t < HTML_BLOCK_STYLES.length; t++) {
+        if (!(html & (1 << t))) continue;
+        if (HTML_BLOCK_STYLES[t]![1].test(lineText())) toN(0, false);
+        else html2 |= 1 << t;
+      }
+      if (n && blank) toN(0, false);
+      else if (n) {
+        // a fence: three or more backticks or tildes; a backtick fence's info has no backtick
+        let fence = (c === 96 || c === 126) && runEnd - pos >= 3 ? runEnd - pos : 0;
+        if (c === 96) for (let i = runEnd; i < end && fence > 0; i++) if (text.charCodeAt(i) === 96) fence = 0;
+        let kind = -1;
+        if (c === 60) { const rest = text.slice(pos, end); kind = HTML_BLOCK_STYLES.findIndex(([open]) => open.test(rest)); }
+        const endsAtOnce = kind >= 0 && HTML_BLOCK_STYLES[kind]![1].test(lineText());
+        if (col0 && fence > 0) { toFence(c, fence); reset = true; }
+        else if (col0 && kind >= 0 && (kind < LONE_TAG || para === 0)) {
+          if (endsAtOnce) toN(0, false); else html2 |= 1 << kind;
+          reset = true;
+        } else {
+          counted = true;
+          // one to three columns in, it may be a top-level fence or HTML block, or one inside a list item
+          if (fence > 0 && ind < 4) toFence(c, fence);
+          if (kind >= 0 && ind < 4 && (kind < LONE_TAG || para !== 1) && !endsAtOnce) html2 |= 1 << kind;
+          let p: 0 | 1 | 2 = 2;
+          let o = false;
+          const marker = ind <= 3 && !hasTab(text, start, pos) ? orderedMarker(text, pos, end) : -1;
+          if (marker >= 0) {
+            let content = marker;
+            while (content < end && (text.charCodeAt(content) === 32 || text.charCodeAt(content) === 9)) content++;
+            const one = marker - pos === 2 && c === 49;
+            const sure = (col0 || para === 1) && (ol || (one && content < end) || (col0 && para === 0));
+            if (sure) {
+              reset = true;
+              if (content < end && content - marker <= 4 && !hasTab(text, marker, content) && plainStart(text, content, end)) { p = 1; o = true; }
+            }
+          } else if (startsBlock(text, start, pos)) reset = true;
+          else if (plainStart(text, pos, end)) {
+            if (para === 1) { p = 1; o = ol; } else if (col0) p = 1;
+          }
+          toN(p, o);
+        }
+      }
+      if (fences2.length > MAX_FENCE_STATES) {
+        lost = true;
+        n = true; para = 2; ol = false; fences = []; html = 0;
+      } else {
+        n = n2; para = para2; ol = ol2; fences = fences2; html = html2;
+      }
+    }
+    if (reset || !counted) { run = 0; scans = 0; }
+    if (counted) {
+      for (let i = start; i < end; i++) {
+        const ch = text.charCodeAt(i);
+        if (scansOn(ch) || (ch === 32 && i > start && text.charCodeAt(i - 1) === 32)) scans++;
+      }
+      run += next - start;
+      if (run > longest) longest = run;
+      if (run > SOURCE_SYNTAX_RUN_CHARS && scans * run > work) work = scans * run;
+    }
+    start = next;
   }
-  return longest;
+  return { longest, work };
+}
+
+/** The longest stretch runCheck finds. */
+export const longestRun = (text: string): number => runCheck(text).longest;
+
+const hasTab = (text: string, from: number, to: number) => { for (let i = from; i < to; i++) if (text.charCodeAt(i) === 9) return true; return false; };
+
+/** The end of a numbered-list marker at `at` (one to nine digits, `.` or `)`, then white space or the line's end), or -1. */
+function orderedMarker(text: string, at: number, end: number): number {
+  let i = at;
+  while (i < end && i - at < 10 && text.charCodeAt(i) >= 48 && text.charCodeAt(i) <= 57) i++;
+  if (i === at || i - at > 9 || i >= end) return -1;
+  const d = text.charCodeAt(i);
+  if (d !== 46 && d !== 41) return -1;
+  const after = text.charCodeAt(i + 1);
+  return i + 1 >= end || after === 32 || after === 9 || after === 13 ? i + 1 : -1;
+}
+
+/**
+ * F-50: true when a line whose first character that is not a space is at `at` can only be paragraph text: it starts
+ * no block (quote, list item, rule, heading, fence, HTML, setext underline). Unsure lines are false.
+ */
+function plainStart(text: string, at: number, end: number): boolean {
+  const c = text.charCodeAt(at);
+  if (c >= 0x80 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) return true;
+  if (c >= 48 && c <= 57) return orderedMarker(text, at, end) === -1;
+  if (c === 42 || c === 45 || c === 43 || c === 95 || c === 61) {
+    // * - + _ =: not a bullet (one of them and white space), and something else on the line (not a rule or an underline)
+    const after = text.charCodeAt(at + 1);
+    if (at + 1 >= end || after === 32 || after === 9 || after === 13) return false;
+    for (let i = at + 1; i < end; i++) { const ch = text.charCodeAt(i); if (ch !== c && ch !== 32 && ch !== 9 && ch !== 13) return true; }
+    return false;
+  }
+  if (c === 96 || c === 126) return at + 2 >= end || text.charCodeAt(at + 1) !== c || text.charCodeAt(at + 2) !== c;
+  return '[!\\&"\'(),.:;?@$%^{}/|'.includes(String.fromCharCode(c));
 }
 
 /** True when the line at `start`, whose first character that is not a space is at `at`, starts a bullet item or an ATX heading. */
@@ -634,13 +803,16 @@ export type AnswerOptions = {
 
 /**
  * R112/R121: the Source answer for the raw text the page sent: cleared or not, for the string of this length and seeded
- * hash. A text whose longest paragraph could be over SOURCE_SYNTAX_RUN_CHARS, or (R127) whose open list and quote
- * levels add up to more than SOURCE_NESTING_WORK over its lines, is answered "plain" by a linear check, without the
- * Markdown state ever being built.
+ * hash. A text with a paragraph that could be over SOURCE_SYNTAX_RUN_CHARS (F-50: unless it is at most
+ * SOURCE_SYNTAX_RUN_MAX and few of its characters can start inline syntax), or (R127) whose open list and quote levels
+ * add up to more than SOURCE_NESTING_WORK over its lines, is answered "plain" by linear checks, without the Markdown
+ * state ever being built.
  */
 export function sourceAnswer(raw: string, o: AnswerOptions = {}): Extract<WorkerMessage, { type: 'source' }> {
   const info = sourceInput(raw);
-  const syntax = longestRun(info.text) <= SOURCE_SYNTAX_RUN_CHARS && nestingWork(info.text) <= SOURCE_NESTING_WORK && attempt(() => sourceSyntaxCleared(info, o.now), false);
+  const runs = runCheck(info.text);
+  const syntax = runs.longest <= SOURCE_SYNTAX_RUN_MAX && runs.work <= SOURCE_SYNTAX_RUN_WORK && nestingWork(info.text) <= SOURCE_NESTING_WORK
+    && attempt(() => sourceSyntaxCleared(info, o.now), false);
   return { type: 'source', syntax, length: info.text.length, hash: fnv1a(info.text, o.seed ?? 0) };
 }
 
