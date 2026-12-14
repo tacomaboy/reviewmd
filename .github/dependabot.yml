@@ -1,0 +1,43 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # F-27: the security pins (CLAUDE.md, spec 9.1(14)) move only by a deliberate, reviewed change. Milkdown stays on the
+    # reviewed 7.23.1 (it brings ProseMirror with it); the others never move to a new major in a weekly update.
+    # scripts/pins.test.mjs fails any change that breaks a pin, whoever makes it.
+    ignore:
+      - dependency-name: "@milkdown/*"
+      - dependency-name: "dompurify"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "mermaid"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@cloudflare/vite-plugin"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "wrangler"
+        update-types: ["version-update:semver-major"]
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+        # These come as pull requests of their own, so each move is reviewed on its own.
+        exclude-patterns:
+          - "dompurify"
+          - "mermaid"
+          - "@cloudflare/vite-plugin"
+          - "wrangler"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch

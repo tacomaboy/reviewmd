@@ -1,0 +1,36 @@
+- [ ] Pre-Release Verification
+  - [ ] Confirm all pull requests targeting this release are merged
+  - [ ] Verify commit history matches intended release notes
+  - [ ] Run `git log --oneline v$PREV_RELEASE..HEAD` to audit changes
+  - [ ] Ensure no `WIP` or `DO NOT MERGE` labels remain on merged PRs
+- [ ] Build & Test Pipeline
+  - [ ] Trigger full CI pipeline on release branch
+  - [ ] Confirm all unit tests pass (≥98% coverage threshold)
+  - [ ] Validate integration tests in staging environment
+    - [ ] API contract tests
+    - [ ] End-to-end user flows (login → checkout → logout)
+    - [ ] Third-party service integrations (Stripe, SendGrid, Auth0)
+  - [ ] Verify build artifacts: `app-v$VERSION-linux-amd64.tar.gz`, `app-v$VERSION-darwin-arm64.tar.gz`
+- [ ] Documentation
+  - [ ] Update `CHANGELOG.md` with version, date, and bullet-pointed changes
+  - [ ] Review and publish API documentation updates on `docs.example.com`
+  - [ ] Update `README.md` with new configuration flags or deprecations
+  - [ ] Ensure all code comments reflect current behavior (no outdated examples)
+- [ ] Security & Compliance
+  - [ ] Run `snyk test` and `trivy fs .` against final build artifact
+  - [ ] Confirm no secrets or hardcoded credentials in source (run `gitleaks detect`)
+  - [ ] Validate GDPR/CCPA compliance for user data handling changes
+- [ ] Release Preparation
+  - [ ] Tag release: `git tag -a v$VERSION -m "Release v$VERSION"`
+  - [ ] Upload artifacts to release bucket (`gsutil cp *.tar.gz gs://releases.example.com/v$VERSION/`)
+  - [ ] Generate and sign checksums: `sha256sum *.tar.gz > checksums.txt`
+  - [ ] Draft GitHub release with changelog excerpt and release notes
+- [ ] Post-Release Validation
+  - [ ] Deploy release to canary environment
+  - [ ] Monitor health metrics for 15 minutes (error rate, latency, memory)
+  - [ ] Verify automatic rollback mechanism is disabled before full rollout
+  - [ ] Notify Slack `#releases` channel with deployment status
+- [ ] Final Approval
+  - [ ] Obtain sign-off from Lead Engineer
+  - [ ] Confirm Product Manager has reviewed release notes
+  - [ ] Archive build logs and artifacts for 90 days

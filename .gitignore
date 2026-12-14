@@ -7,3 +7,7 @@ dist/
 .wrangler/
 test-results/
 playwright-report/
+public/_headers
+public/sandbox/mermaid-sandbox.js
+vault/public/_headers
+*.tsbuildinfo

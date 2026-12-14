@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # F-14: a hung browser or server stops the job here instead of at GitHub's six-hour default.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      # N4: build first, so the unit tests' build checks (scripts/dist-clean.test.mjs: lazy chunks, Worker-only highlighter,
+      # one Worker and no blob: workers, no mocks) run against this build; without dist/ they fail in CI instead of skipping.
+      - run: npm run build
+      - run: npm test
+      - run: npx playwright install --with-deps chromium firefox webkit
+      # test/e2e/budget.ts: the design's time limits hold exactly on the local gate; this slower, shared runner holds the
+      # tests' own limits at twice their value (never the app's own timers).
+      # Both runs on 8d02018 were ended with SIGTERM part way through, with nothing in the log to say why. Once a minute
+      # the step prints the runner's memory and load, and if it is stopped it says so and shows memory, the largest
+      # processes and any out-of-memory kill, so the next one leaves evidence. Process names only, never their arguments.
+      - name: Run npm run test:e2e
+        run: |
+          report() {
+            free -m || true
+            ps -eo pid,rss,etime,comm --sort=-rss | head -12 || true
+            sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom|killed process' | tail -10 || true
+          }
+          trap 'echo "SIGTERM reached the e2e step at $(date -u +%T)"; report' TERM
+          ( while sleep 60; do
+              echo "MEMORY $(date -u +%T): $(free -m | awk '/^Mem:/ { print $3 " MB used, " $7 " MB available of " $2 }'), swap $(free -m | awk '/^Swap:/ { print $3 }') MB, load $(cut -d' ' -f1-3 /proc/loadavg)"
+            done ) &
+          sampler=$!
+          status=0
+          npm run test:e2e || status=$?
+          kill "$sampler" 2>/dev/null || true
+          if [ "$status" -ne 0 ]; then echo "The e2e run exited with $status"; report; fi
+          exit "$status"
+        env:
+          RMD_E2E_TIME_FACTOR: '2'
+      # F-14: a failure that only happens on CI, or a run stopped part way, leaves its traces (playwright.config.ts records
+      # one on the first retry) and screenshots to look at. Test data only: the e2e run uses a fake GitHub and fake keys.
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 14
+          if-no-files-found: ignore

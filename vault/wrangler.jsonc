@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "review-md-vault",
+  "compatibility_date": "2026-11-30",
+  "assets": {
+    "directory": "../dist/vault",
+    "not_found_handling": "none",
+    // keys.html and gateway.html are served at exactly those paths: no redirect to /keys or /gateway.
+    "html_handling": "none"
+  }
+}

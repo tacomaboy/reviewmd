@@ -1,8 +1,8 @@
-# ReviewMD M0 + M1 (Foundations and Review Tool) Implementation Plan
+# Review-MD M0 + M1 (Foundations and Review Tool) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Ship ReviewMD's review-only release. A user can sign in either way, open a PR, read its Markdown files rendered with GitHub's comments aligned in a margin with yellow earmarks, comment, reply, @mention, resolve, and submit a review (Comment / Approve / Request changes) safely. The goal also covers the foundations and the spikes that M2 (editing) builds on.
+**Goal:** Ship Review-MD's review-only release. A user can sign in either way, open a PR, read its Markdown files rendered with GitHub's comments aligned in a margin with yellow earmarks, comment, reply, @mention, resolve, and submit a review (Comment / Approve / Request changes) safely. The goal also covers the foundations and the spikes that M2 (editing) builds on.
 
 **Architecture:** One repo deploys two Cloudflare Workers.
 - The **app** Worker serves the React SPA plus `/api/*`: GitHub App sign-in and a PR-bound GitHub gateway proxy.
@@ -30,7 +30,7 @@
   - `@cloudflare/vite-plugin` 1.x.
   - `wrangler` 4.x.
 - **Installs:** lockfile committed, `npm ci` only, `.npmrc` sets `ignore-scripts=true`, and any needed install script is allow-listed in the README.
-- **GitHub requests:** headers `X-GitHub-Api-Version: 2026-03-10`, `Accept: application/vnd.github+json` (or the operation's fixed media type), and `User-Agent: ReviewMD/<package.json version>`. Upstream origin from config, default `https://api.github.com`. `redirect: "manual"`.
+- **GitHub requests:** headers `X-GitHub-Api-Version: 2026-03-10`, `Accept: application/vnd.github+json` (or the operation's fixed media type), and `User-Agent: Review-MD/<package.json version>`. Upstream origin from config, default `https://api.github.com`. `redirect: "manual"`.
 - **GitHub App:**
   - Permissions: Contents read/write, Pull requests read/write, Metadata read.
   - No organization permissions, no Workflows, webhooks inactive, "Request user authorization (OAuth) during installation" off, expiring user tokens on, public app.
@@ -69,7 +69,7 @@
 2. **A PR with no Markdown files, or only removed ones.** It shows a clear empty state listing what the PR does contain, and never crashes or shows a blank page. *(Task 14 test `empty state when PR has no openable Markdown`.)*
 3. **A key or session that stops working mid-review** (key revoked or expired, GitHub App session past its 30-day cap). The user sees which owner's key failed and gets a one-click way to fix it. Drafts are on GitHub, so nothing is lost. *(Task 11 test `vault reports unauthorized with owner`; Task 13 test `401 token_expired triggers one refresh then reauth`.)*
 4. **LLM-style documents: one very long line per paragraph with many github.com comments on the same line.** The whole paragraph is highlighted, cards stack without overlapping, and the earmark shows a count. *(Task 20 test `many threads on one long line stack and show count`.)*
-5. **GitHub rate limit or secondary limit hit** (403/429 with `retry-after` or `x-ratelimit-remaining: 0`). The user sees "GitHub asked ReviewMD to slow down; retrying at HH:MM", writes are queued rather than dropped, and polling backs off. *(Task 4 test `rate limited maps to retryAfterSec`; Task 13 test `write hitting rate_limited is queued…`; Task 23 test `poller backs off on rate_limited`.)*
+5. **GitHub rate limit or secondary limit hit** (403/429 with `retry-after` or `x-ratelimit-remaining: 0`). The user sees "GitHub asked Review-MD to slow down; retrying at HH:MM", writes are queued rather than dropped, and polling backs off. *(Task 4 test `rate limited maps to retryAfterSec`; Task 13 test `write hitting rate_limited is queued…`; Task 23 test `poller backs off on rate_limited`.)*
 
 ---
 
@@ -141,7 +141,7 @@ reviewmd/
 
 - [ ] **Step 1: Create the GitHub repo and local git**
 
-Run: `gh repo create tacomaboy/reviewmd --private --description "Review GitHub PR Markdown as rendered documents with comments in the margin"`. Then, in `C:\Users\jason\Desktop\LLM Projects\ReviewMD`, run `git init -b main` and `git remote add origin https://github.com/tacomaboy/reviewmd.git`.
+Run: `gh repo create tacomaboy/reviewmd --private --description "Review GitHub PR Markdown as rendered documents with comments in the margin"`. Then, in `C:\Users\jason\Desktop\LLM Projects\Review-MD`, run `git init -b main` and `git remote add origin https://github.com/tacomaboy/reviewmd.git`.
 Expected: the repo exists and `git remote -v` shows origin.
 
 - [ ] **Step 2: Write the failing tests**
@@ -395,7 +395,7 @@ test('null patch → nothing commentable', …expect(idx.hunkOf(1)).toBeUndefine
 
 - [ ] **Step 2: Run, expect FAIL.** **Step 3: Implement.** **Step 4: Run, expect PASS.** **Step 5: Commit** `feat(shared): diff hunk parser`.
 
-### Task 6: ReviewMD comment metadata
+### Task 6: Review-MD comment metadata
 
 **Files:** Create `shared/metadata.ts`; Test `shared/metadata.test.ts`
 
@@ -592,7 +592,7 @@ test('session mode never writes tokens to IndexedDB', …);
 - Consumes: Task 4 `createExecutor` and `validateRequest`; Task 10 `Wallet` and `VaultStore`.
 - Produces:
   - Protocol:
-    - Window message `{ type: 'rmd-port', v: 1 }`, carrying `port2`, sent from the app to the frame with targetOrigin `VAULT_ORIGIN`.
+    - Window message `{ type: 'rmd-port', v: 2 }` (1 until R289, when an op began to name its account), carrying `port2`, sent from the app to the frame with targetOrigin `VAULT_ORIGIN`.
     - Port requests: `{ id: number; kind: 'op'; req: OpRequest } | { id; kind: 'status' } | { id; kind: 'openKeys'; owner?: string }`.
     - Port responses: `{ id; result: OpResult | VaultStatus }`.
     - Port events: `{ kind: 'event'; event: 'locked' | 'unlocked' | 'keysChanged' }`.
@@ -631,7 +631,7 @@ test('vault reports unauthorized with owner', …GitHub 401 → { code:'unauthor
 - Produces:
   - `validateToken(token: string, pr: PrRef | null, fetch): Promise<{ ok: true; login: string; kind: 'fine-grained' | 'classic' } | { ok: false; reason: 'not_a_token' | 'classic_not_allowed' | 'rejected' | 'org_approval_pending' | 'no_access_to_pr' }>`. The kind comes from the prefix: `github_pat_` is fine-grained, `ghp_` is classic. Classic tokens are refused unless the advanced option is on.
   - `tokenTemplateUrl(o: { owner: string; repo?: string; commentOnly: boolean }): string` builds GitHub's pre-filled fine-grained token URL:
-    - name "ReviewMD", `target_name=owner`, `expires_in=30`;
+    - name "Review-MD", `target_name=owner`, `expires_in=30`;
     - `contents=write` and `pull_requests=write`, or for comment-only, `contents=read` and `pull_requests=write`.
   - UI: plain DOM, no framework. Screens:
     - first run: choose storage (Remember with passkey, the default; passphrase fallback, offered automatically when PRF is unsupported; this session only);
@@ -673,7 +673,7 @@ test('template url carries target_name, expires_in=30, contents and pull_request
   - `withWriteQueue(gw: Gateway, o: { onSlowDown(untilMs: number | null): void; limiter?: WriteLimiter; now?: () => number; sleep?: (ms: number) => Promise<void> }): Gateway`. It wraps both gateways.
     - Write ops (`CATALOG[op].write`) run one at a time through a client `WriteLimiter({ minSpacingMs: 1000, maxPerMinute: 20 })`. This is mode 2's spacing.
     - A write answered with `rate_limited` stays queued. The wrapper calls `onSlowDown(retryAt)`, waits `retryAfterSec` (60 s if absent), and retries. After 3 tries it returns the error and the composer keeps its text.
-    - The banner reads "GitHub asked ReviewMD to slow down; retrying at HH:MM".
+    - The banner reads "GitHub asked Review-MD to slow down; retrying at HH:MM".
   - `useGateway(): { mode: 'worker' | 'vault' | null; gateway: Gateway | null; signOut(): Promise<void> }`. The mode is stored in prefs, and the returned gateway is already wrapped by `withWriteQueue`.
   - `RecentPrs`: `list(userKey: string): PrRef[]`, `add(userKey, pr)`, `clear(userKey)`. Up to 20 entries.
   - `Theme = 'light' | 'dark' | 'system'`, `applyTheme(t: Theme): void`.
@@ -763,7 +763,7 @@ test('locateQuote finds quote on its line, falls back within ±5 lines, else nul
   - `MermaidRenderer = { render(host: HTMLElement, source: string, theme: 'light' | 'dark'): Promise<'rendered' | 'error' | 'over_limit' | 'timeout'> }`, defined here and implemented by Task 18's `MermaidFrames`. Until then, tests pass a stub.
   - `createReviewEditor(el: HTMLElement, o: { markdown: string; theme: 'light' | 'dark'; mermaid: MermaidRenderer }): Promise<ReviewEditor>`
   - `ReviewEditor = { view: EditorView; doc: PmNode; sourceMap: SourceMap; setDecorations(d: DecorationSet): void; destroy(): void }`. The editor is not editable in M1.
-  - `isAllowedUrl(href: string, kind: 'link' | 'image'): boolean` allows http, https, mailto, relative paths, `#fragment` and ReviewMD-created `blob:` (images only). It is used as the `validate` on every link and image attribute.
+  - `isAllowedUrl(href: string, kind: 'link' | 'image'): boolean` allows http, https, mailto, relative paths, `#fragment` and Review-MD-created `blob:` (images only). It is used as the `validate` on every link and image attribute.
   - `sanitizeHtml(html: string): DocumentFragment`. Its config is frozen at module load: `USE_PROFILES: { html: true }`, `FORBID_ATTR: ['style', 'class', 'id']`, `FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select']`, `RETURN_DOM_FRAGMENT: true`, `SANITIZE_NAMED_PROPS: true`.
   - `guardParse(text: string): Promise<'ok' | 'too_large' | 'timeout'>`. Over 1,048,576 bytes it returns `too_large`. It parses in a Web Worker with a 2,000 ms timeout.
   - Nodes:

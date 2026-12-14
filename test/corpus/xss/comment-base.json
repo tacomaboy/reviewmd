@@ -1,0 +1,3 @@
+[
+  { "class": "1 navigation", "html": "<base href=\"https://xss.invalid/comment-base/\"><img src=\"comment-base.png\" alt=\"Relative image after base\">" }
+]

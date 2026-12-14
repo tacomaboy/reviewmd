@@ -1,0 +1,58 @@
+name: Contract tests
+
+# Live checks against a GitHub test org (contract/README.md). F-13, R263: a run that could not check anything never
+# looks green. With the test org or a key missing, a scheduled or hand-started run fails; a push or a pull request
+# passes with a warning and a job summary saying the contract tests did not run (a fork's pull request never gets the
+# secrets).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# The runs share one GitHub account's write budget and one test org.
+concurrency:
+  group: contract-tests
+  cancel-in-progress: false
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      # Checks only that each setting is there; it never prints a value.
+      - id: preflight
+        run: node scripts/contract-preflight.mjs
+        env:
+          RMD_TEST_OWNER_FG_TOKEN: ${{ secrets.RMD_TEST_OWNER_FG_TOKEN }}
+          RMD_TEST_OWNER_CLASSIC_TOKEN: ${{ secrets.RMD_TEST_OWNER_CLASSIC_TOKEN }}
+          RMD_TEST_MACHINE_FG_TOKEN: ${{ secrets.RMD_TEST_MACHINE_FG_TOKEN }}
+          RMD_TEST_MACHINE_CLASSIC_TOKEN: ${{ secrets.RMD_TEST_MACHINE_CLASSIC_TOKEN }}
+          RMD_TEST_APP_USER_TOKEN_OWNER: ${{ secrets.RMD_TEST_APP_USER_TOKEN_OWNER }}
+          RMD_TEST_APP_USER_TOKEN_MACHINE: ${{ secrets.RMD_TEST_APP_USER_TOKEN_MACHINE }}
+          RMD_TEST_ORG: ${{ vars.RMD_TEST_ORG }}
+      - if: steps.preflight.outputs.run == 'true'
+        run: npm ci
+      - if: steps.preflight.outputs.run == 'true'
+        run: npm run test:contract
+        env:
+          RMD_TEST_OWNER_FG_TOKEN: ${{ secrets.RMD_TEST_OWNER_FG_TOKEN }}
+          RMD_TEST_OWNER_CLASSIC_TOKEN: ${{ secrets.RMD_TEST_OWNER_CLASSIC_TOKEN }}
+          RMD_TEST_MACHINE_FG_TOKEN: ${{ secrets.RMD_TEST_MACHINE_FG_TOKEN }}
+          RMD_TEST_MACHINE_CLASSIC_TOKEN: ${{ secrets.RMD_TEST_MACHINE_CLASSIC_TOKEN }}
+          RMD_TEST_APP_USER_TOKEN_OWNER: ${{ secrets.RMD_TEST_APP_USER_TOKEN_OWNER }}
+          RMD_TEST_APP_USER_TOKEN_MACHINE: ${{ secrets.RMD_TEST_APP_USER_TOKEN_MACHINE }}
+          RMD_TEST_ORG: ${{ vars.RMD_TEST_ORG }}
