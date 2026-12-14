@@ -83,6 +83,10 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 }
 
 .doc .ProseMirror { outline: none; line-height: 1.6; overflow-wrap: break-word; }
+/* R120/R123: inline raw HTML is drawn as its own text, and adjacent tags (`<b><b>…`) leave nowhere to wrap between them, so a
+   paragraph of them is one word spread over tens of thousands of elements that overflow-wrap has to split. Firefox took 23 s
+   to lay that out at the budget (CI); a wrap opportunity inside each tag's text keeps it an ordinary paragraph. */
+.doc .ProseMirror span[data-type='html'] { word-break: break-all; }
 .doc .ProseMirror h1, .doc .ProseMirror h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
 .doc .ProseMirror blockquote { margin-left: 0; padding: 0 1em; color: var(--muted); border-left: 0.25em solid var(--border); }
 .doc .ProseMirror table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
