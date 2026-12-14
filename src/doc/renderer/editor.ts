@@ -11,7 +11,7 @@
 // browser lays the document out once, in its own rendering step after the attach.
 import { defaultValueCtx, Editor, editorStateOptionsCtx, editorViewCtx, editorViewOptionsCtx, rootCtx } from '@milkdown/kit/core';
 import { Node as PmNode } from '@milkdown/kit/prose/model';
-import { Plugin, PluginKey } from '@milkdown/kit/prose/state';
+import { Plugin, PluginKey, Selection } from '@milkdown/kit/prose/state';
 import { type DecorationSet, DecorationSet as Decorations, type EditorView } from '@milkdown/kit/prose/view';
 import { $prose, $view } from '@milkdown/kit/utils';
 import type { Gateway, PrRef } from '../../../shared/gateway/types';
@@ -84,13 +84,23 @@ export class DocumentTooComplex extends Error {
   }
 }
 
-/** Clicking `[x](#some-heading)` scrolls to that heading; it never changes the address bar. */
-function scrollToFragment(view: EditorView, headings: ReadonlyMap<string, number>, fragment: string): void {
+/**
+ * Clicking `[x](#some-heading)` scrolls to that heading; it never changes the address bar. After a plain click (`caret`)
+ * the caret goes to the heading first. ProseMirror's mousedown put it in the link, using Selection.modify, and Firefox
+ * answers Selection.modify by scrolling the caret into view at its next frame. That frame usually came after this click,
+ * and it took the page back to the link (R115, Firefox on CI). With the caret at the heading, that scroll keeps the
+ * heading in view. A selection the reader made is kept, and Enter or Space on the link leaves the caret alone: neither
+ * goes through that caret.
+ */
+function scrollToFragment(view: EditorView, headings: ReadonlyMap<string, number>, fragment: string, caret: boolean): void {
   let wanted: string;
   try { wanted = decodeURIComponent(fragment).toLowerCase(); } catch { return; }
   const pos = headings.get(wanted);
-  const el = pos === undefined ? null : view.nodeDOM(pos);
-  if (el instanceof HTMLElement) el.scrollIntoView({ block: 'start' });
+  if (pos === undefined) return;
+  const el = view.nodeDOM(pos);
+  if (!(el instanceof HTMLElement)) return;
+  if (caret) view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(pos + 1))));
+  el.scrollIntoView({ block: 'start' });
 }
 
 /**
@@ -102,7 +112,7 @@ function followFragment(view: EditorView, headings: ReadonlyMap<string, number>,
   const a = event.target instanceof Element ? event.target.closest('[data-fragment]') : null;
   if (!a || !markdownFragmentLinks.has(a) || a.closest('[data-role="html-preview"]') || !view.dom.contains(a)) return false;
   event.preventDefault();
-  scrollToFragment(view, headings, a.getAttribute('data-fragment') ?? '');
+  scrollToFragment(view, headings, a.getAttribute('data-fragment') ?? '', event.type === 'click' && view.state.selection.empty);
   return true;
 }
 

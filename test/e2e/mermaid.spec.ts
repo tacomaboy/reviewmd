@@ -993,17 +993,25 @@ test.describe('Mermaid in the built app', () => {
   });
 
   // F6: production redirects the .html address; the frames use the address that is served without a redirect.
-  test('the sandbox page redirects its .html address and the frames use the plain address', async () => {
+  test('the sandbox page redirects its .html address and the frames use the plain address', async ({ browserName }) => {
     test.setTimeout(60_000);
     // The test server answers the .html address the way production does (checked against the Cloudflare preview of the
     // build). Playwright routes only the first request of a redirect chain, so the redirect itself is what is read here.
-    const redirected = page.waitForResponse((response) => new URL(response.url()).pathname === '/sandbox/mermaid.html');
-    await page.goto('/sandbox/mermaid.html');
-    const first = await redirected;
-    expect(first.status()).toBe(307);
-    const firstHeaders = await first.allHeaders();
-    expect(firstHeaders['location']).toBe(SANDBOX_PAGE);
-    expect(firstHeaders['content-security-policy']).toContain(`script-src ${E2E_APP_ORIGIN}/sandbox/`);
+    const landed = await page.goto('/sandbox/mermaid.html');
+    expect(landed?.url()).toBe(E2E_APP_ORIGIN + SANDBOX_PAGE);
+    const hop = landed!.request().redirectedFrom();
+    expect(hop?.url()).toBe(`${E2E_APP_ORIGIN}/sandbox/mermaid.html`);
+    expect(hop?.redirectedFrom()).toBeNull();
+    // Playwright's Firefox driver gives no response for a request that a route answered with a redirect: Firefox follows
+    // it inside the intercepted channel, so neither the response event nor hop.response() ever settles there. The answer
+    // is built once in serveBuilt for every browser, so Chromium reads its status and headers; Firefox checks the hop.
+    if (browserName !== 'firefox') {
+      const first = await hop!.response();
+      expect(first?.status()).toBe(307);
+      const firstHeaders = await first!.allHeaders();
+      expect(firstHeaders['location']).toBe(SANDBOX_PAGE);
+      expect(firstHeaders['content-security-policy']).toContain(`script-src ${E2E_APP_ORIGIN}/sandbox/`);
+    }
 
     const file = await fileLink(fence(FLOWCHART));
     const addresses: string[] = [];

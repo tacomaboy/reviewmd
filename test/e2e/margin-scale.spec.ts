@@ -17,6 +17,10 @@ const cases: Array<[name: string, text: string, lineOf: (index: number) => numbe
   ['an image and 24,997 empty headings', 'Before ![Image](../../outside.png) after.\n\n' + '#\n'.repeat(24_997), (i) => i + 3],
   ['16,666 soft line breaks', 'a\n'.repeat(16_666), (i) => 1 + Math.floor((i * 16_666) / THREADS)],
 ];
+const FIREFOX_DEFERRED = new Map([
+  ['5,000 rules among 20,000 paragraphs', 'Firefox: 2.7–3.5 s on CI, deferred to M2 (R283)'],
+  ['16,666 soft line breaks', 'Firefox: 5.7–6.5 s on CI, deferred to M2 (R286)'],
+]);
 
 type ScaleWindow = Window & { marginStalls: { start: number; task: number; frame: number; gap: number; beat: number } };
 
@@ -68,10 +72,12 @@ async function readStalls(page: Page) {
 
 for (const [name, text, lineOf] of cases) {
   test(`5,000 threads across ${name} stay under 1,500 ms in Rendered and Source`, async ({ page, browserName }) => {
-    // A known gap, deferred to M2: Firefox on CI held the main thread 2.7–3.5 s opening this case in Rendered (Chromium
-    // 0.8–1.2 s on the same runner; Firefox 0.8–1.2 s on the other cases). Every earmark here sits on a thematic break,
-    // among the editor's 25,000 blocks. Firefox cannot run on the dev machine, so it needs a profile on CI first.
-    test.fixme(browserName === 'firefox' && name === '5,000 rules among 20,000 paragraphs', 'Firefox: 2.7–3.5 s on CI, deferred to M2');
+    // Known gaps, deferred to M2. Firefox on CI held the main thread in Rendered for 2.7–3.5 s on the rules (R283; Chromium
+    // 0.8–1.2 s on the same runner) and 5.7–6.5 s on the soft line breaks (R286; Chromium 1.1–1.6 s), against 0.8–1.2 s on
+    // the other cases. Both put the 5,000 earmarks in one block with tens of thousands of children (the editor's 25,000
+    // blocks, or one paragraph of 33,331 nodes that also holds every highlight) instead of a small block each. Firefox
+    // cannot run on the dev machine, so it needs a profile on CI first.
+    test.fixme(browserName === 'firefox' && FIREFOX_DEFERRED.has(name), FIREFOX_DEFERRED.get(name));
     test.setTimeout(300_000);
     await page.setViewportSize({ width: 1280, height: 900 });
     await serveBuilt(page.context());

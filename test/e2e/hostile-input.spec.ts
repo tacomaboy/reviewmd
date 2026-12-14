@@ -1075,8 +1075,10 @@ test('R115: after the one attach, a fragment link scrolls to its heading, the di
   const heading = page.locator('[data-role="doc-body"] h2');
   await expect(heading).not.toBeInViewport();
   await resetLongest();
-  // Firefox on CI missed this scroll in 4 of 5 attempts, with no cause found from the logs. Record what the click did, so
-  // a failure says whether the click reached the link and whether the page scrolled and then moved back.
+  // Firefox on CI missed this scroll: ProseMirror's mousedown put the caret in the link with Selection.modify, and Firefox
+  // scrolled that caret into view a frame later, after the click had scrolled (one scroll event, back at the link). The
+  // click now moves the caret to the heading too (editor.ts). Record what the click did, so a failure says whether the
+  // click reached the link and whether the page scrolled and then moved back.
   await page.evaluate(() => {
     const log: string[] = [];
     (window as unknown as { __r115: string[] }).__r115 = log;

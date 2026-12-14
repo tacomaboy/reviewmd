@@ -620,6 +620,59 @@ describe('final review: the source map', () => {
     for (let line = 1; line <= 30; line++) expect(splitsPair(content, lineToPos(map, doc, line)! - 1), `line ${line}`).toBe(false);
   });
 
+  // The previous estimate, which read the two characters with doc.textBetween (a walk from the paragraph's start), kept
+  // here as the reference for the child index that replaced it. Only for a document that is one paragraph from line 1.
+  function paragraphLinePosLinear({ map, doc }: ReturnType<typeof build>, line: number): number {
+    const block = map.blocks[0];
+    const node = doc.child(0);
+    if (line === block.startLine) return block.pmPos;
+    const offset = Math.round(node.content.size * ((line - block.startLine) / (block.endLine - block.startLine + 1)));
+    if (offset <= 0 || offset >= node.content.size) return block.pmPos + 1 + offset;
+    const leaf = (n: { type: { name: string } }) => (n.type.name === 'hardbreak' ? '\n' : '￼');
+    return block.pmPos + 1 + (splitsPair(node.textBetween(offset - 1, offset + 1, undefined, leaf), 1) ? offset + 1 : offset);
+  }
+
+  test('F-47, R153: every line of a one-paragraph document maps where the textBetween reading put it', () => {
+    const rocket = '\u{1F680}';
+    const mixed = [`*${rocket}*${rocket}`, `![i](x.png)${rocket}`, `<b>${rocket}</b>`, `\`${rocket}\`${rocket}`, `[${rocket}](https://e.x)`,
+      `${rocket}\\`, `a${rocket}  `, `**a${rocket}**${rocket}`, `a<br>${rocket}${rocket}`];
+    const texts = [
+      'a\n'.repeat(2_000),
+      Array.from({ length: 300 }, (_, i) => `${'a'.repeat(i % 3)}${rocket.repeat(1 + (i % 5))}`).join('\n'),
+      Array.from({ length: 300 }, (_, i) => `${'a'.repeat(i % 2)}${mixed[i % mixed.length]}`).join('\n') + '\n',
+    ];
+    for (const text of texts) {
+      const built = build(text);
+      expect(built.doc.childCount).toBe(1);
+      expect(built.doc.child(0).type.name).toBe('paragraph');
+      expect(built.map.blocks[0].startLine).toBe(1);
+      for (let line = 1; line <= built.map.blocks[0].endLine; line++) {
+        expect(lineToPos(built.map, built.doc, line), `${text.slice(0, 12)} line ${line}`).toBe(paragraphLinePosLinear(built, line));
+      }
+    }
+  });
+
+  // As in R137's quote search: linear work takes about 4x as long on four times the lines and quadratic work about 16x.
+  test('R153: mapping every line of one paragraph takes less than eight times as long on four times the lines', () => {
+    const inputs = [4_000, 16_000].map((lines) => build('a\n'.repeat(lines)));
+    const sample = ({ map, doc }: (typeof inputs)[number]) => {
+      const start = performance.now();
+      let passes = 0;
+      let elapsed: number;
+      do {
+        for (let line = 1; line <= map.info.lineCount; line++) lineToPos(map, doc, line);
+        passes++;
+        elapsed = performance.now() - start;
+      } while (elapsed < 40);
+      return elapsed / passes;
+    };
+    const timings = [Infinity, Infinity];
+    for (let trial = 0; trial < 5; trial++) inputs.forEach((input, i) => { timings[i] = Math.min(timings[i], sample(input)); });
+    const ratio = timings[1] / timings[0];
+    console.log(`R153 lineToPos linearity (4,000 / 16,000 soft line breaks): ${timings.map((n) => n.toFixed(3)).join(' / ')} ms (${ratio.toFixed(2)}x)`);
+    expect(ratio).toBeLessThan(8);
+  });
+
   test('F-48: a file starting with two byte-order marks maps every block to its own lines', () => {
     const { map, info, doc } = build('\uFEFF\uFEFFa\n\nb\n\n```\ncode\n```\n');
     expect(info.text.charCodeAt(0)).toBe(0xfeff);

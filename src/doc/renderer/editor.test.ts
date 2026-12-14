@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { NodeType } from '@milkdown/kit/prose/model';
+import { TextSelection } from '@milkdown/kit/prose/state';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { GuardedText } from '../parse-guard';
 import { guarded } from '../test-support/inprocess-worker';
@@ -168,6 +169,39 @@ ${deep}
     a.dispatchEvent(ev);
     expect(ev.defaultPrevented).toBe(true);
     expect(scroll).toHaveBeenCalledOnce();
+  });
+
+  // R115 (Firefox on CI): the mousedown leaves the caret in the link, and Firefox can scroll that caret into view at its
+  // next frame, after the click has scrolled to the heading, which took the page back to the link. The caret moves to the
+  // heading too, so a browser that brings the caret into view brings the heading.
+  test('following a fragment link moves the caret to its heading', async () => {
+    const { el, ed } = await open('[go](#second-part)\n\n# First\n\n# Second part\n');
+    const target = el.querySelectorAll('h1')[1] as HTMLElement;
+    const scroll = vi.fn();
+    target.scrollIntoView = scroll;
+    const a = el.querySelector('[data-fragment]') as HTMLElement;
+    document.getSelection()!.collapse(a.firstChild!, 1); // where the mousedown left it
+    a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(ed.view.state.selection.empty).toBe(true);
+    expect(ed.view.state.selection.$head.parent.textContent).toBe('Second part');
+    expect(target.contains(document.getSelection()!.focusNode)).toBe(true);
+  });
+
+  test('a selection the reader made in the link is kept when they follow it, and Enter on the link leaves the caret alone', async () => {
+    const { el, ed } = await open('[go there](#second-part)\n\n# First\n\n# Second part\n');
+    const target = el.querySelectorAll('h1')[1] as HTMLElement;
+    const scroll = vi.fn();
+    target.scrollIntoView = scroll;
+    const a = el.querySelector('[data-fragment]') as HTMLElement;
+    ed.view.dispatch(ed.view.state.tr.setSelection(TextSelection.create(ed.view.state.doc, 2, 5)));
+    a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(scroll).toHaveBeenCalledOnce();
+    expect([ed.view.state.selection.from, ed.view.state.selection.to]).toEqual([2, 5]);
+    ed.view.dispatch(ed.view.state.tr.setSelection(TextSelection.create(ed.view.state.doc, 3)));
+    a.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(ed.view.state.selection.from).toBe(3);
   });
 
   test('without an image source, images load nothing and the document never carries their address', async () => {

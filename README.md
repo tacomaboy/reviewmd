@@ -110,4 +110,5 @@ Some tests skip, or are marked "fixme", on purpose:
 - A few tests run in Chromium only because the browser makes no difference to what they check, and one run is enough: GitHub refusing a line comment, two owners' keys, and "Your own key" on the built app and vault.
 - "Your own key" sign-in is "fixme" on WebKit because of the Safari limit above.
 - In Firefox, opening a file of 20,000 paragraphs and 5,000 horizontal rules that carries 5,000 comments is "fixme": it took 2.7–3.5 seconds on CI, against the 1.5-second limit. It is left for the next milestone.
+- In Firefox, opening a file whose 16,666 short lines make up one paragraph, carrying 5,000 comments, is "fixme" too: it took 5.7–6.5 seconds on CI. It is left for the next milestone, with the case above.
 - "Sign in with GitHub" tests skip on WebKit: Safari will not send the secure sign-in cookie back over plain `http://localhost`, which is all the test setup uses. The hosted app is `https`, so this is only a testing gap.

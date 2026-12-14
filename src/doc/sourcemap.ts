@@ -218,10 +218,42 @@ function codeLineOffset(info: SourceInfo, block: BlockRange, node: PmNode): numb
   return span === lines ? 0 : -1;
 }
 
+const childStarts = new WeakMap<PmNode, number[]>();
+/** Where each child of a node starts, then its content size. Built once per node. */
+function childStartsOf(node: PmNode): number[] {
+  let starts = childStarts.get(node);
+  if (!starts) {
+    const made: number[] = [];
+    node.forEach((_child, offset) => { made.push(offset); });
+    made.push(node.content.size);
+    childStarts.set(node, made);
+    starts = made;
+  }
+  return starts;
+}
+
+/**
+ * What node.textBetween(from, to, undefined, leafText) reads, starting at the child that holds `from`. ProseMirror walks
+ * every child before `from`, so asking for each of thousands of lines in one paragraph was quadratic (R153: 5,000 threads
+ * across 16,666 soft line breaks spent 0.34 s here on the dev machine).
+ */
+function textNear(node: PmNode, from: number, to: number): string {
+  const starts = childStartsOf(node);
+  let text = '';
+  for (let i = firstAtLeast(starts, from + 1, (s) => s) - 1; i < node.childCount && starts[i] < to; i++) {
+    const child = node.child(i);
+    const at = starts[i];
+    if (child.isText) text += child.text!.slice(Math.max(from, at) - at, to - at);
+    else if (child.isLeaf) text += leafText(child);
+    else text += child.textBetween(Math.max(0, from - at - 1), Math.min(child.content.size, to - at - 1), undefined, leafText);
+  }
+  return text;
+}
+
 /** F-47: a text offset in a textblock, moved forward one when it falls between the two halves of a surrogate pair. */
 function snapToCodePoint(node: PmNode, offset: number): number {
   if (offset <= 0 || offset >= node.content.size) return offset;
-  return splitsPair(node.textBetween(offset - 1, offset + 1, undefined, leafText), 1) ? offset + 1 : offset;
+  return splitsPair(textNear(node, offset - 1, offset + 1), 1) ? offset + 1 : offset;
 }
 
 /**
