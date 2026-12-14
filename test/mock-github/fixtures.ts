@@ -76,6 +76,8 @@ export function fixtureImageBlobs(): Promise<ImageBlob[]> {
 export type FixtureComment = {
   id: string; author: { login: string; avatarUrl: string } | null; authorAssociation: string; body: string; bodyHTML: string;
   createdAt: string; updatedAt: string; state: 'PENDING' | 'SUBMITTED'; editor: { login: string } | null;
+  /** GitHub's number for the comment (a string, as GitHub sends a BigInt). */
+  fullDatabaseId: string;
 };
 export type FixtureThread = {
   id: string; path: string; subjectType: 'LINE' | 'FILE'; line: number | null; startLine: number | null; originalLine: number | null;
@@ -202,7 +204,7 @@ function comment(o: { author?: string | null; assoc?: string; body: string; stat
   return {
     id: `PRRC_${++commentSeq}`, author: o.author === null ? null : person(o.author ?? 'reviewer-a'), authorAssociation: o.assoc ?? 'COLLABORATOR',
     body: o.body, bodyHTML: `<p>${escapeHtml(o.body)}</p>`, createdAt: at, updatedAt: at, state: o.state ?? 'SUBMITTED',
-    editor: o.editor ? { login: o.editor } : null,
+    editor: o.editor ? { login: o.editor } : null, fullDatabaseId: String(4_900_000_000 + commentSeq),
   };
 }
 function thread(id: string, path: string, o: Partial<Omit<FixtureThread, 'id' | 'path' | 'comments'>> & { comments: FixtureComment[] }): FixtureThread {
@@ -469,6 +471,22 @@ function projectCopies(prs: FixturePr[]): FixturePr[] {
   }));
 }
 
+/** R293: one thread longer than a thread read holds (its first comment and its latest 100). */
+export const LONG_THREAD_PR = { owner: 'acme', repo: 'long-thread', number: 1 };
+export const LONG_THREAD = 'PRRT_long';
+export const LONG_THREAD_ROOT = 'Where should the guide start?';
+function longThread(): FixtureThread {
+  const at = (i: number) => `2026-12-01T11:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`;
+  return thread(LONG_THREAD, 'docs/guide.md', {
+    line: 3, originalLine: 3, comments: [
+      comment({ body: LONG_THREAD_ROOT, at: at(0) }),
+      ...Array.from({ length: 129 }, (_, i) => comment({
+        author: i % 2 ? 'reviewer-a' : 'writer-a', assoc: i % 2 ? 'COLLABORATOR' : 'AUTHOR', body: `Reply ${i + 1}`, at: at(i + 1),
+      })),
+    ],
+  });
+}
+
 /** The PR every spec opens, and the other PRs the states specs open. A fresh deep copy each call. */
 export function fixturePrs(): FixturePr[] {
   return structuredClone([
@@ -500,6 +518,7 @@ export function fixturePrs(): FixturePr[] {
     }),
     // Private, and the app is not installed on its owner.
     base({ owner: 'secret', repo: 'private-docs', number: 1, title: 'A private change', files: [guideFile()] }),
+    base({ ...LONG_THREAD_PR, title: 'A long discussion', files: [guideFile()], threads: [longThread()] }),
   ]);
 }
 

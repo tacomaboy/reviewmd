@@ -523,7 +523,7 @@ describe('ownership (Own) checks', () => {
     const thread = (id: string, comments: { id: string; state: string }[]) => ({
       id, path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
       viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
-      comments: { nodes: comments.map((c) => ({ id: c.id, author: { login: 'a', avatarUrl: 'u' }, authorAssociation: 'MEMBER', body: 'b', bodyHTML: '<p>b</p>', createdAt: 't', updatedAt: 't', state: c.state, editor: null })) },
+      comments: { totalCount: comments.length, nodes: comments.map((c) => ({ id: c.id, author: { login: 'a', avatarUrl: 'u' }, authorAssociation: 'MEMBER', body: 'b', bodyHTML: '<p>b</p>', createdAt: 't', updatedAt: 't', state: c.state, editor: null })) },
     });
     const { x, calls } = executor({
       RMD_listThreads: () => gql({ repository: { pullRequest: { reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [thread('PRRT_1', [{ id: 'PRRC_pending', state: 'PENDING' }, { id: 'PRRC_other', state: 'SUBMITTED' }])] } } } }),
@@ -574,7 +574,7 @@ describe('ownership (Own) checks', () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => { release = r; });
     const threadA = { id: 'PRRT_of_A', path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, isResolved: false, isOutdated: false,
-      viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true, comments: { nodes: [] } };
+      viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true, comments: { totalCount: 0, nodes: [] } };
     const { x, calls } = executor({
       RMD_listThreads: () => gate.then(() => gql({ repository: { pullRequest: { reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [threadA] } } } })) as unknown as Response,
       RMD_getViewer: () => gql({ viewer: { login: 'me', databaseId: 1, avatarUrl: 'u' } }),
@@ -1115,7 +1115,7 @@ describe('prepare and decode are the pure halves', () => {
     const thread = {
       id: 'PRRT_1', path: 'a.md', subjectType: 'LINE', line: 4, startLine: null, originalLine: 4, isResolved: false, isOutdated: false,
       viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true,
-      comments: { nodes: [{ id: 'PRRC_1', author: { login: 'bob', avatarUrl: 'u' }, authorAssociation: 'MEMBER', body: 'hi', bodyHTML: '<p>hi</p>', createdAt: 't0', updatedAt: 't1', state: 'SUBMITTED', editor: { login: 'ed' } }] },
+      comments: { totalCount: 1, nodes: [{ id: 'PRRC_1', author: { login: 'bob', avatarUrl: 'u' }, authorAssociation: 'MEMBER', body: 'hi', bodyHTML: '<p>hi</p>', createdAt: 't0', updatedAt: 't1', state: 'SUBMITTED', editor: { login: 'ed' } }] },
     };
     const fixtures: Partial<Record<OpName, { vars: unknown; res: () => Response }>> = {
       getFileText: { vars: { ref: HEAD, path: 'a.md' }, res: () => json({ type: 'file', encoding: 'base64', content: btoa('hello'), sha: 'S', size: 5 }) },
@@ -1160,7 +1160,7 @@ describe('prepare and decode are the pure halves', () => {
     const thread = {
       id: 'PRRT_1', path: 'a.md', subjectType: 'LINE', line: 4, startLine: 2, originalLine: 4,
       isResolved: false, isOutdated: false, viewerCanResolve: true, viewerCanUnresolve: false,
-      viewerCanReply: true, comments: { nodes: [] },
+      viewerCanReply: true, comments: { totalCount: 0, nodes: [] },
     };
     const reviewThreads = {
       pageInfo: { endCursor: null, hasNextPage: false },

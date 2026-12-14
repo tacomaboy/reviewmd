@@ -2,6 +2,9 @@ import type { Comment, Thread } from '../../shared/gateway/types';
 import { parseReviewMdMeta, type AnchorQuote, type ProposalMeta } from '../../shared/metadata';
 
 export type ReviewComment = Comment & { bodyOmitted?: true };
+
+/** R293: every comment of a thread, the replies its read skipped (Thread.skippedReplies) included. */
+export const commentTotal = (thread: Pick<Thread, 'comments' | 'skippedReplies'>): number => thread.comments.length + (thread.skippedReplies ?? 0);
 export type ReviewThread = Omit<Thread, 'comments'> & {
   comments: ReviewComment[];
   omittedBodyMeta?: ReturnType<typeof parseReviewMdMeta>;

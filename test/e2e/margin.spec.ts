@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import { expect, test } from '@playwright/test';
-import { fixturePrs } from '../mock-github/fixtures.ts';
+import { fixturePrs, LONG_THREAD, LONG_THREAD_ROOT } from '../mock-github/fixtures.ts';
 import { budget, TIMING_TRACE } from './budget';
 import { serveBuilt, serveFileText, signIn, watch } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
@@ -71,7 +71,7 @@ test('2,000 threads on one line stay under the 1,500 ms main-thread bar in the b
     const end = start + 50;
     const nodes = Array.from({ length: 50 }, (_, index) => ({
       ...base, id: `PRRT_bulk_${start + index}`,
-      comments: { nodes: Array.from({ length: 4 }, (_, i) => ({
+      comments: { totalCount: 4, nodes: Array.from({ length: 4 }, (_, i) => ({
         ...base.comments[0], id: `PRRC_bulk_${start + index}_${i}`, body: 'A review comment.', bodyHTML: '<p>A review comment.</p>',
       })) },
     }));
@@ -132,7 +132,7 @@ test('F-9: nothing in a comment paints or takes clicks outside its card, however
   const base = pr.threads.find((t) => t.id === 'PRRT_line')!;
   const threads = [LAYOUT_BODIES.slice(0, 3), LAYOUT_BODIES.slice(3)].map((bodies, t) => ({
     ...base, id: `PRRT_layout_${t}`,
-    comments: { nodes: bodies.map((bodyHTML, i) => ({ ...base.comments[0], id: `PRRC_layout_${t}_${i}`, body: 'A comment.', bodyHTML })) },
+    comments: { totalCount: bodies.length, nodes: bodies.map((bodyHTML, i) => ({ ...base.comments[0], id: `PRRC_layout_${t}_${i}`, body: 'A comment.', bodyHTML })) },
   }));
   await page.context().route(`${E2E_APP_ORIGIN}/api/gh/op`, async (route) => {
     const request = route.request().postDataJSON() as { op: string } | null;
@@ -189,6 +189,29 @@ test('F-9: nothing in a comment paints or takes clicks outside its card, however
     expect(hits, id).toEqual([]);
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+  expect(seen.enforced).toEqual([]);
+  expect(seen.console).toEqual([]);
+});
+
+test('R293: a thread longer than one read shows its first comment and its latest 100, and says how many replies are only on GitHub', async ({ page }) => {
+  await serveBuilt(page.context());
+  const seen = await watch(page);
+  await signIn(page);
+  await page.goto('/#/acme/long-thread/pull/1');
+  await expect(page.locator('.file-list li', { hasText: 'docs/guide.md' })).toContainText('130 comments');
+  await page.goto('/#/acme/long-thread/pull/1?file=docs%2Fguide.md');
+  const card = page.locator(`[data-review-card="${LONG_THREAD}"]`);
+  await expect(card).toContainText(LONG_THREAD_ROOT);
+  const note = card.locator('.rmd-thread-skipped');
+  await expect(note).toHaveText("29 older replies aren't shown here. Open on GitHub");
+  await expect(note.getByRole('link', { name: 'Open on GitHub' })).toHaveAttribute('href', /^https:\/\/github\.com\/acme\/long-thread\/pull\/1#discussion_r[1-9]\d*$/);
+  await expect(card).toContainText('Reply 129');
+  await card.getByRole('button', { name: 'Show 97 earlier replies' }).click();
+  const bodies = card.locator('.rmd-comment-body');
+  await expect(bodies).toHaveCount(101);
+  await expect(bodies.nth(0)).toHaveText(LONG_THREAD_ROOT);
+  await expect(bodies.nth(1)).toHaveText('Reply 30');
+  await expect(bodies.nth(100)).toHaveText('Reply 129');
   expect(seen.enforced).toEqual([]);
   expect(seen.console).toEqual([]);
 });

@@ -259,6 +259,12 @@ function overTagCap(html: string): boolean {
   return false;
 }
 
+/** A comment on GitHub: its place on the pull request page (which shows it even where the files page hides it, as
+ * when it is outdated), or the pull request's files page when GitHub's number for it was not read. */
+function onGitHub(prUrl: string, comment: ReviewComment | undefined): string {
+  return comment?.fullDatabaseId ? `${prUrl}#discussion_r${comment.fullDatabaseId}` : `${prUrl}/files`;
+}
+
 function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; first?: boolean }) {
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -283,7 +289,7 @@ function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prU
   return <>
     {!first && <div className="rmd-comment-author"><Author comment={comment} /></div>}
     {comment.bodyOmitted ? <div className="rmd-comment-body" key="omitted">
-      This comment is too long for Review-MD to show. <a href={`${prUrl}/files`} target="_blank" rel={EXTERNAL_REL}>Open on GitHub</a>
+      This comment is too long for Review-MD to show. <a href={onGitHub(prUrl, comment)} target="_blank" rel={EXTERNAL_REL}>Open on GitHub</a>
     </div> : <div className="rmd-comment-body" key="body" ref={body}>{first ? 'Loading comment…' : null}</div>}
   </>;
 }
@@ -302,7 +308,7 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
   onKeepEdit: (threadId: string, text: string) => void;
   onDismissEdit: (threadId: string, editId: number) => void;
 }) {
-  const { id, comments, isResolved } = placement.thread;
+  const { id, comments, isResolved, skippedReplies = 0 } = placement.thread;
   const first = comments[0];
   const earlier = Math.max(0, comments.length - 4);
   const [ready, setReady] = useState(false);
@@ -347,6 +353,9 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
           <Body comment={first} prUrl={prUrl} schedule={schedule} first />
           {draft(first)}
         </Fragment>
+        {skippedReplies > 0 && <p className="rmd-thread-skipped">
+          {skippedReplies} older {skippedReplies === 1 ? "reply isn't" : "replies aren't"} shown here. <a href={onGitHub(prUrl, first)} target="_blank" rel={EXTERNAL_REL}>Open on GitHub</a>
+        </p>}
         {earlier > 0 && <button type="button" className="rmd-thread-earlier" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? 'Hide earlier replies' : `Show ${earlier} earlier ${earlier === 1 ? 'reply' : 'replies'}`}
         </button>}

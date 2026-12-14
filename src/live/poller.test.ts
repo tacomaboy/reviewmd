@@ -520,4 +520,14 @@ describe('threadDigest', () => {
       { id: 'b', isResolved: false, commentCount: 0, lastUpdated: '' },
     ]);
   });
+
+  test('R293: replies the read skipped count, so a long thread matches GitHub\'s total and is not read again on every poll', () => {
+    const comment = (updatedAt: string): Thread['comments'][number] => ({
+      id: updatedAt, author: null, association: 'NONE', body: '', bodyHtml: '', createdAt: '', updatedAt, state: 'SUBMITTED', editor: null,
+    });
+    const long = { id: 'a', isResolved: false, comments: Array.from({ length: 101 }, (_, i) => comment(`T${i}`)), skippedReplies: 29 };
+    const base = threadDigest([long]);
+    expect(base).toEqual([{ id: 'a', isResolved: false, commentCount: 130, lastUpdated: 'T100' }]);
+    expect(digestChange({ updatedAt: null, threads: base }, next([dt('a', { commentCount: 130, lastUpdated: 'T100' })]), HEAD).threads).toBe(false);
+  });
 });

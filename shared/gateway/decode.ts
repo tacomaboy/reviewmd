@@ -186,6 +186,7 @@ const FILE_STATUS = new Set(['added', 'modified', 'removed', 'renamed', 'copied'
 function decodeComment(x: unknown): Comment {
   const c = rec(x);
   const a = c['author'];
+  const dbId = c['fullDatabaseId'];
   return {
     id: str(c['id']),
     author: isRec(a) ? { login: str(a['login']), avatarUrl: str(a['avatarUrl']) } : null,
@@ -193,12 +194,20 @@ function decodeComment(x: unknown): Comment {
     body: str(c['body']), bodyHtml: str(c['bodyHTML']), createdAt: str(c['createdAt']), updatedAt: str(c['updatedAt']),
     state: c['state'] === 'PENDING' ? 'PENDING' : 'SUBMITTED',
     editor: login(c['editor']),
+    // Only GitHub's digits: the client puts it after its own pull request address (#discussion_r…).
+    ...(typeof dbId === 'string' && /^[1-9]\d{0,19}$/.test(dbId) ? { fullDatabaseId: dbId } : {}),
   };
 }
 
 function decodeThread(x: unknown): Thread {
   const t = rec(x);
   const startDiffSide = t['startDiffSide'];
+  // R293: the first comment and the latest 100, so a new reply is never the one left out. In a thread of up to 100 the
+  // latest hold the first too. GitHub's total says how many replies between them this read skipped.
+  const latest = nodes(t['comments']).map(decodeComment);
+  const first = nodes(t['firstComment']).map(decodeComment)[0];
+  const comments = first === undefined || latest.some((c) => c.id === first.id) ? latest : [first, ...latest];
+  const skipped = num(field(t['comments'], 'totalCount')) - comments.length;
   return {
     id: str(t['id']), path: str(t['path']), subjectType: t['subjectType'] === 'FILE' ? 'FILE' : 'LINE',
     line: numOrNull(t['line']), startLine: numOrNull(t['startLine']), originalLine: numOrNull(t['originalLine']),
@@ -207,7 +216,8 @@ function decodeThread(x: unknown): Thread {
     isResolved: bool(t['isResolved']), isOutdated: bool(t['isOutdated']),
     viewerCanResolve: bool(t['viewerCanResolve']), viewerCanUnresolve: bool(t['viewerCanUnresolve']),
     viewerCanReply: bool(t['viewerCanReply']),
-    comments: nodes(t['comments']).map(decodeComment),
+    comments,
+    ...(skipped > 0 ? { skippedReplies: skipped } : {}),
   };
 }
 

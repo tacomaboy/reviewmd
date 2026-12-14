@@ -4,7 +4,7 @@ import { getPrefs, setPrefs, type UserKey } from '../storage/prefs';
 import { makeEarmark, threadLines } from './earmarks';
 import { layoutCards, orderByPosition } from './layout';
 import { ThreadCard, UnsavedEditField, type CardBodies, type CommentActions, type UnsavedEdit } from './ThreadCard';
-import type { Placement } from './threads';
+import { commentTotal, type Placement } from './threads';
 
 export function useShowResolved(userKey?: UserKey | null) {
   const [prefs, set] = useState(() => ({ userKey, value: userKey ? getPrefs(userKey).showResolved : false }));
@@ -305,8 +305,8 @@ export function Margin({ placements, prUrl, showResolved, onShowResolved, active
     return () => document.removeEventListener('keydown', onKey);
   }, [ordered, move]);
 
-  const fileCount = ordered.file.reduce((count, p) => count + p.thread.comments.length, 0);
-  const outdatedCount = ordered.outdated.reduce((count, p) => count + p.thread.comments.length, 0);
+  const fileCount = ordered.file.reduce((count, p) => count + commentTotal(p.thread), 0);
+  const outdatedCount = ordered.outdated.reduce((count, p) => count + commentTotal(p.thread), 0);
   const withMargin = placements === null || placements.length > 0 || ordered.missing.size > 0;
   const renderCard = (p: Placement, lineLabel?: string) => <ThreadCard key={p.thread.id} placement={p} prUrl={prUrl} active={p.thread.id === active}
     lineLabel={lineLabel} bodies={bodyQueue.bodies} onSelect={selectCard} actions={actions} onDraftDeleted={rememberCardFocus}

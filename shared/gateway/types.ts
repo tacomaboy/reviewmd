@@ -63,6 +63,8 @@ export type Comment = {
   id: string; author: { login: string; avatarUrl: string } | null; association: string;
   body: string; bodyHtml: string; createdAt: string; updatedAt: string; state: 'PENDING' | 'SUBMITTED';
   editor: string | null;
+  /** GitHub's number for the comment, digits only: the pull request page's #discussion_r anchor for it. Absent when not read. */
+  fullDatabaseId?: string;
 };
 
 export type Thread = {
@@ -70,6 +72,11 @@ export type Thread = {
   diffSide: 'LEFT' | 'RIGHT'; startDiffSide: 'LEFT' | 'RIGHT' | null;
   startLine: number | null; originalLine: number | null; isResolved: boolean; isOutdated: boolean;
   viewerCanResolve: boolean; viewerCanUnresolve: boolean; viewerCanReply: boolean; comments: Comment[];
+  /**
+   * R293: a thread is read as its first comment and its latest 100. Past that, the replies between them that this read
+   * did not fetch (GitHub's total less the comments read); absent when every comment was read.
+   */
+  skippedReplies?: number;
 };
 
 export type PollDigest = {

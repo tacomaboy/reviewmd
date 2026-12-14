@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { Gateway, GatewayError, OpResult, PrFile, PrRef, PullRequestInfo, WriteAccess } from '../../shared/gateway/types';
 import { parseReviewMdMeta } from '../../shared/metadata';
 import { digestChange, POLL_INTERVAL_MS, startSharedPoller, threadDigest, type DigestBase } from '../live/poller';
-import type { ReviewComment, ReviewThread } from '../review/threads';
+import { commentTotal, type ReviewComment, type ReviewThread } from '../review/threads';
 
 /** The catalog allows page 1 to 30 of the file list. */
 export const MAX_FILE_PAGES = 30;
@@ -93,7 +93,7 @@ function keepPositions(previous: ReviewThread[] | null, fresh: ReviewThread[]): 
 
 function countComments(threads: ReviewThread[]): Record<string, number> {
   const counts = Object.create(null) as Record<string, number>;
-  for (const t of threads) counts[t.path] = (counts[t.path] ?? 0) + t.comments.length;
+  for (const t of threads) counts[t.path] = (counts[t.path] ?? 0) + commentTotal(t);
   return counts;
 }
 

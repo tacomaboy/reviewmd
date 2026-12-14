@@ -92,6 +92,16 @@ describe('loadPullRequest', () => {
     expect(r.data.incomplete).toBe(false);
   });
 
+  test('R293: replies a thread read skipped still count for its path', async () => {
+    const { gw } = gateway({
+      ...base,
+      listThreads: () => ok<'listThreads'>({ threads: [{ ...thread('t1', 'docs/a.md', 101), skippedReplies: 29 }, thread('t2', 'docs/a.md', 2)], endCursor: null, hasNextPage: false }),
+    });
+    const r = await loadPullRequest(gw, PR);
+    if (r.status !== 'ready') throw new Error(r.status);
+    expect(r.data.counts).toEqual({ 'docs/a.md': 132 });
+  });
+
   test('caps the combined body text across thread pages and retains counts, metadata and placement', async () => {
     const path = 'docs/a.md';
     const kept = thread('kept', path, 50);

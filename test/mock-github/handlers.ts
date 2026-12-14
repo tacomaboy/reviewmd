@@ -138,7 +138,10 @@ export function createMockGitHub(options: MockGitHubOptions = {}): MockGitHub {
 
   // ---------- GraphQL ----------
 
-  const threadNode = (t: FixtureThread) => ({ ...t, comments: { nodes: t.comments } });
+  // R293: as GitHub answers RMD_listThreads: the first comment, the latest 100, and the total.
+  const threadNode = (t: FixtureThread) => ({
+    ...t, firstComment: { nodes: t.comments.slice(0, 1) }, comments: { totalCount: t.comments.length, nodes: t.comments.slice(-100) },
+  });
   const allThreads = () => prs.flatMap((p) => p.threads.map((t) => ({ p, t })));
   const allComments = () => allThreads().flatMap(({ p, t }) => t.comments.map((c) => ({ p, t, c })));
 
@@ -214,7 +217,7 @@ export function createMockGitHub(options: MockGitHubOptions = {}): MockGitHub {
         const at = new Date().toISOString();
         const body = String(v['body']);
         const c: FixtureComment = {
-          id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
+          id: nextId('PRRC'), fullDatabaseId: String(5_000_000_000 + seq), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
           bodyHTML: `<p>${escapeHtml(body)}</p>`, createdAt: at, updatedAt: at, state: 'PENDING', editor: null,
         };
         const t: FixtureThread = {
@@ -233,7 +236,7 @@ export function createMockGitHub(options: MockGitHubOptions = {}): MockGitHub {
         const at = new Date().toISOString();
         const body = String(v['body']);
         const c: FixtureComment = {
-          id: nextId('PRRC'), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
+          id: nextId('PRRC'), fullDatabaseId: String(5_000_000_000 + seq), author: { login: MOCK_VIEWER.login, avatarUrl: MOCK_VIEWER.avatarUrl }, authorAssociation: 'COLLABORATOR', body,
           bodyHTML: `<p>${escapeHtml(body)}</p>`, createdAt: at, updatedAt: at, state: hit.p.pendingReview ? 'PENDING' : 'SUBMITTED', editor: null,
         };
         hit.t.comments.push(c);

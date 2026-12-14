@@ -44,9 +44,16 @@ export const RMD_listThreads = `query RmdListThreads($owner: String!, $repo: Str
         nodes {
           id path subjectType line startLine originalLine diffSide startDiffSide
           isResolved isOutdated viewerCanResolve viewerCanUnresolve viewerCanReply
-          comments(first: 100) {
+          firstComment: comments(first: 1) {
             nodes {
-              id author { login avatarUrl } authorAssociation body bodyHTML
+              id fullDatabaseId author { login avatarUrl } authorAssociation body bodyHTML
+              createdAt updatedAt state editor { login }
+            }
+          }
+          comments(last: 100) {
+            totalCount
+            nodes {
+              id fullDatabaseId author { login avatarUrl } authorAssociation body bodyHTML
               createdAt updatedAt state editor { login }
             }
           }

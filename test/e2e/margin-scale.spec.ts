@@ -36,7 +36,7 @@ async function serveThreads(page: Page, lineOf: (index: number) => number): Prom
       const i = start + index;
       const line = lineOf(i);
       return { ...base, id: `PRRT_scale_${i}`, line, originalLine: line, startLine: null, originalStartLine: null,
-        comments: { nodes: [{ ...base.comments[0], id: `PRRC_scale_${i}`, body: `Comment ${i}.`, bodyHTML: `<p>Comment ${i}.</p>` }] },
+        comments: { totalCount: 1, nodes: [{ ...base.comments[0], id: `PRRC_scale_${i}`, body: `Comment ${i}.`, bodyHTML: `<p>Comment ${i}.</p>` }] },
       };
     });
     const reviewThreads = { nodes, pageInfo: { endCursor: end < THREADS ? String(end) : null, hasNextPage: end < THREADS } };

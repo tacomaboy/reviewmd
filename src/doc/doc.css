@@ -19,7 +19,7 @@ main:has(.rmd-with-margin) { max-width: 72rem; }
 .rmd-thread { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem; }
 .rmd-thread:has([aria-current='true']) { border-color: var(--notice-border); }
 .rmd-thread-header { display: block; width: 100%; text-align: start; padding: 0; border: 0; background: transparent; }
-.rmd-thread-state, .rmd-comment-author, .rmd-thread time { color: var(--muted); }
+.rmd-thread-state, .rmd-comment-author, .rmd-thread time, .rmd-thread-skipped { color: var(--muted); }
 .rmd-thread-state { margin-inline-start: 0.4em; }
 .rmd-thread-reply { border-top: 1px solid var(--border); margin-top: 0.4rem; padding-top: 0.4rem; }
 .rmd-thread-earlier { margin-block: 0.25rem; font-size: inherit; }

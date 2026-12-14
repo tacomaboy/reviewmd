@@ -7,7 +7,7 @@ import { WriteLimiter } from '../../shared/gateway/limiter.ts';
 import * as Q from '../../shared/gateway/queries.ts';
 import type { OpName, OpRequest, PrRef } from '../../shared/gateway/types.ts';
 import { MOCK_APP } from './app.ts';
-import { BASE_OID, COMMENT_PR, COMMENT_THREAD, FIXTURE_COUNTS, fixturePrs, forProject, HEAD_OID, LIVE_FILE, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, PROJECT_COPIES, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD, threadForProject } from './fixtures.ts';
+import { BASE_OID, COMMENT_PR, COMMENT_THREAD, FIXTURE_COUNTS, fixturePrs, forProject, HEAD_OID, LIVE_FILE, LONG_THREAD, LONG_THREAD_PR, LONG_THREAD_ROOT, LIVE_PR, LIVE_THREAD, M1_PR, M1_PROJECT_NUMBERS, M1_SPEC, M1_THREAD, MAIN_PR, m1Number, m1ThreadId, PROJECT_COPIES, SUBMIT_APP_PR, SUBMIT_AUTHOR_PR, SUBMIT_FILE, SUBMIT_PR, SUBMIT_THREAD, threadForProject } from './fixtures.ts';
 import { commentableHunk, createMockGitHub, type MockGitHubOptions } from './handlers.ts';
 
 const API = 'https://api.github.com';
@@ -151,6 +151,21 @@ describe('mock GitHub: answers what the catalog sends', () => {
     expect(spec.data.text).toMatch(/<div[^>]*>/);
     expect(spec.data.text.split('\n').some((l) => l.length > 400)).toBe(true);
     expect(await call('getFileText', { ref: HEAD_OID, path: 'docs/missing.md' })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+  });
+
+  test('R293: a thread past one read gives its first comment and its latest 100, and counts the replies between', async () => {
+    expect(Q.RMD_listThreads).toMatch(/firstComment: comments\(first: 1\)/);
+    expect(Q.RMD_listThreads).toMatch(/comments\(last: 100\) \{\s*totalCount/);
+    const { call } = setup();
+    const r = await call('listThreads', { after: null }, LONG_THREAD_PR);
+    if (!r.ok) throw new Error('threads');
+    const long = r.data.threads.find((x) => x.id === LONG_THREAD)!;
+    expect(long.comments.map((c) => c.body)).toEqual([LONG_THREAD_ROOT, ...Array.from({ length: 100 }, (_, i) => `Reply ${i + 30}`)]);
+    expect(long.skippedReplies).toBe(29);
+    expect(long.comments[0]!.fullDatabaseId).toMatch(/^[1-9]\d*$/);
+    const main = await call('listThreads', { after: null });
+    if (!main.ok) throw new Error('main threads');
+    for (const t of main.data.threads) expect(t, t.id).not.toHaveProperty('skippedReplies');
   });
 
   test('threads cover every placement kind, and comment counts per path are known', async () => {

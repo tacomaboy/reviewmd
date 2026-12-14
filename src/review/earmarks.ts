@@ -7,7 +7,7 @@ import { sourcePosition } from '../doc/source-state';
 import { lineAnchorPos, lineToPos, locateQuoteMatch, posToLine, type QuoteBudget, type SourceMap } from '../doc/sourcemap';
 import type { AnchorQuote } from '../../shared/metadata';
 import { orderByPosition } from './layout';
-import type { Placement } from './threads';
+import { commentTotal, type Placement } from './threads';
 
 type EarmarkKind = 'filled' | 'outlined' | 'grey' | 'file';
 type Mark = { kind: EarmarkKind; count: number; thread: string };
@@ -38,7 +38,7 @@ export function threadLines(p: Placement): { start: number; end: number } | null
 
 function addMark(marks: Map<number, PositionedMark>, pos: number, p: Placement): void {
   const kind = p.thread.comments[0]?.state === 'PENDING' ? 'outlined' : 'filled';
-  const count = p.thread.comments.length;
+  const count = commentTotal(p.thread);
   const mark = marks.get(pos);
   if (mark) {
     mark.count += count;

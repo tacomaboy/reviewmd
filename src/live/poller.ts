@@ -1,6 +1,7 @@
 // Live updates (spec 7.15, R202-R206). One tab per key asks GitHub for the PR's digest about every 30 seconds and shares
 // it with the other tabs; each tab works out for itself what changed against what it has on screen.
 import type { OpResult, PollDigest, Thread } from '../../shared/gateway/types';
+import { commentTotal } from '../review/threads';
 
 export const POLL_INTERVAL_MS = 30_000;
 export const IDLE_MS = 600_000;
@@ -338,11 +339,11 @@ export function startSharedPoller(o: SharedPollerOptions): () => void {
 }
 
 /** R203. The page's baseline from the threads it loaded. O(threads), once per load. */
-export function threadDigest(threads: readonly Pick<Thread, 'id' | 'isResolved' | 'comments'>[]): DigestThread[] {
+export function threadDigest(threads: readonly Pick<Thread, 'id' | 'isResolved' | 'comments' | 'skippedReplies'>[]): DigestThread[] {
   return threads.map((t) => ({
     id: t.id,
     isResolved: t.isResolved,
-    commentCount: t.comments.length,
+    commentCount: commentTotal(t),
     lastUpdated: t.comments.at(-1)?.updatedAt ?? '',
   }));
 }

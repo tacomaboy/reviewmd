@@ -165,20 +165,20 @@ test('comment bodies carry their render outcome once drawn', () => {
   expect(bodies.map((body) => body.getAttribute('data-body'))).toEqual(['html', 'plain']);
 });
 
-test('omitted comment bodies show the GitHub files link and preserve author details', () => {
+test('omitted comment bodies link to the comment on GitHub (or the files page without its number) and preserve author details', () => {
   const omitted = { body: '', bodyHtml: '', bodyOmitted: true } as const;
-  const p = placement('first', [comment(0, omitted), comment(1, omitted)]);
+  const p = placement('first', [comment(0, omitted), comment(1, omitted), comment(2, { ...omitted, fullDatabaseId: '4906477733' })]);
   act(() => root.render(<Review placements={[p]}>Document</Review>));
   act(() => intersect(host.querySelector('[data-review-card]')!, true));
   flush();
   const bodies = host.querySelectorAll('.rmd-comment-body');
-  expect(bodies).toHaveLength(2);
+  expect(bodies).toHaveLength(3);
   for (const body of bodies) {
     expect(body.textContent).toContain('This comment is too long for Review-MD to show.');
-    const link = body.querySelector('a');
-    expect(link?.textContent).toBe('Open on GitHub');
-    expect(link?.href).toBe(`${prUrl}/files`);
+    expect(body.querySelector('a')?.textContent).toBe('Open on GitHub');
   }
+  expect([...bodies].map((body) => body.querySelector('a')?.href))
+    .toEqual([`${prUrl}/files`, `${prUrl}/files`, `${prUrl}#discussion_r4906477733`]);
   expect(host.querySelector('.rmd-comment-author')?.textContent).toContain('reviewer');
   expect(sanitizeHtml).not.toHaveBeenCalled();
 });
@@ -279,6 +279,36 @@ test('file comments have an earmark above the document and outdated cards come f
   expect(margin.querySelector('[aria-label="Outdated comment"]')).not.toBeNull();
   expect([...margin.querySelectorAll<HTMLElement>('[data-review-card]')].map((card) => card.dataset.reviewCard))
     .toEqual(['outdated', 'file', 'line']);
+});
+
+test('R293: a thread with replies the read skipped says how many, where they belong, and links to them on GitHub', () => {
+  const long = placement('long', Array.from({ length: 6 }, (_, i) => comment(i, i === 0 ? { fullDatabaseId: '4906477733' } : {})));
+  const one = placement('one', [comment(10), comment(11)]);
+  act(() => root.render(<Review placements={[{ ...long, thread: { ...long.thread, skippedReplies: 29 } }, { ...one, thread: { ...one.thread, skippedReplies: 1 } }]}>Document</Review>));
+  const cards = host.querySelectorAll('[data-review-card]');
+  act(() => { intersect(cards[0], true); intersect(cards[1], true); });
+  flush();
+  const note = cards[0].querySelector('.rmd-thread-skipped');
+  expect(note?.textContent).toBe("29 older replies aren't shown here. Open on GitHub");
+  // the thread itself on GitHub, which shows it even when GitHub hides it from the files page (outdated)
+  expect(note?.querySelector('a')?.getAttribute('href')).toBe(`${prUrl}#discussion_r4906477733`);
+  expect(note?.querySelector('a')?.getAttribute('target')).toBe('_blank');
+  // between the first comment and the replies that were read
+  expect(cards[0].textContent).toMatch(/Reply 0.*29 older replies.*Show 2 earlier replies.*Reply 3/);
+  expect(cards[1].querySelector('.rmd-thread-skipped')?.textContent).toBe("1 older reply isn't shown here. Open on GitHub");
+  // without GitHub's number for the first comment, the pull request's files page
+  expect(cards[1].querySelector('.rmd-thread-skipped a')?.getAttribute('href')).toBe(`${prUrl}/files`);
+  act(() => root.render(<Review placements={[long]}>Document</Review>));
+  flush();
+  expect(host.querySelector('.rmd-thread-skipped')).toBeNull();
+});
+
+test('R293: the file and outdated earmarks count the replies a read skipped', () => {
+  const file: Placement = { kind: 'file', thread: { ...placement('file', [comment(1), comment(2)]).thread, skippedReplies: 5 } };
+  const outdated: Placement = { kind: 'outdated', thread: { ...placement('outdated', [comment(3)]).thread, skippedReplies: 2 } };
+  act(() => root.render(<Review placements={[file, outdated]}><p>Document</p></Review>));
+  expect(host.querySelector('[aria-label="7 comments on this file"]')).not.toBeNull();
+  expect(host.querySelector<HTMLElement>('.rmd-margin h3 .rmd-earmark')?.dataset.count).toBe('3');
 });
 
 test('line comments written on a newer version are grouped, after Outdated, until the latest version is shown (F-16)', () => {

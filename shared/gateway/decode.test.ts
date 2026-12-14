@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 import { decodeResponse } from './decode';
 import { gwError } from './errors';
 
@@ -39,4 +39,68 @@ test('compareHeads flags a file list that reaches GitHub’s 300-file limit', ()
 test('compareHeads returns generic errors for a bad response or an upstream failure', () => {
   expect(decodeCompare({ status: 'unknown', total_commits: 0, commits: [], files: [] })).toEqual({ ok: false, error: gwError('upstream') });
   expect(decodeCompare({ message: 'private details' }, 404)).toEqual({ ok: false, error: gwError('not_found') });
+});
+
+// R293: a thread is read as its first comment and its latest 100, so a new reply is never the one left out; GitHub's
+// total says how many replies between them the read skipped.
+describe('listThreads reads the first comment and the latest 100 of each thread (R293)', () => {
+  const c = (i: number) => ({
+    id: `PRRC_${i}`, author: { login: 'a', avatarUrl: '' }, authorAssociation: 'MEMBER', body: `b${i}`, bodyHTML: `<p>b${i}</p>`,
+    createdAt: 't', updatedAt: 't', state: 'SUBMITTED', editor: null, fullDatabaseId: String(4_900_000_000 + i),
+  });
+  const threadOf = (total: number) => ({
+    id: 'PRRT_1', path: 'a.md', subjectType: 'LINE', line: 1, startLine: null, originalLine: 1, diffSide: 'RIGHT', startDiffSide: null,
+    isResolved: false, isOutdated: false, viewerCanResolve: true, viewerCanUnresolve: true, viewerCanReply: true,
+    firstComment: { nodes: total > 0 ? [c(0)] : [] },
+    comments: { totalCount: total, nodes: Array.from({ length: Math.min(total, 100) }, (_, i) => c(total - Math.min(total, 100) + i)) },
+  });
+  const read = (total: number) => {
+    const body = { data: { repository: { pullRequest: { headRefOid: 'h', reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [threadOf(total)] } } } } };
+    const r = decodeResponse('listThreads', { status: 200, headers: new Headers(), body });
+    if (!r.ok) throw new Error(r.error.code);
+    return r.data.threads[0]!;
+  };
+
+  test('up to 101 comments, every one is read and none is skipped', () => {
+    for (const total of [0, 1, 2, 100, 101]) {
+      const t = read(total);
+      expect(t.comments.map((x) => x.id), String(total)).toEqual(Array.from({ length: total }, (_, i) => `PRRC_${i}`));
+      expect(t, String(total)).not.toHaveProperty('skippedReplies');
+    }
+  });
+
+  test('past 101, the first comment, then the latest 100, and the count of replies between', () => {
+    const t = read(250);
+    expect(t.comments).toHaveLength(101);
+    expect(t.comments[0]!.id).toBe('PRRC_0');
+    expect(t.comments[1]!.id).toBe('PRRC_150');
+    expect(t.comments.at(-1)!.id).toBe('PRRC_249');
+    expect(t.skippedReplies).toBe(149);
+    // the first comment's GitHub number, for a link to the thread itself (#discussion_r…)
+    expect(t.comments[0]!.fullDatabaseId).toBe('4900000000');
+  });
+
+  test("a comment's GitHub number is kept only as GitHub's digits", () => {
+    const withId = (id: unknown) => {
+      const t = threadOf(1);
+      (t.comments.nodes[0] as Record<string, unknown>)['fullDatabaseId'] = id;
+      t.firstComment.nodes = [];
+      const body = { data: { repository: { pullRequest: { headRefOid: 'h', reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [t] } } } } };
+      const r = decodeResponse('listThreads', { status: 200, headers: new Headers(), body });
+      if (!r.ok) throw new Error(r.error.code);
+      return r.data.threads[0]!.comments[0]!;
+    };
+    expect(withId('4906477733').fullDatabaseId).toBe('4906477733');
+    expect(withId('1').fullDatabaseId).toBe('1');
+    for (const bad of [4906477733, '0', '-1', '12a', ' 12', '1'.repeat(21), '', null, undefined, '../x', '1#x']) {
+      expect(withId(bad), String(bad)).not.toHaveProperty('fullDatabaseId');
+    }
+  });
+
+  test('a thread without its total is refused, not read as complete', () => {
+    const t = threadOf(3) as Record<string, unknown>;
+    t['comments'] = { nodes: [c(0), c(1), c(2)] };
+    const body = { data: { repository: { pullRequest: { headRefOid: 'h', reviewThreads: { pageInfo: { endCursor: null, hasNextPage: false }, nodes: [t] } } } } };
+    expect(decodeResponse('listThreads', { status: 200, headers: new Headers(), body }).ok).toBe(false);
+  });
 });

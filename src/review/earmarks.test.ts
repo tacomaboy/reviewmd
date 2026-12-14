@@ -171,6 +171,14 @@ test('a line comment covers the last line of fenced code through the closing fen
   expect(spans.filter((d) => d.from !== d.to).map((d) => ctx.doc.textBetween(d.from, d.to))).toEqual(['last']);
 });
 
+test('R293: an earmark counts the replies a long thread read skipped', () => {
+  const ctx = mapped('body', false, '\n');
+  const placements: Placement[] = [
+    { kind: 'line', thread: { ...thread(1), comments: [comment('first'), comment('latest')], skippedReplies: 5 }, startLine: 1, endLine: 1 },
+  ];
+  expect(renderedReview(placements, ctx).marks).toEqual([{ pos: 1, kind: 'filled', count: 7, thread: 't1' }]);
+});
+
 test('earmarks expose the kind, accessible label, and count for multiple comments', () => {
   const labels = [
     ['filled', 1, '1 comment'], ['filled', 2, '2 comments'], ['outlined', 1, '1 draft comment'],
