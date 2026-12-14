@@ -455,7 +455,8 @@ describe('ownership (Own) checks', () => {
     }
     expect((await earlier).ok).toBe(true);
     expect(err(await reply).code).toBe('conflict');
-    expect(calls.map((c) => c.query)).toEqual([Q.RMD_getPullRequest, Q.RMD_node, Q.RMD_submitReview, Q.RMD_node, Q.RMD_getPendingReview]);
+    // R291: the submission reads the head again when its turn comes, just before it is sent.
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_getPullRequest, Q.RMD_node, Q.RMD_getPullRequest, Q.RMD_submitReview, Q.RMD_node, Q.RMD_getPendingReview]);
   });
 
   test('a retried reply rechecks timing after a rate limit', async () => {
@@ -729,6 +730,39 @@ describe('writes go through the limiter', () => {
     }, { getToken: async () => token });
     expect(err(await edit.x.call(R('updateDraft', { commentId: 'PRRC_1', body: 'x' }))).code).toBe('unauthorized');
     expect(edit.calls.map((c) => c.query)).toEqual([Q.RMD_node]);
+  });
+
+  test('R291: a queued submitReview reads the head again when its turn comes: new commits while it waited, head_moved, nothing sent', async () => {
+    for (const moved of [true, false]) {
+      // Room for the write ahead of it and one more: a refusal at its turn must leave that one for the next write.
+      const limiter = new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 2 });
+      let release!: () => void;
+      const before = limiter.run(() => new Promise<void>((resolve) => { release = resolve; }));
+      let head = HEAD;
+      const { x, calls } = executor({
+        RMD_getPullRequest: () => gql(pullRequestData({ headRefOid: head })),
+        RMD_node: (c) => c.variables?.id === 'PRRT_1'
+          ? gql(nodeData('PullRequestReviewThread'))
+          : gql(nodeData('PullRequestReview', { viewerDidAuthor: true, state: 'PENDING' })),
+        RMD_submitReview: () => gql({ submitPullRequestReview: { pullRequestReview: { state: 'APPROVED' } } }),
+        RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
+      }, { limiter });
+      const submit = x.call(R('submitReview', { reviewId: 'PRR_1', event: 'APPROVE', body: '', expectedHeadOid: HEAD }));
+      // Admitted (bound to the head, ownership checked), so it now waits its turn behind the first write.
+      for (let i = 0; i < 100 && !calls.some((c) => c.query === Q.RMD_node); i++) await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      if (moved) head = 'e'.repeat(40); // someone pushes while it waits
+      release();
+      await before;
+      const result = await submit;
+      expect(calls.filter((c) => c.query === Q.RMD_getPullRequest)).toHaveLength(2);
+      expect(calls.filter((c) => c.query === Q.RMD_submitReview)).toHaveLength(moved ? 0 : 1);
+      if (moved) expect(err(result).code).toBe('head_moved');
+      else expect(result.ok).toBe(true);
+      const next = await x.call(R('resolveThread', { threadId: 'PRRT_1' }));
+      if (moved) expect(next.ok).toBe(true); // the refused submission used none of the write budget
+      else expect(err(next).code).toBe('write_cap');
+    }
   });
 
   test('R289: callWithKey admits a call only with the key the caller read for the owner', async () => {

@@ -353,7 +353,8 @@ export function createExecutor(o: ExecutorOptions): Executor {
   async function run(raw: unknown, key?: string): Promise<OpResult> {
     const a = await admit(raw, false, key);
     if (!a.ok) return a;
-    const { req, token, account, up } = a;
+    const { req, token, account } = a;
+    let { up } = a;
     const exchange = async (): Promise<OpResult> => {
       const res = await send(up, req.op === 'renderMarkdown');
       const r = decode(req.op, res, { pr: req.pr, vars: req.vars });
@@ -368,10 +369,13 @@ export function createExecutor(o: ExecutorOptions): Executor {
       return { ok: true, data: { ...(r.data as OpData['getWriteAccess']), appInstalled: inst } };
     };
     const spec = CATALOG[req.op];
-    // A preceding write can publish a draft or change whether a reply joins a pending review.
+    // A preceding write can publish a draft or change whether a reply joins a pending review. R291: a review is sent only
+    // on the head the reader saw, so the head is read again when its turn comes; a push while it waited is head_moved.
     const check = req.op === 'replyToThread'
       ? () => checkReplyTiming(req.pr, token, (req.vars as OpVars['replyToThread']).expectedPending)
-      : spec.own?.liveDraft ? () => checkOwnership(req, token, account) : undefined;
+      : req.op === 'submitReview'
+        ? async () => { up = prepare(req, (await bind(req.pr, token, account, true)).bound, token); }
+        : spec.own?.liveDraft ? () => checkOwnership(req, token, account) : undefined;
     const result = spec.write ? await o.limiter.run(exchange, beforeSend(req.pr, token, check)) : await exchange();
     if (result.ok) remember(req, account, result.data);
     return result;
