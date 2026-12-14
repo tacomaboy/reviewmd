@@ -3,11 +3,11 @@
 import { ensureSyntaxTree } from '@codemirror/language';
 import type { Node as PmNode } from '@milkdown/kit/prose/model';
 import { common, createLowlight } from 'lowlight';
-import { defaultTreeAdapter, Parser, type DefaultTreeAdapterMap, type TreeAdapter } from 'parse5';
+import { defaultTreeAdapter, html, Parser, type DefaultTreeAdapterMap, type TreeAdapter } from 'parse5';
 import { codeBlocksOf, htmlBlocksOf, languageOf } from './code-blocks';
 import {
   DRAW_BUDGET, EXTRAS_TIMEOUT_MS, fnv1a, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MARGIN_MS, HIGHLIGHT_MAX_RANGES,
-  HIGHLIGHT_POST_EVERY_MS, HIGHLIGHT_SLOW_GRAMMARS, HIGHLIGHT_USUAL_MS_PER_CHAR2, HIGHLIGHT_WORST_MS_PER_CHAR2, HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_WORKER_BUDGET_MS,
+  HIGHLIGHT_POST_EVERY_MS, HIGHLIGHT_SLOW_GRAMMARS, HIGHLIGHT_USUAL_MS_PER_CHAR2, HIGHLIGHT_WORST_MS_PER_CHAR2, HLJS_CLASS, HTML_BLOCK_CHARS, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES, HTML_TABLE_SLOTS, HTML_WORKER_BUDGET_MS,
   MAX_ATTR_CHARS, MAX_DOC_DEPTH, SOURCE_NESTING_WORK, SOURCE_SYNTAX_BUDGET_MS, SOURCE_SYNTAX_RUN_CHARS, SOURCE_SYNTAX_RUN_MAX, SOURCE_SYNTAX_RUN_WORK, SOURCE_WINDOW_LINES,
   SOURCE_WINDOW_TOKENS, splitsPair,
   type DocJson, type HighlightPlan, type WorkerMessage,
@@ -324,6 +324,76 @@ function deepestElement(node: P5['parentNode'], depth: number, levels: (name: st
   return max;
 }
 
+/**
+ * R292: an attribute read by the HTML standard's rules for parsing non-negative integers (leading whitespace, a sign,
+ * then digits up to the first other character), or null where those rules give an error.
+ */
+function nonNegative(value: string | undefined): number | null {
+  const m = value === undefined ? null : /^[\t\n\f\r ]*([+-]?)(\d+)/.exec(value);
+  if (m === null) return null;
+  const n = Number(m[2]);
+  return m[1] === '-' && n !== 0 ? null : n;
+}
+
+const isHtml = (node: P5['childNode'] | P5['parentNode'], ...names: string[]): node is P5['element'] =>
+  defaultTreeAdapter.isElementNode(node) && node.namespaceURI === html.NS.HTML && names.includes(node.tagName);
+const attrOf = (el: P5['element'], name: string) => el.attrs.find((a) => a.name === name)?.value;
+
+/**
+ * R292: the grid one table asks the browser to build: its rows, where a rowspan past the last row of its group adds rows
+ * (as Firefox and WebKit build them), times its columns. A row is as wide as its cells' colspans and the rowspans from
+ * rows above still covering it, which bounds where the standard's table algorithm places its cells. Colspan is 1 to
+ * 1,000; rowspan up to 65,534, and 0 spans to the end of its row group, at least two rows (as Firefox counts it). The
+ * values are read as DOMPurify leaves them on the page: it trims every attribute (String.prototype.trim, which also
+ * removes non-ASCII spaces such as U+00A0 and U+3000) before the browser reads the number.
+ */
+function tableGrid(table: P5['element']): number {
+  const groups: P5['element'][][] = [];
+  let loose: P5['element'][] = []; // rows directly in the table: parse5 wraps them in a tbody, so this is a safeguard
+  for (const child of table.childNodes) {
+    if (isHtml(child, 'tr')) { loose.push(child); continue; }
+    if (loose.length > 0) { groups.push(loose); loose = []; }
+    if (isHtml(child, 'thead', 'tbody', 'tfoot')) groups.push(child.childNodes.filter((row): row is P5['element'] => isHtml(row, 'tr')));
+  }
+  if (loose.length > 0) groups.push(loose);
+  let rows = 0;
+  let width = 0;
+  for (const group of groups) {
+    let height = group.length;
+    let spans: Array<{ end: number; width: number }> = [];
+    group.forEach((tr, y) => {
+      spans = spans.filter((s) => s.end > y);
+      let rowWidth = spans.reduce((sum, s) => sum + s.width, 0);
+      for (const cell of tr.childNodes) {
+        if (!isHtml(cell, 'td', 'th')) continue;
+        const colspan = Math.min(Math.max(spanOf(cell, 'colspan') ?? 1, 1), 1000);
+        const asked = spanOf(cell, 'rowspan');
+        const rowspan = asked === null ? 1 : asked === 0 ? Math.max(2, group.length - y) : Math.min(asked, 65_534);
+        rowWidth += colspan;
+        height = Math.max(height, y + rowspan);
+        if (rowspan > 1) spans.push({ end: y + rowspan, width: colspan });
+      }
+      width = Math.max(width, rowWidth);
+    });
+    rows += height;
+  }
+  return rows * width;
+}
+
+/** R292: a cell's colspan or rowspan attribute as the page's browser will read it (see tableGrid). */
+const spanOf = (cell: P5['element'], name: 'colspan' | 'rowspan') => nonNegative(attrOf(cell, name)?.trim());
+
+/** R292: the grid slots of every table below `node`, nested tables included. */
+function tableSlots(node: P5['parentNode']): number {
+  let slots = 0;
+  for (const child of node.childNodes) {
+    if (!defaultTreeAdapter.isElementNode(child)) continue;
+    if (isHtml(child, 'table')) slots += tableGrid(child);
+    slots += tableSlots(child);
+  }
+  return slots;
+}
+
 /** What DOMPurify's FORCE_BODY writes before the HTML on the page (R117), so the parser starts the block in the body. */
 const BODY_MARKER = '<remove></remove>';
 
@@ -343,8 +413,8 @@ const SELECT_FAMILY = /<\/?(?:select|option|optgroup|datalist)/i;
  * what the block built, with the image wrappers we reserve for rendering. `depth` is its deepest original element
  * (html is 1, body 2), and `layout` counts layout levels (LAYOUT_LEVELS) and those wrappers.
  */
-function clearOne(html: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number; depth: number; layout: number } {
-  if (html.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(html)) return { ok: false, spent: 0, nodes: 0, depth: 0, layout: 0 };
+function clearOne(source: string, timeLeft: number, now: () => number): { ok: boolean; spent: number; nodes: number; depth: number; layout: number; slots: number } {
+  if (source.length > HTML_BLOCK_CHARS || SELECT_FAMILY.test(source)) return { ok: false, spent: 0, nodes: 0, depth: 0, layout: 0, slots: 0 };
   const start = now();
   let nodes = 0;
   const count = () => { if (++nodes > HTML_MAX_NODES) throw new TooComplex(); };
@@ -387,6 +457,7 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
   let depth = 0;
   let layout = 0;
   let wrappers = 0;
+  let slots = 0;
   try {
     const parser = new Parser<P5>({ treeAdapter, scriptingEnabled: false });
     writingMarker = true;
@@ -395,9 +466,9 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
     writingMarker = false;
     if (marker !== null) nodes--; // html, head and body count as they always did; the marker does not
     let finished = true;
-    for (let i = 0; i < html.length; i += HTML_CHUNK) {
+    for (let i = 0; i < source.length; i += HTML_CHUNK) {
       // eslint-disable-next-line no-restricted-syntax -- parse5's tokenizer, in the Worker: it builds an inert parse5 tree, never DOM
-      parser.tokenizer.write(html.slice(i, i + HTML_CHUNK), false);
+      parser.tokenizer.write(source.slice(i, i + HTML_CHUNK), false);
       if (now() - start > timeLeft) { finished = false; break; }
     }
     if (finished) {
@@ -411,12 +482,13 @@ function clearOne(html: string, timeLeft: number, now: () => number): { ok: bool
         return levels + 1;
       }, marker);
       ok = depth <= HTML_MAX_DEPTH;
+      if (ok) slots = tableSlots(parser.document);
     }
   } catch {
     ok = false; // over a limit, or anything parse5 could not do: not previewed
   }
   const spent = now() - start;
-  return { ok: ok && spent <= timeLeft, spent, nodes: nodes + wrappers, depth, layout };
+  return { ok: ok && spent <= timeLeft, spent, nodes: nodes + wrappers, depth, layout, slots };
 }
 
 export type HtmlOptions = { budget?: number; now?: () => number };
@@ -431,18 +503,20 @@ export type HtmlOptions = { budget?: number; now?: () => number };
 export function htmlClearance(doc: PmNode, o: HtmlOptions = {}): { cleared: boolean[]; weight: number } {
   const now = o.now ?? (() => performance.now());
   let budgetLeft = o.budget ?? DRAW_BUDGET - drawnWeight(doc).weight;
+  let slotsLeft = HTML_TABLE_SLOTS;
   let used = 0;
   let weight = 0;
   const levels = htmlBlockLevels(doc);
   const cleared = htmlBlocksOf(doc).map((node, i) => {
     if (used >= HTML_WORKER_BUDGET_MS) return false;
-    const { ok, spent, nodes, layout } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
+    const { ok, spent, nodes, layout, slots } = clearOne(String(node.attrs.value), HTML_WORKER_BUDGET_MS - used, now);
     used += spent;
     const extra = PREVIEW_EXTRA + nodes;
     // parse5's html and body are not drawn; the preview's elements start below the chip, its body and the preview box.
     const deepest = (levels[i] ?? MAX_DOC_DEPTH) + PREVIEW_LEVELS + Math.max(0, layout - 2);
-    if (!ok || extra > budgetLeft || deepest > MAX_DOC_DEPTH) return false;
+    if (!ok || extra > budgetLeft || deepest > MAX_DOC_DEPTH || slots > slotsLeft) return false;
     budgetLeft -= extra;
+    slotsLeft -= slots;
     weight += extra;
     return true;
   });

@@ -200,6 +200,14 @@ export const HTML_MAX_NODES = 2000;
 export const HTML_MAX_DEPTH = 64;
 export const HTML_MAX_ATTRS = 64;
 export const HTML_WORKER_BUDGET_MS = 300;
+/**
+ * R292: the grid slots (rows times columns) the tables of one document's previews may ask the browser to build. Firefox
+ * makes a cell-map entry for every slot a cell spans and WebKit a grid of rows times columns, both with rowspan as
+ * written (up to 65,534) even past the last row. This is the widest colspan table the e2e previews (1,175 cells spanning
+ * 1,000 columns in one row, about all one 20,000-character block holds), with a little room; an ordinary table uses a
+ * few thousand.
+ */
+export const HTML_TABLE_SLOTS = 1_200_000;
 /** R103/R110: the page stops previewing once it has spent this long sanitizing, copying and appending one document's previews. */
 export const HTML_SANITIZE_BUDGET_MS = 300;
 

@@ -275,6 +275,7 @@ const INPUTS = {
   'a 128 KiB link address of references': () => '[a](/' + times('&amp;x&y', 16_383) + ')\n',
   // R129: inputs the earlier sweeps named that were never opened here (reverify3: allowlist #1, weights #0, #4, #5)
   '624 cells spanning 1,000 columns and 65,534 rows': () => '# Matrix\n\n<table><tr>' + times('<td colspan=1000 rowspan=65534>x', 624) + '</table>\n\nAfter.\n',
+  'one cell spanning 1,000 columns and 1,200 rows': () => '# Matrix\n\n<table><tr><td colspan=1000 rowspan=1200>x</table>\n\nAfter.\n',
   'a 1,175-cell colspan table': () => colspanTable(1_175),
   'a 780 KB single-line CJK fence': () => '# Notes\n\n```\n' + times('一 ', 195_000) + '\n```\n',
   '14,000 cells beyond a one-column header': () => '| a |\n| - |\n| ' + times('b | ', 14_000) + '\n',
@@ -1526,9 +1527,20 @@ for (const name of ['a 128 KiB fence info of stray & and references', 'a 128 KiB
 }
 
 // R129: inputs the earlier sweeps named that this spec had never opened.
-test('R129 (allowlist #1): 624 cells spanning 1,000 columns and 65,534 rows are previewed within the bar', async () => {
+// R292: Firefox builds a cell for every slot these span, rowspan included past the last row; laying them out took its tab
+// past 15 GB and stopped CI. Their grid is past the document's table budget, so the block shows its source. One cell
+// spanning the whole budget is still previewed, in every browser.
+test('R129 (allowlist #1), R292: 624 cells spanning 1,000 columns and 65,534 rows are shown as their source, within the bar', async () => {
   expect(await open('624 cells spanning 1,000 columns and 65,534 rows')).toBe('document');
-  await expect(page.locator('[data-role="html-preview"] td')).toHaveCount(624);
+  await expect(page.locator('[data-node="html_block"]')).toContainText('Too complex to preview');
+  await expect(page.locator('[data-role="doc-body"] td')).toHaveCount(0);
+  await expect(page.locator('[data-role="doc-body"]')).toContainText('After.');
+  await nothingBlocked();
+});
+
+test('R292: one cell spanning 1,000 columns and 1,200 rows, the whole table budget, is previewed within the bar', async () => {
+  expect(await open('one cell spanning 1,000 columns and 1,200 rows')).toBe('document');
+  await expect(page.locator('[data-role="html-preview"] td')).toHaveCount(1);
   await nothingBlocked();
 });
 

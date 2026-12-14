@@ -2,7 +2,7 @@ import { NodeType } from '@milkdown/kit/prose/model';
 import { describe, expect, test, vi } from 'vitest';
 import {
   checkHighlightPlan, DRAW_BUDGET, HIGHLIGHT_BLOCK_CHARS, HIGHLIGHT_DOC_CHARS, HIGHLIGHT_LINE_CHARS, HIGHLIGHT_MAX_RANGES, HTML_MAX_ATTRS, HTML_MAX_DEPTH, HTML_MAX_NODES,
-  HTML_WORKER_BUDGET_MS, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan,
+  HTML_TABLE_SLOTS, HTML_WORKER_BUDGET_MS, SOURCE_SYNTAX_BUDGET_MS, type HighlightPlan,
 } from './guard-protocol';
 import { buildHighlightPlan, drawnWeight, htmlClearance as clearance, parseChecked, sourceSyntaxCleared as clearedInfo } from './guard-work';
 import { analyzeSource } from './source';
@@ -185,6 +185,80 @@ describe('HTML previews are cleared in the Worker by parse5 (R103)', () => {
     const doc = await parse('<p>a</p>\n\n<p>b</p>\n\n<p>c</p>\n\n<p>d</p>\n');
     // every chunk parse5 is given costs 100 ms on this clock
     expect(htmlClearance(doc, () => (t += 50))).toEqual([true, true, true, false]);
+  });
+});
+
+// R292: Firefox builds a cell-map entry for every slot a table cell spans and WebKit a grid of rows times columns, both
+// with rowspan as written (up to 65,534) even past the last row: 624 cells spanning 1,000 columns and 65,534 rows took a
+// Firefox tab past 15 GB. The tables of the previewed blocks share a budget of grid slots; a block past it shows its source.
+describe('a table grid the browser could not build is not previewed (R292)', () => {
+  const html = async (block: string) => htmlClearance(await parse(block.trim() + '\n'));
+  const table = (rows: string) => '<table>' + rows + '</table>';
+
+  test('the budget fits the widest colspan table the e2e previews: 1,175 cells spanning 1,000 columns in one row', async () => {
+    expect(HTML_TABLE_SLOTS).toBe(1_200_000);
+    expect(await html(table('<tr>' + '<td colspan=1000>'.repeat(1_175)))).toEqual([true]);
+  });
+
+  test('the input that ran Firefox out of memory is refused', async () => {
+    expect(await html(table('<tr>' + '<td colspan=1000 rowspan=65534>x'.repeat(624)))).toEqual([false]);
+  });
+
+  test('rows count whether a rowspan or the rows themselves make them', async () => {
+    expect(await html(table('<tr><td colspan=1000 rowspan=1200>x'))).toEqual([true]);
+    expect(await html(table('<tr><td colspan=1000 rowspan=1201>x'))).toEqual([false]);
+    expect(await html(table('<tr><td colspan=1000>x' + '<tr>'.repeat(1_199)))).toEqual([true]);
+    expect(await html(table('<tr><td colspan=1000>x' + '<tr>'.repeat(1_200)))).toEqual([false]);
+    // rowspan=0 spans to the end of its row group, so the cell below it sits beside it
+    const toEnd = (rows: number) => table('<tr><td colspan=1000 rowspan=0>x<tr><td colspan=1000>y' + '<tr>'.repeat(rows - 2));
+    expect(await html(toEnd(600))).toEqual([true]);
+    expect(await html(toEnd(601))).toEqual([false]);
+    // in the last row of its group it is two rows, as Firefox builds it
+    expect(await html(table('<tr>' + '<td colspan=1000 rowspan=0>'.repeat(600)))).toEqual([true]);
+    expect(await html(table('<tr>' + '<td colspan=1000 rowspan=0>'.repeat(601)))).toEqual([false]);
+  });
+
+  test('spans are read as the HTML standard reads them: colspan 1 to 1,000, rowspan up to 65,534', async () => {
+    expect(await html(table('<tr><td colspan=5000 rowspan=1200>x'))).toEqual([true]);
+    expect(await html(table('<tr><td colspan=18 rowspan=99999999>x'))).toEqual([true]); // 18 x 65,534
+    expect(await html(table('<tr><td colspan=19 rowspan=99999999>x'))).toEqual([false]);
+    expect(await html(table('<tr><td colspan=" +1000x" rowspan="\t1201.5">x'))).toEqual([false]);
+    for (const readAsOne of ['-1201', '1e9', 'x', '']) expect(await html(table(`<tr><td colspan=1000 rowspan="${readAsOne}">x`)), readAsOne).toEqual([true]);
+    expect(await html(table('<tr>' + '<td colspan=0 rowspan=65534>'.repeat(19)))).toEqual([false]); // colspan 0 is 1
+  });
+
+  test('a span after any space DOMPurify trims away is counted, as the page will read it', async () => {
+    for (const space of ['\u00a0', '&nbsp;', '\v', '\u3000', '\ufeff', '\u2028', '\u1680', '\u202f']) {
+      expect(await html(table(`<tr><td colspan="${space}1000" rowspan="${space}1201">x`)), JSON.stringify(space)).toEqual([false]);
+      expect(await html(table(`<tr><td colspan="${space}1000" rowspan="${space}1200">x`)), JSON.stringify(space)).toEqual([true]);
+    }
+  });
+
+  test('a cell beside a rowspan starts after it, so the table is as wide as both', async () => {
+    const beside = (rows: number) => table('<tr><td colspan=1000 rowspan=' + rows + '>x<tr><td colspan=1000>y' + '<tr>'.repeat(rows - 2));
+    expect(await html(beside(600))).toEqual([true]);
+    expect(await html(beside(601))).toEqual([false]);
+  });
+
+  test('each row group adds its rows; nested tables add their own grid', async () => {
+    const group = (tag: string, rows: number) => `<${tag}><tr><td colspan=1000 rowspan=${rows}>x`;
+    expect(await html(table(group('thead', 600) + group('tbody', 600)))).toEqual([true]);
+    expect(await html(table(group('thead', 600) + group('tbody', 601)))).toEqual([false]);
+    const nested = (rows: number) => table('<tr><td>' + table('<tr><td colspan=1000 rowspan=' + rows + '>x') + '<td>');
+    expect(await html(nested(1_199))).toEqual([true]); // 1,199,000 inside, 2 outside
+    expect(await html(nested(1_200))).toEqual([false]);
+  });
+
+  test('the budget is the document\'s: once its previews have used it, a later table is shown as its source', async () => {
+    const half = table('<tr><td colspan=1000 rowspan=500>x');
+    const small = table('<tr><td>a<td>b');
+    const doc = await parse([half, '<p>no table</p>', half, small, half, small].join('\n\n') + '\n');
+    // a block shown as its source leaves what it would have used to the blocks after it
+    expect(htmlClearance(doc)).toEqual([true, true, true, true, false, true]);
+  });
+
+  test('an ordinary table is far inside the budget', async () => {
+    expect(await html(table('<tr><th>a<th>b<th>c' + '<tr><td>1<td>2<td>3'.repeat(200)))).toEqual([true]);
   });
 });
 
