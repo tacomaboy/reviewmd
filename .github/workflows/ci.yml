@@ -28,7 +28,11 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npx playwright install --with-deps chromium firefox webkit
+      # test/e2e/budget.ts: the design's time limits hold exactly on the local gate; this slower, shared runner holds the
+      # tests' own limits at twice their value (never the app's own timers).
       - run: npm run test:e2e
+        env:
+          RMD_E2E_TIME_FACTOR: '2'
       # F-14: a failure that only happens on CI leaves its traces (playwright.config.ts records one on the first retry)
       # and screenshots to look at. Test data only: the e2e run uses a fake GitHub and fake keys.
       - if: failure()

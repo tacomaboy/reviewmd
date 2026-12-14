@@ -378,3 +378,12 @@ These are points each area examined and chose not to report, kept for the contro
 
 ---
 
+
+## After the PR opened: CI's first browser-test run (3 rulings, 2 deferred minors)
+
+1. Ruling: R282 one CI time factor for the tests' own wall-clock limits — test/e2e/budget.ts budget(ms) = ms x RMD_E2E_TIME_FACTOR (unset, so 1, on the local gate; 2 in ci.yml; only 1 to 3 accepted); the app's own timers are never scaled, so tests that depend on one use inputs well inside it (R121 now 500 paragraphs; R101's two inputs nearest the parse timer accept R122's "too complicated" notice when it shows "Try again"); timing specs record their retry traces without DOM snapshots, which added up to 23 s to a traced R111 retry — CI measured 1.2–1.8 times this machine — cost if wrong: CI passes a phase up to twice its limit; the local gate still holds the exact limits.
+2. Ruling: R283 Firefox "5,000 threads across 5,000 rules among 20,000 paragraphs" is fixme in Firefox and deferred to M2 (2.7–3.5 s on CI against 1.5 s; Chromium 0.8–1.2 s on the same runner; Firefox cannot be profiled on the dev machine); the README lists it — cost if wrong: Firefox readers of such files wait about twice the limit until M2.
+3. Ruling: R284 R115's fragment-link scroll failed in Firefox in 4 of 5 CI attempts with no cause found from the logs; the test now prints the mouse events, their targets and the scroll positions when it fails, instead of the CI trace being downloaded — cost if wrong: Firefox CI stays red on R115 for one more run.
+
+- minor (deferred): R122's parse timer allows 2 ms per KiB, but empty headings cost about 8 ms per KiB, so a 1 MiB file of "#" lines times out as "too complicated" even on the dev machine; a per-line allowance like F-51's would fix it (M2).
+- minor (deferred): queued Mermaid diagrams keep their place after the reader scrolls past them, so a diagram scrolled to late in a long file waits behind them (diagrams the reader asks to draw no longer do) (M2).

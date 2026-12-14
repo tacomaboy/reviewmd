@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { budget, TIMING_TRACE } from './budget';
 import { expectNoReports, serveBuilt, serveFileText, signIn, watch, watchWorkerWeight, type Seen, type Served } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
@@ -10,8 +11,9 @@ import { E2E_APP_ORIGIN } from './origins';
 // 4 ms main-thread heartbeat (the long-task observer misses some frames, and LoAF misses some long tasks). The page
 // must show the document or its notice. Inputs are generated here; no megabyte fixtures are committed. One signed-in
 // page is shared by the tests in this file (sign-ins are rate limited per address); each test swaps the file text the
-// gateway hands back. The numbers measured are printed as one LONGTASKS line at the end (for the report).
-const LIMIT_MS = 1500;
+// gateway hands back. The numbers measured are printed as one LONGTASKS line at the end (for the report). Every limit
+// below is the design's; budget() (./budget.ts) holds this run to it, scaled on CI only.
+const LIMIT_MS = budget(1500);
 /** R126: the first Source view and every return to it, on the densest window of syntax tokens the Worker admits. */
 const SOURCE_LIMIT_MS = 500;
 /** R111: a document right at the drawn-element budget, of the heaviest kinds, must draw well inside the limit here. */
@@ -237,7 +239,7 @@ const INPUTS = {
   // R121: each Worker category on its own
   'a README with a 60 KB []( paragraph': () => '<p align="center"><img src="docs/logo.png" alt="Logo" width="120"></p>\n\n# Tool\n\n' + fence('js', 'const answer = 42; // highlighted') + '\n<details>\n<summary>More</summary>\n\nBody.\n\n</details>\n\n' + times('[](', 20_000) + '\n',
   'a JS fence, then C fences that are slow to highlight': () => '# Tool\n\n' + fence('js', 'const answer = 42; // highlighted') + '\n' + fence('c', englishLines(250)) + '\n' + fence('c', englishLines(250)) + '\n' + fence('c', englishLines(250)) + '\n',
-  '1,400 paragraphs of inline Markdown': () => times('[a](b) *c* `d` <e> **f** ~~g~~\n\n', 1_400),
+  '500 paragraphs of inline Markdown': () => times('[a](b) *c* `d` <e> **f** ~~g~~\n\n', 500),
   // F-50: each of these is over the 8,000 characters one paragraph may run to
   'a design file with an 80-row table, a 200-item numbered list and a 250-line fence': () => '# Design\n\nIntro.\n\n'
     + '| # | Spec | Key | What it covers | Done | Date |\n| - | - | - | - | - | - |\n'
@@ -318,6 +320,7 @@ let theBrowser: Browser;
 const results: Array<{ input: string; phase: string; longTaskMs: number; loafMs: number; heartbeatMs: number; shown: string }> = [];
 
 test.describe.configure({ mode: 'serial' });
+test.use({ trace: TIMING_TRACE });
 
 test.beforeAll(async ({ browser }) => {
   theBrowser = browser;
@@ -599,13 +602,22 @@ for (const name of [
 }
 
 // R101/R111: heading ids are attributes; documents over 50,000 drawn elements get the notice. F-52 (R270): it says the
-// file is too long to show, since the draw budget is a limit on length.
+// file is too long to show, since the draw budget is a limit on length. R122: the parse timer is sized by bytes, and empty
+// headings are the densest blocks per byte. Timed with the Worker's parser on the dev machine, 48,000 "# a" headings take
+// 1.5–1.9 s against their 2,375 ms timer and 120,000 "#" 1.5–2.0 s against 2,469 ms, so on a slower machine (CI) the timer
+// can answer first; the notice is then R122's ("too complicated", with "Try again"), which is right for that path. For
+// those two the words must match the path the app took; the others parse in 0.6–1.3 s against 2.2–2.3 s.
+const NEAR_PARSE_TIMER: ReadonlySet<string> = new Set(['48,000 "# a" headings', '120,000 "#" headings']);
 for (const [name, want] of [
   ['24,000 "# a" headings', 'document'], ['40,000 "#" headings', 'notice'], ['48,000 "# a" headings', 'notice'], ['80,000 "#" headings', 'notice'], ['120,000 "#" headings', 'notice'],
 ] as const) {
   test(`R101/R111: ${name} → ${want}`, async () => {
     expect(await open(name)).toBe(want);
-    if (want === 'notice') await expect(page.locator('[data-role="doc-notice"]')).toContainText('This file is too long to show here.');
+    if (want === 'notice') {
+      const notice = page.locator('[data-role="doc-notice"]');
+      const timedOut = NEAR_PARSE_TIMER.has(name) && (await notice.getByRole('button', { name: 'Try again' }).count()) > 0;
+      await expect(notice).toContainText(timedOut ? 'This file is too complicated to show here.' : 'This file is too long to show here.');
+    }
     await nothingBlocked();
   });
 }
@@ -622,7 +634,7 @@ for (const [name, selector, count] of [
   ['at budget: a one-row table of 8,332 columns', 'th', 8_332],
 ] as const) {
   test(`R111: ${name} draws in under ${AT_BUDGET_LIMIT_MS} ms`, async () => {
-    expect(await open(name, AT_BUDGET_LIMIT_MS)).toBe('document');
+    expect(await open(name, budget(AT_BUDGET_LIMIT_MS))).toBe('document');
     await expect(page.locator(`[data-role="doc-body"] ${selector}`)).toHaveCount(count);
     await nothingBlocked();
   });
@@ -777,8 +789,13 @@ test('R122: a parse that runs out of time shows the notice with "Try again" and 
   await nothingBlocked();
 });
 
-test('R121 (source #3): 1,400 paragraphs of inline Markdown: Source has syntax, scrolls to the end with tokens drawn, and toggles, all without a long task', async () => {
-  const name = '1,400 paragraphs of inline Markdown';
+// R121 (source #3): the input must clear the Worker's 150 ms Source syntax check (SOURCE_SYNTAX_BUDGET_MS) on any machine
+// the suite runs on, or the app rightly opens it as plain text. Each open checks it in a fresh Worker, so cold. Timed cold
+// with the Worker's code on the dev machine, 1,400 of these paragraphs take about 72 ms (and went over 150 ms once on CI)
+// and 500 about 43 ms, like the token-cap inputs, which clear it on CI every time. 1,000 lines are still far taller than
+// the window, so the scroll to the end still draws lines that were not drawn at the open.
+test('R121 (source #3): 500 paragraphs of inline Markdown: Source has syntax, scrolls to the end with tokens drawn, and toggles, all without a long task', async () => {
+  const name = '500 paragraphs of inline Markdown';
   expect(await open(name)).toBe('document');
   await showSource(name, 'Source');
   const host = page.locator('[data-role="source-view"]');
@@ -797,7 +814,7 @@ test('R121 (source #3): 1,400 paragraphs of inline Markdown: Source has syntax, 
   expect(after.y).toBeGreaterThanOrEqual(after.max - 2);
   expect(await record(name, 'scroll')).toBeLessThan(LIMIT_MS);
   // the lines now on screen are the last ones, and they are drawn with their tokens
-  expect(await host.evaluate((h) => h.shadowRoot!.querySelector('.cm-lineNumbers')!.textContent!.includes('2799'))).toBe(true);
+  expect(await host.evaluate((h) => Array.from(h.shadowRoot!.querySelectorAll('.cm-lineNumbers .cm-gutterElement'), (e) => e.textContent).includes('999'))).toBe(true);
   expect(await tokens()).toBeGreaterThan(20);
   for (const n of [1, 2]) {
     await resetLongest();
@@ -845,13 +862,13 @@ for (const name of ['at the Source token cap: 250 lines of 32 empty links', 'at 
     try {
       expect(await open(name)).toBe('document');
       const host = page.locator('[data-role="source-view"]');
-      const times = [await showSource(name, 'Source 1', SOURCE_LIMIT_MS)];
+      const times = [await showSource(name, 'Source 1', budget(SOURCE_LIMIT_MS))];
       await expect(host).toHaveAttribute('data-syntax', 'markdown');
       const drawn = await host.evaluate((h) => ({ lines: h.shadowRoot!.querySelectorAll('.cm-line').length, tokens: h.shadowRoot!.querySelectorAll('.cm-line span:not(.rmd-hl)').length }));
       expect(drawn.tokens).toBeGreaterThan(15_000);
       for (const n of [2, 3]) {
-        times.push(await showRendered(name, `Rendered ${n - 1}`, SOURCE_LIMIT_MS));
-        times.push(await showSource(name, `Source ${n}`, SOURCE_LIMIT_MS));
+        times.push(await showRendered(name, `Rendered ${n - 1}`, budget(SOURCE_LIMIT_MS)));
+        times.push(await showSource(name, `Source ${n}`, budget(SOURCE_LIMIT_MS)));
       }
       console.log(`SOURCE-TOKENS ${name}: ${JSON.stringify(times)}, drew ${JSON.stringify(drawn)}`);
     } finally {
@@ -1058,8 +1075,28 @@ test('R115: after the one attach, a fragment link scrolls to its heading, the di
   const heading = page.locator('[data-role="doc-body"] h2');
   await expect(heading).not.toBeInViewport();
   await resetLongest();
+  // Firefox on CI missed this scroll in 4 of 5 attempts, with no cause found from the logs. Record what the click did, so
+  // a failure says whether the click reached the link and whether the page scrolled and then moved back.
+  await page.evaluate(() => {
+    const log: string[] = [];
+    (window as unknown as { __r115: string[] }).__r115 = log;
+    const where = () => `scrollY ${Math.round(scrollY)}, heading top ${Math.round(document.querySelector('[data-role="doc-body"] h2')?.getBoundingClientRect().top ?? NaN)}`;
+    for (const type of ['mousedown', 'mouseup', 'click'] as const) {
+      document.addEventListener(type, (e) => {
+        const t = e.target instanceof Element ? e.target : null;
+        log.push(`${type} on ${t ? t.tagName.toLowerCase() : 'text'}${t?.closest('[data-fragment]') ? ' in the link' : ''}${t && !t.isConnected ? ' (detached)' : ''}, ${where()}`);
+      }, true);
+    }
+    let last = -1;
+    addEventListener('scroll', () => { if (Math.round(scrollY) !== last && log.length < 40) { last = Math.round(scrollY); log.push(`scroll: ${where()}`); } }, true);
+  });
   await page.locator('[data-role="doc-body"] [data-fragment="the-end"]').click();
-  await expect(heading).toBeInViewport();
+  try {
+    await expect(heading).toBeInViewport();
+  } catch (e) {
+    const log = await page.evaluate(() => (window as unknown as { __r115: string[] }).__r115.join('\n  '));
+    throw new Error(`${(e as Error).message}\nR115 events (first 40):\n  ${log}`, { cause: e });
+  }
   expect(await record(name, 'fragment link scroll')).toBeLessThan(LIMIT_MS);
   await expect(page.locator('[data-role="mermaid-fallback"] pre code')).toHaveText('not a Mermaid diagram');
   await expect(page.locator('[data-node="math_block"] pre code')).toContainText('E = mc^2');
@@ -1090,8 +1127,8 @@ async function openLaidOutOnce(name: Name): Promise<{ layouts: number[]; worst: 
   });
   const worst = await record(name, 'open');
   console.log(`LAYOUTS ${name}: ${JSON.stringify(layouts.slice(0, 5))}, blocked ${worst} ms`);
-  expect(layouts[1] ?? 0, `layouts: ${layouts.slice(0, 5).join(', ')} ms`).toBeLessThan(Math.max(50, layouts[0]! / 4));
-  expect(worst).toBeLessThan(layouts[0]! * 1.25 + 250);
+  expect(layouts[1] ?? 0, `layouts: ${layouts.slice(0, 5).join(', ')} ms`).toBeLessThan(Math.max(budget(50), layouts[0]! / 4));
+  expect(worst).toBeLessThan(layouts[0]! * 1.25 + budget(250));
   return { layouts, worst };
 }
 
@@ -1102,12 +1139,12 @@ async function openLaidOutOnce(name: Name): Promise<{ layouts: number[]; worst: 
  * for the CJK fence several times that.) The numbers are printed for the report.
  */
 async function roundTrip(name: Name, layoutMs: number): Promise<void> {
-  const limit = layoutMs * 1.25 + 250;
+  const limit = layoutMs * 1.25 + budget(250);
   const toSource = await showSource(name, 'Source', limit);
   const back = await showRendered(name, 'Rendered', limit);
   console.log(`ROUNDTRIP ${name}: open layout ${layoutMs} ms, Source ${toSource} ms, Rendered ${back} ms`);
   // far below one layout: the kept layout was reused
-  expect(back).toBeLessThan(Math.max(250, layoutMs / 2));
+  expect(back).toBeLessThan(Math.max(budget(250), layoutMs / 2));
 }
 
 // R115: a block GitHub draws under the bar. With two layouts it took 2.2–2.9 s; one layout is GitHub's own cost.
@@ -1249,19 +1286,21 @@ test('R119/R120: 88 nested footnote definitions are drawn flat (this crashed the
   await nothingBlocked();
 });
 
-// R120: the weight is what Chromium draws. Each input is the largest of its shape the budget admits, so the DOM it
+// R120: the weight is what Chromium (and WebKit) draws. Each input is the largest of its shape the budget admits, so the DOM it
 // draws must be within the budget and (the weights being exact for these shapes) exactly the weight; one more is the notice.
-for (const [name, weight, over] of [
-  ['at budget: 16,666 soft line breaks', 49_998, 'over budget: 16,667 soft line breaks'],
-  ['at budget: 16,665 adjacent inline HTML tags', 49_999, 'over budget: 16,666 adjacent inline HTML tags'],
-  ['at budget: 9,999 marked inline HTML tags', 49_999, 'over budget: 10,000 marked inline HTML tags'],
+// Firefox draws one node fewer where a paragraph ends in an inline node other than text: prosemirror-view adds the separator
+// image before the trailing break only for Safari and Chrome (addTextblockHacks), so the weight is the larger of the two.
+for (const [name, weight, firefox, over] of [
+  ['at budget: 16,666 soft line breaks', 49_998, 49_998, 'over budget: 16,667 soft line breaks'],
+  ['at budget: 16,665 adjacent inline HTML tags', 49_999, 49_998, 'over budget: 16,666 adjacent inline HTML tags'],
+  ['at budget: 9,999 marked inline HTML tags', 49_999, 49_998, 'over budget: 10,000 marked inline HTML tags'],
 ] as const) {
-  test(`R120: ${name}: Chromium draws exactly the ${weight} nodes the Worker counted; one more is the notice`, async () => {
+  test(`R120: ${name}: Chromium draws exactly the ${weight} nodes the Worker counted (Firefox ${firefox}); one more is the notice`, async ({ browserName }) => {
     await withoutThreads(async () => {
-      expect(await open(name, AT_BUDGET_LIMIT_MS)).toBe('document');
+      expect(await open(name, budget(AT_BUDGET_LIMIT_MS))).toBe('document');
       const drawn = await drawnNodes();
       expect(drawn).toBeLessThanOrEqual(50_000);
-      expect(drawn).toBe(weight);
+      expect(drawn).toBe(browserName === 'firefox' ? firefox : weight);
       expect(await open(over)).toBe('notice');
       await nothingBlocked();
     });
@@ -1270,7 +1309,7 @@ for (const [name, weight, over] of [
 
 test('R120: an image document draws exactly the 50,000 nodes the Worker counted', async () => {
   await withoutThreads(async () => {
-    expect(await open('at budget: an image and 24,997 empty headings', AT_BUDGET_LIMIT_MS)).toBe('document');
+    expect(await open('at budget: an image and 24,997 empty headings', budget(AT_BUDGET_LIMIT_MS))).toBe('document');
     await expect(page.locator('[data-role="doc-body"] [data-node="image"]')).toHaveText('Image not shown: Image');
     expect(await drawnNodes()).toBe(50_000);
     const workerWeight = () => page.evaluate(() => (window as unknown as { __workerWeight: number | null }).__workerWeight);

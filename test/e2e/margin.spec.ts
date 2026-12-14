@@ -1,10 +1,12 @@
 /// <reference lib="dom" />
 import { expect, test } from '@playwright/test';
 import { fixturePrs } from '../mock-github/fixtures.ts';
+import { budget, TIMING_TRACE } from './budget';
 import { serveBuilt, serveFileText, signIn, watch } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
 test.describe.configure({ mode: 'serial' });
+test.use({ trace: TIMING_TRACE });
 
 test('cards stay beside their anchors or stack within 4 px in Rendered and Source views', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 600 });
@@ -31,8 +33,14 @@ test('cards stay beside their anchors or stack within 4 px in Rendered and Sourc
       for (const card of all) {
         const id = card.getAttribute('data-review-card');
         const mark = root?.querySelector(`.rmd-hl[data-thread="${id}"]`);
-        // Proposals can share a visible span with a more specific quote.
-        const anchor = mark ?? root?.querySelector(`[data-earmark-thread="${id}"]`);
+        // Two proposals on one heading draw one shared highlight, which names only one of them; the other card is found
+        // by its earmark. In Rendered the earmark and the highlight carry the same data-review-pos, and the card lines up
+        // with the highlighted text there, as every other card does. The earmark itself sits at the top of the line box,
+        // above the text by the line's half-leading, which depends on the font: 3 px for this heading in Segoe UI
+        // (Windows), 5 px in DejaVu Sans (Linux). Source's gutter earmark carries no position and is measured itself.
+        const earmark = root?.querySelector(`[data-earmark-thread="${id}"]`);
+        const pos = earmark?.getAttribute('data-review-pos');
+        const anchor = mark ?? (pos ? root?.querySelector(`.rmd-hl[data-review-pos="${pos}"]`) : null) ?? earmark;
         if (anchor) {
           const top = anchor.getBoundingClientRect().top;
           const box = card.getBoundingClientRect();
@@ -100,7 +108,7 @@ test('2,000 threads on one line stay under the 1,500 ms main-thread bar in the b
     return { task, frame, gap: Math.max(gap, performance.now() - beat) };
   });
   console.log(`R140 main-thread ms ${JSON.stringify(stalls)}`);
-  expect(Math.max(stalls.task, stalls.frame, stalls.gap)).toBeLessThan(1500);
+  expect(Math.max(stalls.task, stalls.frame, stalls.gap)).toBeLessThan(budget(1500));
   await page.getByRole('button', { name: 'Source', exact: true }).click();
   await expect(page.locator('.cm-earmark-gutter').getByLabel('8000 comments', { exact: true })).toBeVisible();
 });

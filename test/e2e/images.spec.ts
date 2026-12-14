@@ -3,10 +3,11 @@ import { expect, test, type BrowserContext, type Locator, type Page } from '@pla
 import { MOCK_GITHUB_ORIGIN } from '../mock-github/app.ts';
 import { BOMB_SHA, CAMO_IMAGE, HEAD_OID, IMAGE_DOCS, IMAGE_PR, MAPPED_IMAGE, UNMAPPED_IMAGE } from '../mock-github/fixtures.ts';
 import { solidPng } from '../mock-github/image-fixtures.ts';
+import { budget, TIMING_TRACE } from './budget';
 import { expectNoReports, serveBuilt, signIn, watch, watchWorkerWeight, type Seen, type Served } from './built-app';
 import { E2E_APP_ORIGIN, E2E_VAULT_ORIGIN } from './origins';
 
-const LIMIT_MS = 1500;
+const LIMIT_MS = budget(1500);
 const LIST = `/#/${IMAGE_PR.owner}/${IMAGE_PR.repo}/pull/${IMAGE_PR.number}`;
 const ASSETS = `https://github.com/${IMAGE_PR.owner}/${IMAGE_PR.repo}/blob/${HEAD_OID}/docs/assets`;
 const BLOB = /^blob:[^\s,]+$/;
@@ -28,6 +29,7 @@ const calls: GatewayCall[] = [];
 
 // Use one sign-in for this spec, as in hostile-input.spec.ts.
 test.describe.configure({ mode: 'serial' });
+test.use({ trace: TIMING_TRACE });
 
 test.beforeAll(async ({ browser }) => {
   context = await browser.newContext({ baseURL: E2E_APP_ORIGIN, colorScheme: 'light' });

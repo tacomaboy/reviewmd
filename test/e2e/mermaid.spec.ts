@@ -2,17 +2,20 @@
 import { expect, test, type ConsoleMessage, type Frame, type Locator, type Page, type Request, type Response, type Route, type TestInfo } from '@playwright/test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { budget, TIMING_TRACE } from './budget';
 import { builtHeaders, expectNoReports, REPORT_PATH, serveBuilt, serveFileText, signIn, watch } from './built-app';
 import { E2E_APP_ORIGIN } from './origins';
 
 const CORPUS = join(process.cwd(), 'test', 'corpus', 'xss');
 const SANDBOX_PAGE = '/sandbox/mermaid';
 const SANDBOX_SCRIPT = '/sandbox/mermaid-sandbox.js';
-const LIMIT_MS = 1500;
+const LIMIT_MS = budget(1500);
 const LIST = '/#/acme/docs/pull/1';
 const FLOWCHART = 'flowchart TD\n  A[Start] --> B[Finish]';
 const DIAGRAM = '[data-node="mermaid"]';
 const fence = (source: string) => `\`\`\`mermaid\n${source}\n\`\`\`\n`;
+// The stall limits here time the page's main thread, so no DOM snapshots in the retry's trace (./budget.ts).
+test.use({ trace: TIMING_TRACE });
 
 async function diagramRendered(diagram: Locator): Promise<void> {
   await expect(diagram.frameLocator('iframe').locator('svg')).toBeVisible({ timeout: 15_000 });
