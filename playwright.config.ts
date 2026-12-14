@@ -17,7 +17,8 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  reporter: 'list',
+  // On CI, test/e2e/print-failures.ts also prints each failed attempt as it ends, so a run cut short keeps them.
+  reporter: process.env.CI ? [['list'], ['./test/e2e/print-failures.ts']] : 'list',
   use: {
     baseURL: E2E_APP_ORIGIN,
     trace: 'on-first-retry',
