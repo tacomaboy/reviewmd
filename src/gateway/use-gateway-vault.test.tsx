@@ -93,6 +93,23 @@ describe('useGateway (your own key)', () => {
     await act(async () => { await p; });
   });
 
+  test('R289: the gateway sends the account a write was given, kept while it waits through a key change; a write given none carries none', async () => {
+    await mountVault();
+    const fake = created[0]!;
+    let release!: () => void;
+    fake.call.mockImplementationOnce(() => new Promise((r) => { release = () => r({ ok: true, data: {} }); }));
+    const req = (threadId: string) => ({ op: 'resolveThread' as const, pr: { owner: 'acme', repo: 'docs', number: 1 }, vars: { threadId } });
+    let a!: Promise<unknown>, b!: Promise<unknown>;
+    await act(async () => { a = state.gateway!.call(req('A'), { account: 'octo' }); b = state.gateway!.call(req('B'), { account: 'octo' }); });
+    nextStatus = async () => ({ ...STATUS, owners: [{ owner: 'acme', login: 'bob', kind: 'fine-grained' }] });
+    await act(async () => { fake.emit('keysChanged'); });
+    await settle();
+    release();
+    await act(async () => { await a; await b; }); // B goes out a second after A, as the queue spaces writes
+    await act(async () => { await state.gateway!.call(req('C')); }); // nothing from the page: the vault refuses it
+    expect(fake.call.mock.calls.map((c) => [c[0].vars.threadId, c[1]])).toEqual([['A', { account: 'octo' }], ['B', { account: 'octo' }], ['C', undefined]]);
+  });
+
   test('"unavailable" disposes the gateway and offers Try again; Try again makes a new one and disposes nothing twice', async () => {
     await mountVault();
     await act(async () => { created[0]!.emit('unavailable'); });

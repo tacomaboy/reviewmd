@@ -1,7 +1,7 @@
 // The hidden vault iframe. It runs the shared gateway executor with tokens from the wallet. The app never sees a token.
-import { validateRequest } from '../../shared/gateway/catalog';
+import { CATALOG, validateRequest } from '../../shared/gateway/catalog';
 import { createExecutor } from '../../shared/gateway/execute';
-import { gwError } from '../../shared/gateway/errors';
+import { KEY_CHANGED, gwError } from '../../shared/gateway/errors';
 import { WriteLimiter } from '../../shared/gateway/limiter';
 import type { OpResult } from '../../shared/gateway/types';
 import {
@@ -94,14 +94,23 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
     return { locked: needsKey && !unlocked, configured: !!cfg, owners };
   }
 
-  async function runOp(raw: unknown): Promise<OpResult> {
+  /**
+   * R289: the key and the account it belongs to are read together, and the call is admitted only with that key. A write
+   * must say which account it was asked for as; if the key now belongs to another (replaced while the write waited in the
+   * app's queue), it is refused before anything is sent.
+   */
+  async function runOp(raw: unknown, account: string | undefined): Promise<OpResult> {
     const v = validateRequest(raw);
     if (!v.ok) return { ok: false, error: { code: 'invalid', message: v.message } };
     const owner = v.req.pr.owner;
-    if (!(await o.wallet.tokenFor(owner))) return noKey(owner);
+    const key = await o.wallet.keyFor(owner);
+    if (!key) return noKey(owner);
+    if (CATALOG[v.req.op].write && account?.toLowerCase() !== key.login.toLowerCase()) {
+      return { ok: false, error: gwError('unauthorized', { owner, message: KEY_CHANGED }) };
+    }
     let r: OpResult;
     try {
-      r = await executor.call(v.req);
+      r = CATALOG[v.req.op].write ? await executor.callWithKey(v.req, key.token) : await executor.call(v.req);
     } catch {
       return { ok: false, error: gwError('upstream') };
     }
@@ -131,7 +140,7 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
         session.lock();
         result = await status();
       } else {
-        result = data.kind === 'status' ? await status() : await runOp(data.req);
+        result = data.kind === 'status' ? await status() : await runOp(data.req, data.account);
       }
     } catch {
       result = { ok: false, error: gwError('upstream') };

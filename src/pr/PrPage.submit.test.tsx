@@ -2,7 +2,10 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Gateway, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
+import { CATALOG } from '../../shared/gateway/catalog';
+import type { CallOptions, Gateway, OpName, OpRequest, OpResult, PrFile, PrRef, PullRequestInfo, Thread, WriteAccess } from '../../shared/gateway/types';
+import type { VaultStatus } from '../../shared/vault-protocol';
+import type { SubmitReviewProps } from '../review/SubmitPanel';
 import type { DocumentViewProps } from '../doc/DocumentView';
 
 // R188 and R189: the page keeps each opened file's outcome for its PR and head, and offers Submit review.
@@ -129,4 +132,109 @@ test('F-42: with the comments not loaded, the count comes from the pending revie
   expect([...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === 'Submit review')?.disabled).toBe(false);
   act(() => button('Discard review')!.click());
   expect(host.textContent).toContain('Discard your pending review? Its 3 draft comments will be deleted.');
+});
+
+test('R289: with your own key, every write the page makes carries the account the vault reported for the owner; reads carry none', async () => {
+  let doc: DocumentViewProps | undefined;
+  let submit: SubmitReviewProps | undefined;
+  vi.doMock('../doc/DocumentView', () => ({ DocumentView: (p: DocumentViewProps) => { doc = p; return null; } }));
+  vi.doMock('../review/SubmitPanel', () => ({ SubmitReview: (p: SubmitReviewProps) => { submit = p; return null; } }));
+  try {
+    const seen: Array<[OpName, unknown]> = [];
+    const base = gateway();
+    const gw: Gateway = {
+      async call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>> {
+        seen.push([req.op, opts]);
+        if (req.op === 'createPendingReview') return { ok: true, data: { reviewId: 'R1' } } as OpResult<N>;
+        return base.call(req);
+      },
+    };
+    const vault: VaultStatus = { locked: false, configured: true, owners: [{ owner: 'ACME', login: 'Octo', kind: 'fine-grained' }] };
+    const { PrPage } = await import('./PrPage');
+    await act(async () => { root.render(<PrPage gateway={gw} mode="vault" pr={PR} file="docs/guide.md" vault={vault} appSlug={null} onOpenKeys={() => {}} />); });
+    await settle();
+    await act(async () => { await doc!.commenting!.add(async () => ({ ok: true, data: { threadId: 'T', commentId: 'C' } }) as OpResult<'addDraftThread'>); });
+    await act(async () => { await doc!.commenting!.writer!.call({ op: 'resolveThread', pr: PR, vars: { threadId: 'T' } }); });
+    await act(async () => { await submit!.gateway.call({ op: 'discardReview', pr: PR, vars: { reviewId: 'R1' } }); });
+    expect(seen.filter(([op]) => CATALOG[op].write)).toEqual([
+      ['createPendingReview', { account: 'octo' }], ['resolveThread', { account: 'octo' }], ['discardReview', { account: 'octo' }],
+    ]);
+    expect(seen.filter(([op]) => !CATALOG[op].write).every(([, opts]) => opts === undefined)).toBe(true);
+  } finally {
+    vi.doUnmock('../review/SubmitPanel');
+  }
+});
+
+const keyFor = (login: string): VaultStatus => ({ locked: false, configured: true, owners: [{ owner: 'acme', login, kind: 'fine-grained' }] });
+
+test('R289: a submit clicked under one account sends its writes as that account when the page hears of another during its reads', async () => {
+  const seen: Array<[OpName, unknown]> = [];
+  let gate: Promise<void> | null = null;
+  let open!: () => void;
+  const base = gateway({ threads: [draftThread] });
+  const gw: Gateway = {
+    async call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>> {
+      seen.push([req.op, opts]);
+      if (req.op === 'getPullRequest' && gate) { const g = gate; gate = null; await g; }
+      if (req.op === 'createPendingReview') return { ok: true, data: { reviewId: 'R1' } } as OpResult<N>;
+      if (req.op === 'submitReview') return { ok: true, data: {} } as OpResult<N>;
+      return base.call(req);
+    },
+  };
+  const { PrPage } = await import('./PrPage');
+  const render = (v: VaultStatus) => act(async () => { root.render(<PrPage gateway={gw} mode="vault" pr={PR} vault={v} appSlug={null} onOpenKeys={() => {}} />); });
+  await render(keyFor('Alice'));
+  await settle();
+  act(() => opener()!.click());
+  gate = new Promise((r) => { open = r; });
+  const send = [...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === 'Submit review')!;
+  act(() => send.click());
+  await settle();
+  await render(keyFor('Bob')); // while the submit reads the head; the page reads the PR again as Bob
+  await settle();
+  open();
+  await settle();
+  expect(seen.filter(([op]) => CATALOG[op].write)).toEqual([['createPendingReview', { account: 'alice' }], ['submitReview', { account: 'alice' }]]);
+});
+
+test('R289: while the page is read again after a key change, its writes and pending review stay the shown data\'s account\'s, then move to the new one', async () => {
+  let submit: SubmitReviewProps | undefined;
+  vi.doMock('../review/SubmitPanel', () => ({ SubmitReview: (p: SubmitReviewProps) => { submit = p; return null; } }));
+  try {
+    const seen: Array<[OpName, unknown]> = [];
+    let held: (() => void) | null = null;
+    let hold = false;
+    let holder = 'alice'; // whose key the vault holds: reads are answered for that account
+    const base = gateway({ threads: [draftThread] });
+    const gw: Gateway = {
+      async call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>> {
+        if (CATALOG[req.op].write) { seen.push([req.op, opts]); return { ok: true, data: {} } as OpResult<N>; }
+        if (req.op === 'listThreads' && hold) { hold = false; await new Promise<void>((r) => { held = r; }); }
+        if (req.op === 'getPendingReview') {
+          return { ok: true, data: { reviewId: holder === 'alice' ? 'R_ALICE' : 'R_BOB', commitOid: HEAD, draftCount: 2 } } as OpResult<N>;
+        }
+        return base.call(req);
+      },
+    };
+    const discard = () => act(async () => { await submit!.gateway.call({ op: 'discardReview', pr: PR, vars: { reviewId: 'R1' } }); });
+    const { PrPage } = await import('./PrPage');
+    const render = (v: VaultStatus) => act(async () => { root.render(<PrPage gateway={gw} mode="vault" pr={PR} vault={v} appSlug={null} onOpenKeys={() => {}} />); });
+    await render(keyFor('Alice'));
+    await settle();
+    expect(submit!.reviewId).toBe('R_ALICE');
+    hold = true;
+    holder = 'bob';
+    await render(keyFor('Bob'));
+    await settle();
+    expect(held).not.toBeNull(); // Bob's read of the threads is still out: the page shows what was read as Alice
+    expect(submit!.reviewId).toBe('R_ALICE');
+    await discard();
+    held!();
+    await settle();
+    expect(submit!.reviewId).toBe('R_BOB');
+    await discard();
+    expect(seen).toEqual([['discardReview', { account: 'alice' }], ['discardReview', { account: 'bob' }]]);
+  } finally {
+    vi.doUnmock('../review/SubmitPanel');
+  }
 });

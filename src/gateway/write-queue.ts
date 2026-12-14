@@ -36,6 +36,21 @@ async function untilAborted(wait: Promise<void>, signal?: AbortSignal): Promise<
   }
 }
 
+/**
+ * R289: every write goes with `account`, the account it must run as; reads go as they are, with whatever key the vault
+ * holds. The pull request page hands this to what writes, made again only when the account changes, so each write of an
+ * action (every write of a submit too) carries the account the page showed when the reader acted, not the one current
+ * when it reaches the queue. A write built on a read the vault answered with another account's key names an account
+ * that key does not belong to, so the vault refuses it.
+ */
+export function writesAs(gw: Gateway, account: string): Gateway {
+  return {
+    call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>> {
+      return CATALOG[req.op].write ? gw.call(req, { ...opts, account }) : gw.call(req, opts);
+    },
+  };
+}
+
 export function withWriteQueue(gw: Gateway, o: WriteQueueOptions): Gateway {
   const now = o.now ?? (() => Date.now());
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -45,6 +60,8 @@ export function withWriteQueue(gw: Gateway, o: WriteQueueOptions): Gateway {
     async call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>> {
       if (!CATALOG[req.op].write) return gw.call(req);
       const signal = opts?.signal;
+      // R289: the account the caller gave (the pull request page's, when the reader acted) goes with every try.
+      const pinned: CallOptions | undefined = opts?.account === undefined ? undefined : { account: opts.account };
       const cancelled = (): OpResult<N> => ({ ok: false, error: gwError('cancelled') });
       if (signal?.aborted) return cancelled();
       try {
@@ -53,7 +70,7 @@ export function withWriteQueue(gw: Gateway, o: WriteQueueOptions): Gateway {
           try {
             for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
               if (signal?.aborted) return cancelled();
-              result = await gw.call(req);
+              result = await gw.call(req, pinned);
               if (result.ok || result.error.code !== 'rate_limited' || attempt === MAX_TRIES) break;
               // Never sooner than the limiter's own spacing, whatever GitHub says.
               const waitMs = Math.max(MIN_SPACING_MS, (result.error.retryAfterSec ?? DEFAULT_RETRY_SEC) * 1000);

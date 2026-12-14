@@ -1,7 +1,12 @@
 // Message protocol between the app and the vault's gateway frame. Dependency-free (also bundled into the vault).
 import type { GatewayError, OpRequest, OpResult } from './gateway/types';
 
-export const PORT_MESSAGE_VERSION = 1;
+/**
+ * 2 (R289): an op may name the account its write runs as, and the vault refuses a write that names none. An app and a
+ * vault built apart (one deployed before the other) then fail at the handshake, which the app shows as the vault being
+ * unavailable, instead of every write going unanswered or being refused.
+ */
+export const PORT_MESSAGE_VERSION = 2;
 export const MAX_MESSAGE_BYTES = 512 * 1024;
 
 export type VaultOwner = { owner: string; login: string; kind: 'fine-grained' | 'classic' };
@@ -13,7 +18,8 @@ export type VaultEventName = 'locked' | 'unlocked' | 'keysChanged';
  * nothing and is answered with the status afterwards. A page that should not have the port gains nothing from it but
  * making the person unlock again.
  */
-export type VaultRequest = { id: number; kind: 'op'; req: OpRequest } | { id: number; kind: 'status' } | { id: number; kind: 'lock' };
+/** `account` (R289): the GitHub account a write must run as; the vault refuses a write without one. */
+export type VaultRequest = { id: number; kind: 'op'; req: OpRequest; account?: string } | { id: number; kind: 'status' } | { id: number; kind: 'lock' };
 export type VaultResponse = { id: number; result: OpResult | VaultStatus };
 export type VaultEvent = { kind: 'event'; event: VaultEventName };
 
@@ -23,6 +29,14 @@ const KINDS = ['fine-grained', 'classic'];
 /** GitHub's rule: 1-39 characters, letters, digits and single hyphens, never starting or ending with a hyphen. */
 export function isValidOwner(x: unknown): x is string {
   return typeof x === 'string' && /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(x) && x.length <= 39;
+}
+
+/**
+ * R289: a login as the vault stores it (what GitHub's viewer query returned when the key was added): 1 to 100
+ * characters. Not today's sign-up rule: older and company-managed accounts have logins outside it.
+ */
+function isAccount(x: unknown): x is string {
+  return typeof x === 'string' && x.length >= 1 && x.length <= 100;
 }
 
 export const EVENT_NAMES: readonly string[] = ['locked', 'unlocked', 'keysChanged'];
@@ -46,7 +60,10 @@ export function isVaultRequest(x: unknown): x is VaultRequest {
   if (!isRecord(x) || !isId(x['id'])) return false;
   const keys = Object.keys(x);
   if (x['kind'] === 'status' || x['kind'] === 'lock') return keys.length === 2 && withinSize(x);
-  if (x['kind'] === 'op') return keys.length === 3 && keys.includes('req') && isRecord(x['req']) && withinSize(x);
+  if (x['kind'] === 'op') {
+    const withAccount = keys.length === 4 && keys.includes('account') && isAccount(x['account']);
+    return (keys.length === 3 || withAccount) && keys.includes('req') && isRecord(x['req']) && withinSize(x);
+  }
   return false;
 }
 

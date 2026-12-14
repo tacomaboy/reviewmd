@@ -18,6 +18,12 @@ export const MESSAGES: Record<GatewayErrorCode, string> = {
   cancelled: 'Cancelled before it was sent.',
 };
 
+/**
+ * A write refused just before it was sent, because the key for its owner was locked, removed or replaced while it waited
+ * its turn, or now belongs to another account than the one the write was asked for as (R285, R289).
+ */
+export const KEY_CHANGED = 'Your keys were locked or changed while this was waiting, so it was not sent. Try again.';
+
 export function gwError(code: GatewayErrorCode, extra: Partial<Omit<GatewayError, 'code'>> = {}): GatewayError {
   return { code, message: MESSAGES[code], ...extra };
 }

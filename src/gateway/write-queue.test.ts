@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import type { Gateway, GatewayError, OpRequest, OpResult } from '../../shared/gateway/types';
-import { withWriteQueue } from './write-queue';
+import { withWriteQueue, writesAs } from './write-queue';
 
 type Fake = { call(r: OpRequest): Promise<OpResult> };
 const queue = (fake: Fake, o: Parameters<typeof withWriteQueue>[1]) => withWriteQueue(fake as Gateway, o);
@@ -35,6 +35,31 @@ describe('withWriteQueue', () => {
     expect(starts).toHaveLength(3);
     expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(1000);
     expect(starts[2]! - starts[1]!).toBeGreaterThanOrEqual(1000);
+  });
+
+  test('R289: a write carries the account its caller gave on every try, and none when it was given none; reads carry none', async () => {
+    const c = clock();
+    const seen: Array<[string, unknown]> = [];
+    const answers = [rl(30), good, good];
+    const inner = { async call(r: OpRequest, opts?: unknown) { seen.push([r.op, opts]); return r.op === 'getViewer' ? good : answers.shift()!; } };
+    const gw = queue(inner, { onSlowDown() {}, now: c.now, sleep: c.sleep });
+    const signal = new AbortController().signal;
+    expect((await gw.call(write(1), { account: 'amy', signal })).ok).toBe(true);
+    await gw.call(read);
+    await gw.call(write(2)); // the vault refuses a write that names no account
+    expect(seen).toEqual([['replyToThread', { account: 'amy' }], ['replyToThread', { account: 'amy' }], ['getViewer', undefined], ['replyToThread', undefined]]);
+  });
+
+  test('R289: writesAs stamps every write with the account and keeps its other options; reads go as they are', async () => {
+    const seen: Array<[string, unknown]> = [];
+    const inner = { async call(r: OpRequest, opts?: unknown) { seen.push([r.op, opts]); return good; } } as Gateway;
+    const signal = new AbortController().signal;
+    const gw = writesAs(inner, 'amy');
+    await gw.call(write(1), { signal });
+    await gw.call(write(2));
+    await gw.call(read);
+    await gw.call(read, { signal });
+    expect(seen).toEqual([['replyToThread', { signal, account: 'amy' }], ['replyToThread', { account: 'amy' }], ['getViewer', undefined], ['getViewer', { signal }]]);
   });
 
   test('reads pass straight through, unqueued and unspaced', async () => {

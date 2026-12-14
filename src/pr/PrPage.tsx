@@ -14,6 +14,7 @@ import { InstallBanner, InstallLinks } from './InstallBanner';
 import { StateBanner } from './StateBanner';
 import { markdownFiles, prStates, type TokenKind } from './states';
 import { usePullRequest, type PrData } from './use-pull-request';
+import { writesAs } from '../gateway/write-queue';
 
 export type PrPageProps = {
   gateway: Gateway;
@@ -197,9 +198,14 @@ export function PrPage(p: PrPageProps) {
   // (other pending comments, other rights), so the page is read again rather than left showing the last account's.
   const keyLogin = p.vault?.owners.find((o) => o.owner.toLowerCase() === pr.owner.toLowerCase())?.login.toLowerCase() ?? '';
   const quietKey = `${p.vault?.locked ?? 'none'}:${hasKey}:${keyLogin}`;
-  const { load, reload, refreshThreads, newHead } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker', p.userKey ?? null);
+  const { load, reload, refreshThreads, newHead, loadedAs } = usePullRequest(gateway, pr, quietKey, p.mode === 'worker', p.userKey ?? null, keyLogin);
   const headOid = load.status === 'ready' ? load.data.info.headOid : undefined;
-  const { reviewId, hasPending, forceFile, newerReview, add, forget, recheck, draftCount: reviewDrafts } = usePendingReview(gateway, pr, headOid, keyLogin ? `${p.userKey ?? ''}:${keyLogin}` : p.userKey);
+  // R289: with your own key, what writes gets a gateway that sends, with every write, the account whose key read what the
+  // page shows. During the quiet reload after a key change that is still the old account, so a write made then is refused
+  // and sent again once the page shows the new one. Loading keeps the plain gateway, so a key change reloads quietly.
+  const writer = useMemo(() => (loadedAs ? writesAs(gateway, loadedAs) : gateway), [gateway, loadedAs]);
+  // The pending review belongs to the same account, so it changes once, with the data, when the page shows the new one.
+  const { reviewId, hasPending, forceFile, newerReview, add, forget, recheck, draftCount: reviewDrafts } = usePendingReview(writer, pr, headOid, loadedAs ? `${p.userKey ?? ''}:${loadedAs}` : p.userKey);
   // R188: what each opened file turned out to be, for this PR at this head, in memory only.
   const prKey = `${pr.owner}/${pr.repo}#${pr.number}`.toLowerCase();
   const [outcomes, setOutcomes] = useState<{ key: string; map: ReadonlyMap<string, FileOutcome> }>(() => ({ key: '', map: NO_OUTCOMES }));
@@ -277,14 +283,14 @@ export function PrPage(p: PrPageProps) {
     const pending = hasPending === true || draftCount > 0;
     content = (
       <>
-        {states.canComment ? <SubmitReview gateway={gateway} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
+        {states.canComment ? <SubmitReview gateway={writer} pr={pr} headOid={data.info.headOid} viewerDidAuthor={data.info.viewerDidAuthor}
           files={data.files} incomplete={data.incomplete} outcomes={fileOutcomes} draftCount={shownDrafts} hasPending={pending}
           reviewId={reviewId} forget={forget} refreshThreads={refreshThreads} userKey={p.userKey} /> : null}
         {states.reasons.includes('app_not_installed') ? <InstallBanner owner={pr.owner} appSlug={p.appSlug} /> : null}
         <StateBanner reasons={states.reasons} />
         {p.file !== undefined ? (
           <OpenFile gateway={gateway} pr={pr} file={p.file} data={data} userKey={p.userKey} onOutcome={reportOutcome} commenting={states.canComment ? {
-            add, forceFile, newerReview, refreshThreads, participants: data.info.participants, hasPending: pending,
+            add, forceFile, newerReview, refreshThreads, participants: data.info.participants, hasPending: pending, writer,
           } : undefined} />
         ) : (
           <FileList pr={pr} files={data.files} counts={data.counts} incomplete={data.incomplete} />

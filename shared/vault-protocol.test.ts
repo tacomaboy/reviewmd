@@ -28,6 +28,18 @@ describe('protocol validators', () => {
     expect(isVaultRequest([])).toBe(false);
   });
 
+  test('R289: an op request may carry the account its write must run as: a login as the vault stores it, nothing else', () => {
+    // Older and company-managed GitHub accounts have logins outside today's sign-up rule (mona_octo, a--b, x-).
+    for (const account of ['octo-cat', 'mona_octo', 'a--b', 'x-', 'a'.repeat(100)]) {
+      expect(isVaultRequest({ id: 1, kind: 'op', req: REQ, account })).toBe(true);
+    }
+    for (const account of ['', 'a'.repeat(101), 1, null, undefined, {}]) {
+      expect(isVaultRequest({ id: 1, kind: 'op', req: REQ, account })).toBe(false);
+    }
+    expect(isVaultRequest({ id: 1, kind: 'op', req: REQ, account: 'octo', extra: 1 })).toBe(false);
+    expect(isVaultRequest({ id: 1, kind: 'status', account: 'octo' })).toBe(false);
+  });
+
   test('reject payloads over 512 KiB measured in UTF-8 bytes', () => {
     const base = JSON.stringify({ id: 1, kind: 'op', req: { vars: { text: '' } } }).length;
     const n = MAX_MESSAGE_BYTES - base;

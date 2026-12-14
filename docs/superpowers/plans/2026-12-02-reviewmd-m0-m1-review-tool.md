@@ -592,7 +592,7 @@ test('session mode never writes tokens to IndexedDB', …);
 - Consumes: Task 4 `createExecutor` and `validateRequest`; Task 10 `Wallet` and `VaultStore`.
 - Produces:
   - Protocol:
-    - Window message `{ type: 'rmd-port', v: 1 }`, carrying `port2`, sent from the app to the frame with targetOrigin `VAULT_ORIGIN`.
+    - Window message `{ type: 'rmd-port', v: 2 }` (1 until R289, when an op began to name its account), carrying `port2`, sent from the app to the frame with targetOrigin `VAULT_ORIGIN`.
     - Port requests: `{ id: number; kind: 'op'; req: OpRequest } | { id; kind: 'status' } | { id; kind: 'openKeys'; owner?: string }`.
     - Port responses: `{ id; result: OpResult | VaultStatus }`.
     - Port events: `{ kind: 'event'; event: 'locked' | 'unlocked' | 'keysChanged' }`.

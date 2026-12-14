@@ -366,7 +366,7 @@ export async function mountKeysUi(root: HTMLElement, deps: KeysUiDeps): Promise<
     );
     wireSignOut();
 
-    /** Saved keys plus the memory-only keys every vault page shares, one row per owner (saved wins). */
+    /** Saved keys plus the memory-only keys every vault page shares, one row per owner: the copy in use (R289). */
     const renderOwners = async () => {
       const rows: Row[] = await wallet.listOwners();
       ownerList.replaceChildren(rows.length === 0 ? h('p', {}, 'No keys yet.') : h('ul', { 'data-role': 'owners' }, ...rows.map(ownerRow)));

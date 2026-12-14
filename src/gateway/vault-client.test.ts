@@ -10,7 +10,7 @@ type Posted = { data: unknown; targetOrigin: string; port: MessagePort };
 let mount: HTMLElement;
 let posted: Posted[];
 let vaultSide: MessagePort | null;
-let received: { id: number; kind: string; req?: unknown }[];
+let received: { id: number; kind: string; req?: unknown; account?: unknown }[];
 
 /** Stand in for the frame: capture the handshake and keep port2 as "the vault's end". */
 function installFrameStub() {
@@ -66,7 +66,7 @@ describe('vault client', () => {
     expect(iframe.getAttribute('title')).toBe('Review-MD key vault');
     expect(iframe.hasAttribute('hidden')).toBe(true);
     expect(posted).toHaveLength(1);
-    expect(posted[0]!.data).toEqual({ type: 'rmd-port', v: 1 });
+    expect(posted[0]!.data).toEqual({ type: 'rmd-port', v: 2 });
     expect(posted[0]!.targetOrigin).toBe(VAULT);
   });
 
@@ -82,6 +82,15 @@ describe('vault client', () => {
     reply({ id: received[0]!.id, result: { ok: false, error: { code: 'locked', message: 'm', owner: 'acme' } } });
     expect(await a).toEqual({ ok: false, error: { code: 'locked', message: 'm', owner: 'acme' } });
     expect(await b).toMatchObject({ ok: true, data: { login: 'second' } });
+  });
+
+  test('R289: an op carries the account it was given, and no account field at all when it was given none', async () => {
+    const { gw } = await start();
+    void gw.call(REQ, { account: 'octo' });
+    void gw.call(REQ);
+    await tick();
+    expect(received[0]).toMatchObject({ kind: 'op', req: REQ, account: 'octo' });
+    expect(Object.keys(received[1]!).sort()).toEqual(['id', 'kind', 'req']);
   });
 
   test('a request unanswered after 60 s resolves upstream, not a hung promise', async () => {

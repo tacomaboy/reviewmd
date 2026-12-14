@@ -56,6 +56,19 @@ describe('wallet', () => {
     expect(await w.tokenFor('acme')).toBe('supersecret');
   });
 
+  test('R289: with a saved key and a memory copy for one owner, the account listed is the one whose key is used', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('acme', { token: 'tok-alice', kind: 'fine-grained', login: 'alice' });
+    // Two Keys pages saving at once can leave both (one's save, the other's memory copy, received late).
+    store.session.putMem({ owner: 'acme', login: 'bob', kind: 'classic', token: 'tok-bob', until: (await store.getUnlocked())!.until });
+    expect(await w.keyFor('acme')).toEqual({ token: 'tok-bob', login: 'bob' });
+    expect(await w.listOwners()).toEqual([{ owner: 'acme', login: 'bob', kind: 'classic', persisted: false }]);
+    store.session.removeMem('acme');
+    expect(await w.keyFor('acme')).toEqual({ token: 'tok-alice', login: 'alice' });
+    expect(await w.listOwners()).toEqual([{ owner: 'acme', login: 'alice', kind: 'fine-grained', persisted: true }]);
+  });
+
   test('persisted token while locked: null, no throw; is readable again after unlock', async () => {
     await setUpPassphrase('pw pw pw', store);
     const w = createWallet(store);

@@ -80,7 +80,7 @@ function connect(f: ReturnType<typeof boot>) {
   const ch = new MessageChannel();
   const inbox: unknown[] = [];
   ch.port2.onmessage = (e) => inbox.push(e.data);
-  f.post({ type: 'rmd-port', v: 1 }, { ports: [ch.port1] });
+  f.post({ type: 'rmd-port', v: 2 }, { ports: [ch.port1] });
   const ask = async (msg: unknown): Promise<VaultResponse | undefined> => {
     const before = inbox.length;
     ch.port2.postMessage(msg);
@@ -134,7 +134,7 @@ describe('gateway frame', () => {
       const chs = Array.from({ length: Math.max(b.ports ?? 1, 1) }, () => new MessageChannel());
       const inbox: unknown[] = [];
       chs[0]!.port2.onmessage = (e) => inbox.push(e.data);
-      f.post({ type: 'rmd-port', v: 1 }, { origin: b.origin, ...('source' in b ? { source: b.source } : {}), ports: chs.slice(0, b.ports ?? 1).map((c) => c.port1) });
+      f.post({ type: 'rmd-port', v: 2 }, { origin: b.origin, ...('source' in b ? { source: b.source } : {}), ports: chs.slice(0, b.ports ?? 1).map((c) => c.port1) });
       chs[0]!.port2.postMessage({ id: 1, kind: 'status' });
       await tick();
       expect(inbox).toEqual([]);
@@ -144,7 +144,7 @@ describe('gateway frame', () => {
     expect((await app.ask({ id: 1, kind: 'status' }))?.id).toBe(1);
   });
 
-  test('ignores a second rmd-port message after one was accepted, and wrong version', async () => {
+  test('ignores a second rmd-port message after one was accepted, and another version (1, before ops named their account)', async () => {
     const f = boot();
     const first = connect(f);
     const second = connect(f);
@@ -154,7 +154,7 @@ describe('gateway frame', () => {
     const ch = new MessageChannel();
     const inbox: unknown[] = [];
     ch.port2.onmessage = (e) => inbox.push(e.data);
-    f2.post({ type: 'rmd-port', v: 2 }, { ports: [ch.port1] });
+    f2.post({ type: 'rmd-port', v: 1 }, { ports: [ch.port1] });
     ch.port2.postMessage({ id: 1, kind: 'status' });
     await tick();
     expect(inbox).toEqual([]);
@@ -183,6 +183,49 @@ describe('gateway frame', () => {
     expect(fetchCalls[0]!.headers['authorization']).toBe('Bearer github_pat_SECRET');
     expect(fetchCalls[0]!.headers['user-agent']).toBeUndefined();
     expect(JSON.stringify(app.inbox)).not.toContain('SECRET');
+  });
+
+  describe('R289: a write runs only as the account the app asked for it as', () => {
+    const KEY_CHANGED = { ok: false, error: { code: 'unauthorized', message: 'Your keys were locked or changed while this was waiting, so it was not sent. Try again.', owner: 'acme' } };
+
+    test('the same account, in any case, runs; a read needs no account', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_amy', kind: 'fine-grained', login: 'Amy' });
+      const app = connect(boot());
+      expect((await app.ask({ id: 1, kind: 'op', req: RESOLVE, account: 'amy' }))?.result).toMatchObject({ ok: true });
+      expect((await app.ask({ id: 2, kind: 'op', req: GET_VIEWER }))?.result).toMatchObject({ ok: true });
+      expect(fetchCalls.filter((x) => x.mutation).map((x) => x.headers['authorization'])).toEqual(['Bearer github_pat_amy']);
+    });
+
+    test('a write asked for as one account, when the key now belongs to another, is refused before anything is sent', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_bob', kind: 'fine-grained', login: 'bob' }); // replaced while it waited
+      const app = connect(boot());
+      expect((await app.ask({ id: 1, kind: 'op', req: RESOLVE, account: 'amy' }))?.result).toEqual(KEY_CHANGED);
+      expect(fetchCalls).toEqual([]);
+    });
+
+    test('a key replaced between the account check and the write being admitted is refused; nothing is sent', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_amy', kind: 'fine-grained', login: 'amy' });
+      const real = wallet;
+      wallet = { ...real, async keyFor(owner) {
+        const k = await real.keyFor(owner);
+        await real.put('acme', { token: 'github_pat_bob', kind: 'fine-grained', login: 'bob' }); // right after the read
+        return k;
+      } };
+      const app = connect(boot());
+      expect((await app.ask({ id: 1, kind: 'op', req: RESOLVE, account: 'amy' }))?.result).toEqual(KEY_CHANGED);
+      expect(fetchCalls).toEqual([]);
+    });
+
+    test('a write with no account is refused before anything is sent', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_amy', kind: 'fine-grained', login: 'amy' });
+      const app = connect(boot());
+      expect((await app.ask({ id: 1, kind: 'op', req: RESOLVE }))?.result).toEqual(KEY_CHANGED);
+      expect(fetchCalls).toEqual([]);
+    });
   });
 
   test('GitHub 401 maps to unauthorized with the owner', async () => {
@@ -517,7 +560,7 @@ describe('gateway frame', () => {
         expect(done()).toBe(true);
       };
       const answered = () => app.inbox.find((m) => typeof m === 'object' && m !== null && (m as { id?: number }).id === 1) as VaultResponse | undefined;
-      void app.ask({ id: 1, kind: 'op', req: RESOLVE });
+      void app.ask({ id: 1, kind: 'op', req: RESOLVE, account: 'amy' });
       await until(() => fetchCalls.length > 0); // the ownership check ran: the write is queued
       await new Promise((r) => setTimeout(r, 0));
       session.lock();
@@ -535,13 +578,13 @@ describe('gateway frame', () => {
       const app = connect(boot(fakeWindow(), APP, new WriteLimiter({ ...VAULT_WRITE_LIMITS, now: c.now, sleep: c.sleep })));
       mutationStatus = 429;
       fetchHeaders = { 'retry-after': '30' };
-      const first = await app.ask({ id: 1, kind: 'op', req: RESOLVE });
+      const first = await app.ask({ id: 1, kind: 'op', req: RESOLVE, account: 'amy' });
       expect(first?.result).toMatchObject({ ok: false, error: { code: 'rate_limited', retryAfterSec: 30 } });
       const sent = fetchCalls.filter((x) => x.mutation).length;
       expect(sent).toBe(1);
       mutationStatus = null;
       // A page that ignores the answer and writes again straight away (it posts to the port, past the app's own queue).
-      const second = await app.ask({ id: 2, kind: 'op', req: RESOLVE });
+      const second = await app.ask({ id: 2, kind: 'op', req: RESOLVE, account: 'amy' });
       expect(second?.result).toMatchObject({ ok: false, error: { code: 'rate_limited' } });
       expect((second!.result as { error: { retryAfterSec?: number } }).error.retryAfterSec).toBeGreaterThan(0);
       expect(fetchCalls.filter((x) => x.mutation).length).toBe(sent);

@@ -3,7 +3,7 @@ import {
   decodeResponse, errorFromResponse, gqlEnvelopeError, nextPageFromLink, parseInstallations, parseNodeCheck, parsePullRequest,
   type DecodeCtx,
 } from './decode';
-import { GatewayFailure, fail, gwError } from './errors';
+import { GatewayFailure, KEY_CHANGED, fail, gwError } from './errors';
 import * as Q from './queries';
 import type { WriteLimiter } from './limiter';
 import type {
@@ -35,6 +35,11 @@ export type ExecutorOptions = {
 
 export type Executor = Gateway & {
   /**
+   * `call`, admitted only with `key`: the key the caller read for the PR's owner, with the account it checked. Any other
+   * key is refused as a changed key (R289: the vault reads a key and its account together, then runs the write with it).
+   */
+  callWithKey<N extends OpName>(req: OpRequest<N>, key: string): Promise<OpResult<N>>;
+  /**
    * Same pipeline as `call` (validate, bind, ownership, write limiter, prepare, fetch) for ops whose catalog entry has
    * `stream: true`. A 2xx returns the upstream Response with its body unread; anything else is an error mapped by the
    * same rules as `call`. A non-stream op is `invalid`.
@@ -56,8 +61,6 @@ export type Executor = Gateway & {
 const enc = encodeURIComponent;
 const encPath = (p: string) => p.split('/').map(enc).join('/');
 
-/** A write refused just before sending because the keys were locked, removed or replaced while it waited its turn. */
-const KEY_CHANGED = 'Your keys were locked or changed while this was waiting, so it was not sent. Try again.';
 
 export function createExecutor(o: ExecutorOptions): Executor {
   const origin = o.apiOrigin.replace(/\/+$/, '');
@@ -294,13 +297,14 @@ export function createExecutor(o: ExecutorOptions): Executor {
   // ---------- the full executor ----------
 
   /** Validate -> token -> bind -> ownership -> prepare. The one front half of both `call` and `callStream`. */
-  async function admit(raw: unknown, wantStream: boolean): Promise<{ ok: false; error: GatewayError } | { ok: true; req: OpRequest; token: string; account: string; up: UpstreamRequest }> {
+  async function admit(raw: unknown, wantStream: boolean, key?: string): Promise<{ ok: false; error: GatewayError } | { ok: true; req: OpRequest; token: string; account: string; up: UpstreamRequest }> {
     const v = validateRequest(raw);
     if (!v.ok) return { ok: false, error: { code: 'invalid', message: v.message } };
     const req = v.req;
     const spec = CATALOG[req.op];
     if (wantStream && !spec.stream) return { ok: false, error: gwError('invalid') };
     const token = await requireToken(req.pr);
+    if (key !== undefined && token !== key) fail('unauthorized', { owner: req.pr.owner, message: KEY_CHANGED });
     const account = await accountOf(token);
     scopeKnownIds(req.pr, account);
     const binding = spec.bind ? await bind(req.pr, token, account, req.op === 'submitReview' || req.op === 'compareHeads') : null;
@@ -336,8 +340,18 @@ export function createExecutor(o: ExecutorOptions): Executor {
     };
   }
 
-  async function run(raw: unknown): Promise<OpResult> {
-    const a = await admit(raw, false);
+  /** A refusal becomes its error; anything else thrown becomes `upstream`. */
+  async function guarded(fn: () => Promise<OpResult>): Promise<OpResult> {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof GatewayFailure) return { ok: false, error: e.toError() };
+      return { ok: false, error: gwError('upstream') };
+    }
+  }
+
+  async function run(raw: unknown, key?: string): Promise<OpResult> {
+    const a = await admit(raw, false, key);
     if (!a.ok) return a;
     const { req, token, account, up } = a;
     const exchange = async (): Promise<OpResult> => {
@@ -387,12 +401,10 @@ export function createExecutor(o: ExecutorOptions): Executor {
 
   return {
     async call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
-      try {
-        return (await run(req)) as OpResult<N>;
-      } catch (e) {
-        if (e instanceof GatewayFailure) return { ok: false, error: e.toError() };
-        return { ok: false, error: gwError('upstream') };
-      }
+      return guarded(() => run(req)) as Promise<OpResult<N>>;
+    },
+    async callWithKey<N extends OpName>(req: OpRequest<N>, key: string): Promise<OpResult<N>> {
+      return guarded(() => run(req, key)) as Promise<OpResult<N>>;
     },
     async callStream(req: unknown) {
       try {

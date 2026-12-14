@@ -60,7 +60,7 @@ describe('document commenting', () => {
   async function open(text: string, options: { patch?: string | null; responses?: OpResult<'addDraftThread'>[]; canComment?: boolean; forceFile?: boolean;
     forceFileOnAdd?: boolean | (() => boolean);
     createEditor?: typeof createReviewEditor; hold?: boolean | (() => Promise<OpResult<'addDraftThread'>>); newerReview?: boolean;
-    userKey?: string } = {}) {
+    userKey?: string; viaWriter?: string[] } = {}) {
     const writes: OpRequest<'addDraftThread'>['vars'][] = [];
     const signals: (AbortSignal | undefined)[] = [];
     const responses = [...(options.responses ?? [])];
@@ -81,6 +81,7 @@ describe('document commenting', () => {
       participants: ['alice'], refreshThreads, forceFile: options.forceFile ?? false, newerReview: options.newerReview,
       add: (write) => write('review', typeof options.forceFileOnAdd === 'function'
         ? options.forceFileOnAdd() : options.forceFileOnAdd ?? options.forceFile ?? false),
+      ...(options.viaWriter ? { writer: { call: (req, opts) => { options.viaWriter!.push(req.op); return gateway.call(req, opts); } } as Gateway } : {}),
     };
     const deps = { guard: guarded, createEditor: options.createEditor };
     const userKey = options.userKey;
@@ -130,6 +131,17 @@ describe('document commenting', () => {
     await reload([lineThread(3, { id: saved.data.threadId })]);
     expect(host.querySelector(`[data-review-card="${saved.data.threadId}"]`)).not.toBeNull();
     expect(document.activeElement).toBe(opener);
+  });
+
+  test('R289: the comments write through the page\'s writer when it gives one', async () => {
+    const viaWriter: string[] = [];
+    const { writes } = await open('one\n\ntwo', { viaWriter });
+    const two = host.querySelector('.ProseMirror p:last-child')!.firstChild!;
+    await select(two, 1, two, 3);
+    await click('Comment');
+    await post('A line comment');
+    expect(writes).toHaveLength(1);
+    expect(viaWriter).toEqual(['addDraftThread']);
   });
 
   test('F-41: cancelling a new comment while it waits to be sent stops the write', async () => {

@@ -100,7 +100,7 @@ export function App() {
   } else if (phase === 'vault-unavailable') {
     body = (
       <div className="panel">
-        <p role="alert">The key vault isn't responding.</p>
+        <p role="alert">The key vault isn't responding. Try again, and if it still doesn't answer, reload this page.</p>
         <button type="button" onClick={gw.retry}>Try again</button>
       </div>
     );

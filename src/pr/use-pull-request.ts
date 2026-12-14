@@ -134,11 +134,13 @@ type RefreshThreads = (fromDigest?: boolean) => Promise<boolean>;
  * The result is kept with the PR it belongs to, so a different PR reads as loading on the very first render (never the last PR's data).
  * While loaded, it polls the PR (R204): changed threads are read again in place, and a new head is reported as `newHead`.
  */
-export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false, userKey?: string | null): {
+export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: string, installCheck = false, userKey?: string | null, readAs?: string): {
   load: PrLoad; reload(): void; refreshThreads(): void; newHead: string | null;
+  /** R289: `readAs` as it was when the load on screen was read (with your own key, the account whose key read it). */
+  loadedAs: string | undefined;
 } {
   const [done, setDone] = useState<{
-    id: string; gateway: Gateway; result: Exclude<PrLoad, { status: 'loading' }>; refreshThreads: RefreshThreads;
+    id: string; gateway: Gateway; result: Exclude<PrLoad, { status: 'loading' }>; refreshThreads: RefreshThreads; readAs: string | undefined;
   } | null>(null);
   const [attempt, setAttempt] = useState(0);
   /** The new head the poller saw, kept with the load it was seen for (that load's refreshThreads). */
@@ -192,10 +194,10 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
 
     void loadPullRequest(gateway, ref, ctl.signal, installCheck).then((r) => {
       if (r.status === 'ready') headOnScreen = r.data.info.headOid;
-      if (!ctl.signal.aborted && r.status !== 'cancelled') setDone({ id, gateway, result: r, refreshThreads });
+      if (!ctl.signal.aborted && r.status !== 'cancelled') setDone({ id, gateway, result: r, refreshThreads, readAs });
     });
     return () => ctl.abort();
-  }, [gateway, owner, repo, number, id, reloadKey, attempt, installCheck]);
+  }, [gateway, owner, repo, number, id, reloadKey, attempt, installCheck, readAs]);
 
   const reload = useCallback(() => { setDone(null); setMoved(null); setAttempt((n) => n + 1); }, []);
   const current = done !== null && done.id === id && done.gateway === gateway ? done : null;
@@ -241,5 +243,5 @@ export function usePullRequest(gateway: Gateway | null, pr: PrRef, reloadKey?: s
   }, [gateway, owner, repo, number, id, userKey, loadToken, loadedHead]);
 
   const newHead = moved !== null && loadToken !== null && moved.load === loadToken ? moved.oid : null;
-  return { load, reload, refreshThreads, newHead };
+  return { load, reload, refreshThreads, newHead, loadedAs: current?.readAs };
 }

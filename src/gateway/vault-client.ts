@@ -1,7 +1,7 @@
 // The app's side of the key vault. The app never sees a token: it sends { op, pr, vars } over a private MessageChannel
 // port to the hidden vault frame, which runs the gateway executor with the stored key.
 import { validatePr } from '../../shared/gateway/catalog';
-import type { Gateway, GatewayError, PrRef, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
+import type { CallOptions, Gateway, GatewayError, PrRef, OpName, OpRequest, OpResult } from '../../shared/gateway/types';
 import {
   PORT_MESSAGE_VERSION, isOpResult, isValidOwner, isVaultEvent, isVaultResponse, isVaultStatus,
   type VaultEventName, type VaultStatus,
@@ -154,8 +154,8 @@ export function createVaultGateway(o: VaultGatewayOptions): Promise<VaultGateway
   }
 
   const gateway: VaultGateway = {
-    call<N extends OpName>(req: OpRequest<N>): Promise<OpResult<N>> {
-      return send('op', { req }, upstream) as Promise<OpResult<N>>;
+    call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>> {
+      return send('op', opts?.account === undefined ? { req } : { req, account: opts.account }, upstream) as Promise<OpResult<N>>;
     },
     async status() {
       const s = await send<VaultStatus | null>('status', {}, () => null);

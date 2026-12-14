@@ -80,7 +80,7 @@ test('a page on another origin that frames gateway.html gets nothing back', asyn
     const got: unknown[] = [];
     ch.port1.onmessage = (e) => got.push(e.data);
     window.addEventListener('message', (e) => got.push(e.data));
-    frame.contentWindow!.postMessage({ type: 'rmd-port', v: 1 }, vault, [ch.port2]);
+    frame.contentWindow!.postMessage({ type: 'rmd-port', v: 2 }, vault, [ch.port2]);
     ch.port1.postMessage({ id: 1, kind: 'status' });
     await new Promise((r) => setTimeout(r, 1000));
     return got;

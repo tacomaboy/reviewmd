@@ -838,15 +838,15 @@ describe('keys held only in memory, shared between vault pages (R68, F-36)', () 
     expect(posted).toEqual([]);
   });
 
-  test('a key that arrived before the keys screen opened is listed once it opens, merged with saved keys by owner', async () => {
+  test('a key that arrived before the keys screen opened is listed once it opens, merged with saved keys by owner (the copy in use)', async () => {
     await mount();
     await setUpAndAdd('acme'); // saved key for acme
-    await hear(memToken({ owner: 'ACME' }), memToken({ owner: 'other' }), { type: 'keysChanged' }); // same owner, other case: one row, the saved one
+    await hear(memToken({ owner: 'ACME' }), memToken({ owner: 'other' }), { type: 'keysChanged' }); // same owner, other case: one row, the memory copy the vault uses (R289)
     await until(() => text().includes('other'));
     const rows = [...root.querySelectorAll('[data-role="owners"] li')];
     expect(rows.length).toBe(2);
     expect(rows.filter((r) => /acme/i.test(r.textContent ?? '')).length).toBe(1);
-    expect(rows.find((r) => /acme/i.test(r.textContent ?? ''))!.textContent).toMatch(/saved on this device/);
+    expect(rows.find((r) => /acme/i.test(r.textContent ?? ''))!.textContent).toMatch(/this session only/);
     expect(root.innerHTML).not.toContain(TOKEN);
   });
 

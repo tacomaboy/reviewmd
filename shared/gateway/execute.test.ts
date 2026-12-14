@@ -731,6 +731,18 @@ describe('writes go through the limiter', () => {
     expect(edit.calls.map((c) => c.query)).toEqual([Q.RMD_node]);
   });
 
+  test('R289: callWithKey admits a call only with the key the caller read for the owner', async () => {
+    const routes = {
+      RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+      RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
+    };
+    const { x, calls } = executor(routes, { getToken: async () => 'tok_bob' });
+    expect(err(await x.callWithKey(R('resolveThread', { threadId: 'PRRT_1' }), 'tok_secret'))).toEqual({ code: 'unauthorized', owner: 'acme', message: 'Your keys were locked or changed while this was waiting, so it was not sent. Try again.' });
+    expect(calls).toEqual([]);
+    expect((await x.callWithKey(R('resolveThread', { threadId: 'PRRT_1' }), 'tok_bob')).ok).toBe(true);
+    expect(calls.filter((c) => c.query === Q.RMD_resolveThread)).toHaveLength(1);
+  });
+
   test('reads never touch the limiter', async () => {
     const { x } = executor({ RMD_getViewer: () => gql({ viewer: { login: 'me', databaseId: 1, avatarUrl: 'u' } }) },
       { limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 0, now: () => NOW, sleep: async () => {} }) });

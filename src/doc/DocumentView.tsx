@@ -30,6 +30,8 @@ export type DocumentViewProps = {
     blobSha: string; patch: string | null; add: AddToPendingReview; forceFile: boolean;
     /** F-15: the pending review started on newer commits than the version shown. */
     newerReview?: boolean;
+    /** R289: what the comments write through (with your own key, it sends the page's account); `gateway` when left out. */
+    writer?: Gateway;
   };
   userKey?: UserKey | null;
   /**
@@ -237,18 +239,18 @@ export function DocumentView({ gateway, pr, headOid, path, threads, commenting, 
     };
   }, [showingSource, cm, editor, renderedMarks, rendered]);
   const showSource = useCallback(() => setMode('source'), []);
-  const { participants, hasPending, refreshThreads, patch } = commenting ?? {};
+  const { participants, hasPending, refreshThreads, patch, writer } = commenting ?? {};
   const actions = useMemo<CommentActions | undefined>(() => {
     if (!participants || hasPending === undefined || !refreshThreads) return;
     const ref = { owner: pr.owner, repo: pr.repo, number: pr.number };
     return {
-      gateway, pr: ref, participants, hasPending, refreshThreads, keep: userKey ? { userKey, pr: ref } : undefined,
+      gateway: writer ?? gateway, pr: ref, participants, hasPending, refreshThreads, keep: userKey ? { userKey, pr: ref } : undefined,
       async searchMentionable(query) {
         const result = await gateway.call({ op: 'searchMentionable', pr: ref, vars: { query } });
         return result.ok ? result.data.users.map(({ login }) => login) : null;
       },
     };
-  }, [gateway, pr.owner, pr.repo, pr.number, participants, hasPending, refreshThreads, userKey]);
+  }, [gateway, writer, pr.owner, pr.repo, pr.number, participants, hasPending, refreshThreads, userKey]);
   const lineIndex = useMemo(() => buildLineIndex(patch == null ? null : parsePatch(patch)), [patch, path, headOid]);
   const gutter = useRef<CommentGutter>(null);
   const clickGutter = (pos: number, event: MouseEvent) => gutter.current?.click(pos, event) ?? false;

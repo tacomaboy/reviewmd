@@ -125,7 +125,14 @@ export type OpResult<N extends OpName = OpName> =
   | { ok: false; error: GatewayError };
 
 /** F-41: `signal` stops a write that has not been sent yet (still queued, or waiting to retry); one already sent cannot be called back. */
-export type CallOptions = { signal?: AbortSignal };
+export type CallOptions = {
+  signal?: AbortSignal;
+  /**
+   * Your own key only: the GitHub account a write must run as, the one the vault reported for the PR's owner when the
+   * write was asked for. The vault refuses the write if the key it now holds for that owner belongs to another (R289).
+   */
+  account?: string;
+};
 
 export interface Gateway {
   call<N extends OpName>(req: OpRequest<N>, opts?: CallOptions): Promise<OpResult<N>>;
