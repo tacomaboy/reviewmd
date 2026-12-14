@@ -664,6 +664,73 @@ describe('writes go through the limiter', () => {
     expect((await x.call(R('createPendingReview', { commitOid: HEAD }))).ok).toBe(true);
   });
 
+  test('a queued write goes out only with the key it was admitted with: one locked away or replaced while it waited is refused', async () => {
+    for (const later of [null, 'tok_other', 'tok_secret']) {
+      const limiter = new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 10 });
+      let release!: () => void;
+      const before = limiter.run(() => new Promise<void>((resolve) => { release = resolve; }));
+      let token: string | null = 'tok_secret';
+      const { x, calls } = executor({
+        RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+        RMD_resolveThread: () => gql({ resolveReviewThread: { thread: { isResolved: true } } }),
+      }, { limiter, getToken: async () => token });
+      const write = x.call(R('resolveThread', { threadId: 'PRRT_1' }));
+      // Admitted (the ownership check has run), so it now waits its turn behind the first write.
+      for (let i = 0; i < 100 && !calls.some((c) => c.query === Q.RMD_node); i++) await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      token = later; // the vault locks, or the key is replaced, while it waits
+      release();
+      await before;
+      const sent = () => calls.filter((c) => c.query === Q.RMD_resolveThread).length;
+      if (later === 'tok_secret') {
+        expect((await write).ok).toBe(true);
+        expect(sent()).toBe(1);
+      } else {
+        expect(err(await write)).toEqual({ code: 'unauthorized', owner: 'acme', message: 'Your keys were locked or changed while this was waiting, so it was not sent. Try again.' });
+        expect(sent()).toBe(0);
+      }
+    }
+  });
+
+  test('a queued write whose key is gone by its turn sends nothing more, not even its own check\'s read', async () => {
+    const limiter = new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 10 });
+    let release!: () => void;
+    const before = limiter.run(() => new Promise<void>((resolve) => { release = resolve; }));
+    let token: string | null = 'tok_secret';
+    const { x, calls } = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+      RMD_getPendingReview: () => pendingReview(false),
+      RMD_replyToThread: () => gql({ addPullRequestReviewThreadReply: { comment: { id: 'PRRC_9', state: 'SUBMITTED' } } }),
+    }, { limiter, getToken: async () => token });
+    const reply = x.call(R('replyToThread', { threadId: 'PRRT_1', body: 'x', expectedPending: false }));
+    for (let i = 0; i < 100 && !calls.some((c) => c.query === Q.RMD_node); i++) await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    token = null;
+    release();
+    await before;
+    expect(err(await reply).code).toBe('unauthorized');
+    expect(calls.map((c) => c.query)).toEqual([Q.RMD_node]);
+  });
+
+  test('the key is checked again after the write\'s own check, which asks GitHub first: locked meanwhile, nothing is sent', async () => {
+    let token: string | null = 'tok_secret';
+    const lockNow = (r: Response) => { token = null; return r; };
+    const reply = executor({
+      RMD_node: () => gql(nodeData('PullRequestReviewThread')),
+      RMD_getPendingReview: () => lockNow(pendingReview(false)),
+      RMD_replyToThread: () => gql({ addPullRequestReviewThreadReply: { comment: { id: 'PRRC_9', state: 'SUBMITTED' } } }),
+    }, { getToken: async () => token });
+    expect(err(await reply.x.call(R('replyToThread', { threadId: 'PRRT_1', body: 'x', expectedPending: false }))).code).toBe('unauthorized');
+    expect(reply.calls.map((c) => c.query)).toEqual([Q.RMD_node, Q.RMD_getPendingReview]);
+    token = 'tok_secret';
+    const edit = executor({
+      RMD_node: () => lockNow(gql(nodeData('PullRequestReviewComment', { viewerDidAuthor: true, state: 'PENDING' }))),
+      RMD_updateDraft: () => gql({ updatePullRequestReviewComment: { pullRequestReviewComment: { id: 'PRRC_1' } } }),
+    }, { getToken: async () => token });
+    expect(err(await edit.x.call(R('updateDraft', { commentId: 'PRRC_1', body: 'x' }))).code).toBe('unauthorized');
+    expect(edit.calls.map((c) => c.query)).toEqual([Q.RMD_node]);
+  });
+
   test('reads never touch the limiter', async () => {
     const { x } = executor({ RMD_getViewer: () => gql({ viewer: { login: 'me', databaseId: 1, avatarUrl: 'u' } }) },
       { limiter: new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 0, now: () => NOW, sleep: async () => {} }) });

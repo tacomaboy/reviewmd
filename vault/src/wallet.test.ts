@@ -67,6 +67,25 @@ describe('wallet', () => {
     expect(await w.tokenFor('acme')).toBe('t');
   });
 
+  test('a lock while a saved key is being decrypted: the key read for the ended window is not handed out', async () => {
+    await setUpPassphrase('pw pw pw', store);
+    const w = createWallet(store);
+    await w.put('acme', fg('t'));
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+    const spy = vi.spyOn(crypto.subtle, 'decrypt').mockImplementationOnce(async (...args: Parameters<SubtleCrypto['decrypt']>) => {
+      const plain = await decrypt(...args);
+      lock(store); // lands while the decrypt is still pending
+      return plain;
+    });
+    try {
+      expect(await w.tokenFor('acme')).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    await unlockWithPassphrase('pw pw pw', store);
+    expect(await w.tokenFor('acme')).toBe('t');
+  });
+
   test('put of a persisted token while locked throws a generic error without the token', async () => {
     await setUpPassphrase('pw pw pw', store);
     lock(store);

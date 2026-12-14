@@ -387,3 +387,12 @@ These are points each area examined and chose not to report, kept for the contro
 
 - minor (deferred): R122's parse timer allows 2 ms per KiB, but empty headings cost about 8 ms per KiB, so a 1 MiB file of "#" lines times out as "too complicated" even on the dev machine; a per-line allowance like F-51's would fix it (M2).
 - minor (deferred): queued Mermaid diagrams keep their place after the reader scrolls past them, so a diagram scrolled to late in a long file waits behind them (diagrams the reader asks to draw no longer do) (M2).
+
+## After the PR opened: a reviewer's finding on queued writes
+
+A code reviewer on the PR found that in the vault, a write waiting its turn in the write limiter (writes go out a second apart) kept the key it was admitted with. A write queued before the reader locked the vault, or removed or replaced the key, still went out with the old key afterwards.
+
+1. Ruling: R285 a queued write is sent only with the key it was admitted with — when its turn comes, the gateway asks for the owner's key again and refuses the write unless it is the same key, both before the write's own check (whose request must not go out with a key that is gone either) and after it, since that check asks GitHub first; nothing is awaited between the last check and the send. The wallet drops a saved key whose decryption spanned a lock or a new unlock. In the vault the refusal is answered as any call made while locked is ("locked"), or, when the key was replaced, "Your keys were locked or changed while this was waiting, so it was not sent. Try again." In the Worker (GitHub App sign-in) the key cannot change during a request, so the check always passes there — cost if wrong: a write is refused that could have gone out, and the reader has to send it again.
+
+- minor (deferred): a saved key removed (not locked) during the few milliseconds the wallet spends reading and decrypting it can still be used by a write already at its turn; closing that needs a synchronous record of removals across vault pages (M2).
+- minor (deferred, found in review, older than this change): a lock that lands while a memory-only key is being added (during the wallet's IndexedDB delete of any saved copy) leaves that key in memory after the lock; it takes adding a key in one vault page and locking in another at the same moment (M2).

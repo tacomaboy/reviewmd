@@ -505,6 +505,29 @@ describe('gateway frame', () => {
       expect(VAULT_WRITE_LIMITS).toEqual({ minSpacingMs: 1000, maxPerMinute: 20, holdOnRateLimit: true });
     });
 
+    test('a write still waiting its turn when the vault locks is answered "locked" and never reaches GitHub', async () => {
+      await unlockVault();
+      await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });
+      const limiter = new WriteLimiter({ minSpacingMs: 0, maxPerMinute: 20 });
+      let release!: () => void;
+      const before = limiter.run(() => new Promise<void>((resolve) => { release = resolve; }));
+      const app = connect(boot(fakeWindow(), APP, limiter));
+      const until = async (done: () => boolean) => {
+        for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 0));
+        expect(done()).toBe(true);
+      };
+      const answered = () => app.inbox.find((m) => typeof m === 'object' && m !== null && (m as { id?: number }).id === 1) as VaultResponse | undefined;
+      void app.ask({ id: 1, kind: 'op', req: RESOLVE });
+      await until(() => fetchCalls.length > 0); // the ownership check ran: the write is queued
+      await new Promise((r) => setTimeout(r, 0));
+      session.lock();
+      release();
+      await before;
+      await until(() => answered() !== undefined);
+      expect(answered()!.result).toEqual({ ok: false, error: { code: 'locked', message: 'Your keys are locked. Unlock them to continue.', owner: 'acme' } });
+      expect(fetchCalls.filter((x) => x.mutation)).toEqual([]);
+    });
+
     test('after GitHub answers a write with a pause, the next write is refused in the vault and never reaches GitHub', async () => {
       await unlockVault();
       await wallet.put('acme', { token: 'github_pat_x', kind: 'fine-grained', login: 'amy' });

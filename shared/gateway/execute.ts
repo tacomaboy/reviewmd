@@ -56,6 +56,9 @@ export type Executor = Gateway & {
 const enc = encodeURIComponent;
 const encPath = (p: string) => p.split('/').map(enc).join('/');
 
+/** A write refused just before sending because the keys were locked, removed or replaced while it waited its turn. */
+const KEY_CHANGED = 'Your keys were locked or changed while this was waiting, so it was not sent. Try again.';
+
 export function createExecutor(o: ExecutorOptions): Executor {
   const origin = o.apiOrigin.replace(/\/+$/, '');
   const now = o.now ?? (() => Date.now());
@@ -313,6 +316,26 @@ export function createExecutor(o: ExecutorOptions): Executor {
     return { ok: true, req, token, account, up };
   }
 
+  /**
+   * What a write checks when its turn in the limiter comes. The key it was admitted with must still be the one in use:
+   * in the vault, a write waiting behind others when the keys are locked, removed or replaced must not go out with the
+   * old key. It is checked before the op's own rule (whose request must not go out with a key that is gone either) and
+   * again after it, since that rule asks GitHub first: nothing is awaited between the last check and the send.
+   * (A Worker request's key cannot change.)
+   */
+  function beforeSend(pr: PrRef, token: string, rule?: () => Promise<void>): () => Promise<void> {
+    const sameKey = async () => {
+      if ((await o.getToken(pr)) !== token) fail('unauthorized', { owner: pr.owner, message: KEY_CHANGED });
+    };
+    return async () => {
+      await sameKey();
+      if (rule) {
+        await rule();
+        await sameKey();
+      }
+    };
+  }
+
   async function run(raw: unknown): Promise<OpResult> {
     const a = await admit(raw, false);
     if (!a.ok) return a;
@@ -335,7 +358,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
     const check = req.op === 'replyToThread'
       ? () => checkReplyTiming(req.pr, token, (req.vars as OpVars['replyToThread']).expectedPending)
       : spec.own?.liveDraft ? () => checkOwnership(req, token, account) : undefined;
-    const result = spec.write ? await o.limiter.run(exchange, check) : await exchange();
+    const result = spec.write ? await o.limiter.run(exchange, beforeSend(req.pr, token, check)) : await exchange();
     if (result.ok) remember(req, account, result.data);
     return result;
   }
@@ -345,7 +368,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
   async function runStream(raw: unknown): Promise<StreamResult> {
     const a = await admit(raw, true);
     if (!a.ok) return a;
-    const { req, up } = a;
+    const { req, token, up } = a;
     const exchange = async (): Promise<StreamResult> => {
       let res: Response;
       try {
@@ -359,7 +382,7 @@ export function createExecutor(o: ExecutorOptions): Executor {
       const e = errorFromResponse({ status: res.status, headers: res.headers, body }, CATALOG[req.op].write, { pr: req.pr, now: now() });
       return { ok: false, error: e ?? gwError('upstream') };
     };
-    return CATALOG[req.op].write ? o.limiter.run(exchange) : exchange();
+    return CATALOG[req.op].write ? o.limiter.run(exchange, beforeSend(req.pr, token)) : exchange();
   }
 
   return {

@@ -98,19 +98,26 @@ export function startGatewayFrame(o: FrameOptions): FrameHandle {
     const v = validateRequest(raw);
     if (!v.ok) return { ok: false, error: { code: 'invalid', message: v.message } };
     const owner = v.req.pr.owner;
-    const token = await o.wallet.tokenFor(owner);
-    if (!token) {
-      const cfg = await o.store.getConfig();
-      const message = cfg && cfg.mode !== 'session' && !(await o.store.getUnlocked())
-        ? 'Your keys are locked. Unlock them to continue.'
-        : 'Review-MD has no key for that account yet.';
-      return { ok: false, error: { code: 'locked', message, owner } };
-    }
+    if (!(await o.wallet.tokenFor(owner))) return noKey(owner);
+    let r: OpResult;
     try {
-      return await executor.call(v.req);
+      r = await executor.call(v.req);
     } catch {
       return { ok: false, error: gwError('upstream') };
     }
+    // A write that was still waiting its turn when the keys were locked or removed is refused by the gateway just before
+    // it would have gone out: answer it as a call made now is answered.
+    if (!r.ok && r.error.code === 'unauthorized' && !(await o.wallet.tokenFor(owner))) return noKey(owner);
+    return r;
+  }
+
+  /** The answer to a call for an owner the vault has no usable key for right now. */
+  async function noKey(owner: string): Promise<OpResult> {
+    const cfg = await o.store.getConfig();
+    const message = cfg && cfg.mode !== 'session' && !(await o.store.getUnlocked())
+      ? 'Your keys are locked. Unlock them to continue.'
+      : 'Review-MD has no key for that account yet.';
+    return { ok: false, error: { code: 'locked', message, owner } };
   }
 
   async function onPortMessage(e: MessageEvent): Promise<void> {

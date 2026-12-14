@@ -74,11 +74,15 @@ export function createWallet(store: VaultStore): Wallet {
       if (!rec) return null;
       const unlocked = await store.getUnlocked();
       if (!unlocked) return null;
+      let token: string;
       try {
-        return await decryptToken(unlocked.key, rec, aadFor(rec.owner, rec.kind));
+        token = await decryptToken(unlocked.key, rec, aadFor(rec.owner, rec.kind));
       } catch {
         return null;
       }
+      // Locked (or unlocked again) while the key was being decrypted: what was read belongs to a window that has ended.
+      // Nothing is awaited after this check, so the gateway's last key check before a write sends is as late as it can be.
+      return session.getUnlocked() === unlocked ? token : null;
     },
 
     async remove(owner) {
