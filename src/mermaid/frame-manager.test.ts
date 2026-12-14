@@ -103,6 +103,37 @@ test('a forced draw bypasses the document cap and still takes a normal render sl
   await expect(render().result).resolves.toBe('over_limit');
 });
 
+test('a diagram the reader asks to draw starts before the diagrams already waiting for a slot', async () => {
+  const automatic = Array.from({ length: 50 }, render);
+  const asked = [render(), render()];
+  await expect(Promise.all(asked.map(({ result }) => result))).resolves.toEqual(['over_limit', 'over_limit']);
+  // A long document: every placeholder near the view is queued at once. Four draw, 46 wait.
+  makeVisible(...automatic.map(({ host }) => host));
+  expect(document.querySelectorAll('iframe')).toHaveLength(4);
+  const [first, second] = asked.map(({ host }) => {
+    const result = frames.render(host, SOURCE, 'dark', { force: true });
+    makeVisible(host);
+    return { host, result };
+  });
+  // Still a normal render slot: nothing starts until one frees.
+  expect(first!.host.querySelector('iframe')).toBeNull();
+  const finish = (host: HTMLElement) => {
+    const { port1, id } = load(host);
+    port1.onmessage?.(new MessageEvent('message', { data: { id, type: 'rendered', height: 100 } }));
+  };
+  finish(automatic[0]!.host);
+  expect(first!.host.querySelector('iframe')).not.toBeNull();
+  expect(second!.host.querySelector('iframe')).toBeNull();
+  expect(automatic[4]!.host.querySelector('iframe')).toBeNull();
+  finish(automatic[1]!.host);
+  expect(second!.host.querySelector('iframe')).not.toBeNull();
+  expect(automatic[4]!.host.querySelector('iframe')).toBeNull();
+  finish(first!.host);
+  await expect(first!.result).resolves.toBe('rendered');
+  // Then the queue goes on in its own order.
+  expect(automatic[4]!.host.querySelector('iframe')).not.toBeNull();
+});
+
 test('a frame that loads twice transfers its port once and is removed', async () => {
   const { host, result } = render();
   const { frame, post, port1, port2, id } = load(host);

@@ -16,6 +16,8 @@ type RenderJob = {
   onLost?: () => void;
   /** The last drawn height, for a redraw: the frame starts at it so the page does not jump. */
   height?: number;
+  /** The reader asked for this diagram ("Draw this diagram"): it starts before the diagrams waiting on their own. */
+  asked?: boolean;
 };
 
 /** A frame in the page: rendering, or drawn and kept while it can be seen. */
@@ -56,7 +58,7 @@ export class MermaidFrames implements MermaidRenderer {
     if (source.length > MAX_SOURCE_CHARS) return Promise.resolve('error');
 
     return new Promise((resolve) => {
-      this.observed.set(host, { host, source, theme: this.theme ?? theme, resolve, onLost: options?.onLost });
+      this.observed.set(host, { host, source, theme: this.theme ?? theme, resolve, onLost: options?.onLost, asked: options?.force });
       if (typeof IntersectionObserver === 'undefined') {
         queueMicrotask(() => { this.enqueue(host); this.drain(); });
         return;
@@ -96,7 +98,10 @@ export class MermaidFrames implements MermaidRenderer {
     if (job === undefined) return;
     this.observed.delete(host);
     this.observer?.unobserve(host);
-    this.waiting.push(job);
+    // Every diagram that came near the view is queued, and stays queued after the reader scrolls past it; in a long
+    // document that is dozens. One the reader asked for goes ahead of them (after any asked for earlier).
+    const at = job.asked ? this.waiting.findIndex((waiting) => !waiting.asked) : -1;
+    this.waiting.splice(at === -1 ? this.waiting.length : at, 0, job);
   }
 
   private drain(): void {
