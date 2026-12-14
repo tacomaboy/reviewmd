@@ -3,6 +3,7 @@ import { EXTERNAL_REL } from '../doc/links';
 import { getPrefs, setPrefs, type UserKey } from '../storage/prefs';
 import { makeEarmark, threadLines } from './earmarks';
 import { layoutCards, orderByPosition } from './layout';
+import { tableBudget } from './comment-tables';
 import { ThreadCard, UnsavedEditField, type CardBodies, type CommentActions, type UnsavedEdit } from './ThreadCard';
 import { commentTotal, type Placement } from './threads';
 
@@ -95,6 +96,7 @@ function cardBodies() {
       if (card.near) { pending.add(job); schedule(); }
       return () => { pending.delete(job); card.jobs.delete(job); };
     },
+    tables: tableBudget(),
   };
   return { attach, bodies };
 }

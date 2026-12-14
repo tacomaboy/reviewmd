@@ -4,6 +4,7 @@ import { encodeAnchorComment, parseReviewMdMeta } from '../../shared/metadata';
 import { EXTERNAL_REL } from '../doc/links';
 import { imagePlaceholderText } from '../doc/renderer/nodes/image';
 import { sanitizeHtml } from '../doc/sanitize';
+import { commentTableSlots, type TableBudget } from './comment-tables';
 import { Composer } from './Composer';
 import { editableText } from './drafts';
 import { keepText, MAY_HAVE_SAVED_NOTE, useKeptRestore, type Kept, type KeptScope } from './kept-text';
@@ -30,6 +31,8 @@ function Author({ comment }: { comment: Comment }) {
 export type CardBodies = {
   observe(card: HTMLElement, reveal: () => void): () => void;
   enqueue(card: HTMLElement, draw: () => void): () => void;
+  /** R294: the grid slots the page's comment bodies share. */
+  tables: TableBudget;
 };
 
 export type CommentActions = {
@@ -265,14 +268,34 @@ function onGitHub(prUrl: string, comment: ReviewComment | undefined): string {
   return comment?.fullDatabaseId ? `${prUrl}#discussion_r${comment.fullDatabaseId}` : `${prUrl}/files`;
 }
 
-function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; first?: boolean }) {
+function Body({ comment, prUrl, schedule, tables, first }: {
+  comment: ReviewComment; prUrl: string; schedule: (draw: () => void) => () => void; tables: TableBudget | undefined; first?: boolean;
+}) {
   const body = useRef<HTMLDivElement>(null);
+  // R294: the grid slots of the tables this body has on the page, given back when they leave it.
+  const held = useRef(0);
+  const release = useCallback(() => {
+    tables?.give(held.current);
+    held.current = 0;
+  }, [tables]);
+  useEffect(() => release, [release]);
   useEffect(() => {
-    if (comment.bodyOmitted) return;
+    if (comment.bodyOmitted) {
+      release(); // the body element is gone: the note about the comment's length stands in its place
+      return;
+    }
     return schedule(() => {
       const el = body.current;
       if (!el) return;
-      const html = overTagCap(comment.bodyHtml) ? null : sanitizeHtml(comment.bodyHtml);
+      let html = overTagCap(comment.bodyHtml) ? null : sanitizeHtml(comment.bodyHtml);
+      // R294: a body whose tables pass what is left of the page's budget is shown as its text, as one past the tag cap.
+      // What this body held is given back first: the drawing below replaces it, before the page lays anything out.
+      release();
+      const slots = html === null ? 0 : commentTableSlots(html);
+      if (slots > 0) {
+        if (tables?.take(slots)) held.current = slots;
+        else html = null;
+      }
       for (const img of html?.querySelectorAll('img') ?? []) {
         img.replaceWith(document.createTextNode(imagePlaceholderText(img.getAttribute('alt') ?? '')));
       }
@@ -285,7 +308,7 @@ function Body({ comment, prUrl, schedule, first }: { comment: ReviewComment; prU
       el.replaceChildren(html ?? document.createTextNode(comment.body));
       el.dataset.body = html === null ? 'plain' : 'html';
     });
-  }, [comment, schedule]);
+  }, [comment, schedule, release, tables]);
   return <>
     {!first && <div className="rmd-comment-author"><Author comment={comment} /></div>}
     {comment.bodyOmitted ? <div className="rmd-comment-body" key="omitted">
@@ -350,7 +373,7 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
       </button>
       {first && (ready ? <>
         <Fragment key={first.id}>
-          <Body comment={first} prUrl={prUrl} schedule={schedule} first />
+          <Body comment={first} prUrl={prUrl} schedule={schedule} tables={bodies?.tables} first />
           {draft(first)}
         </Fragment>
         {skippedReplies > 0 && <p className="rmd-thread-skipped">
@@ -360,7 +383,7 @@ export const ThreadCard = memo(function ThreadCard({ placement, prUrl, active, l
           {expanded ? 'Hide earlier replies' : `Show ${earlier} earlier ${earlier === 1 ? 'reply' : 'replies'}`}
         </button>}
         {comments.slice(expanded ? 1 : earlier + 1).map((reply) => <div className="rmd-thread-reply" key={reply.id}>
-          <Body comment={reply} prUrl={prUrl} schedule={schedule} />
+          <Body comment={reply} prUrl={prUrl} schedule={schedule} tables={bodies?.tables} />
           {draft(reply)}
         </div>)}
       </> : <div className="rmd-comment-body">Loading comment…</div>)}

@@ -17,6 +17,7 @@ import type { DocParser } from './renderer/schema';
 import { parseMdast, type MdastRoot, type SourceInfo } from './source';
 import { sourceInput, sourceState } from './source-state';
 import { buildSourceMap, type SourceMap } from './sourcemap';
+import { tableSlots, type TableTree } from './table-grid';
 import { drawnWeight, hasPreviewImageWrapper, htmlBlockLevels, PREVIEW_EXTRA, PREVIEW_LEVELS } from './weights';
 
 const lowlight = createLowlight(common);
@@ -324,75 +325,12 @@ function deepestElement(node: P5['parentNode'], depth: number, levels: (name: st
   return max;
 }
 
-/**
- * R292: an attribute read by the HTML standard's rules for parsing non-negative integers (leading whitespace, a sign,
- * then digits up to the first other character), or null where those rules give an error.
- */
-function nonNegative(value: string | undefined): number | null {
-  const m = value === undefined ? null : /^[\t\n\f\r ]*([+-]?)(\d+)/.exec(value);
-  if (m === null) return null;
-  const n = Number(m[2]);
-  return m[1] === '-' && n !== 0 ? null : n;
-}
-
-const isHtml = (node: P5['childNode'] | P5['parentNode'], ...names: string[]): node is P5['element'] =>
-  defaultTreeAdapter.isElementNode(node) && node.namespaceURI === html.NS.HTML && names.includes(node.tagName);
-const attrOf = (el: P5['element'], name: string) => el.attrs.find((a) => a.name === name)?.value;
-
-/**
- * R292: the grid one table asks the browser to build: its rows, where a rowspan past the last row of its group adds rows
- * (as Firefox and WebKit build them), times its columns. A row is as wide as its cells' colspans and the rowspans from
- * rows above still covering it, which bounds where the standard's table algorithm places its cells. Colspan is 1 to
- * 1,000; rowspan up to 65,534, and 0 spans to the end of its row group, at least two rows (as Firefox counts it). The
- * values are read as DOMPurify leaves them on the page: it trims every attribute (String.prototype.trim, which also
- * removes non-ASCII spaces such as U+00A0 and U+3000) before the browser reads the number.
- */
-function tableGrid(table: P5['element']): number {
-  const groups: P5['element'][][] = [];
-  let loose: P5['element'][] = []; // rows directly in the table: parse5 wraps them in a tbody, so this is a safeguard
-  for (const child of table.childNodes) {
-    if (isHtml(child, 'tr')) { loose.push(child); continue; }
-    if (loose.length > 0) { groups.push(loose); loose = []; }
-    if (isHtml(child, 'thead', 'tbody', 'tfoot')) groups.push(child.childNodes.filter((row): row is P5['element'] => isHtml(row, 'tr')));
-  }
-  if (loose.length > 0) groups.push(loose);
-  let rows = 0;
-  let width = 0;
-  for (const group of groups) {
-    let height = group.length;
-    let spans: Array<{ end: number; width: number }> = [];
-    group.forEach((tr, y) => {
-      spans = spans.filter((s) => s.end > y);
-      let rowWidth = spans.reduce((sum, s) => sum + s.width, 0);
-      for (const cell of tr.childNodes) {
-        if (!isHtml(cell, 'td', 'th')) continue;
-        const colspan = Math.min(Math.max(spanOf(cell, 'colspan') ?? 1, 1), 1000);
-        const asked = spanOf(cell, 'rowspan');
-        const rowspan = asked === null ? 1 : asked === 0 ? Math.max(2, group.length - y) : Math.min(asked, 65_534);
-        rowWidth += colspan;
-        height = Math.max(height, y + rowspan);
-        if (rowspan > 1) spans.push({ end: y + rowspan, width: colspan });
-      }
-      width = Math.max(width, rowWidth);
-    });
-    rows += height;
-  }
-  return rows * width;
-}
-
-/** R292: a cell's colspan or rowspan attribute as the page's browser will read it (see tableGrid). */
-const spanOf = (cell: P5['element'], name: 'colspan' | 'rowspan') => nonNegative(attrOf(cell, name)?.trim());
-
-/** R292: the grid slots of every table below `node`, nested tables included. */
-function tableSlots(node: P5['parentNode']): number {
-  let slots = 0;
-  for (const child of node.childNodes) {
-    if (!defaultTreeAdapter.isElementNode(child)) continue;
-    if (isHtml(child, 'table')) slots += tableGrid(child);
-    slots += tableSlots(child);
-  }
-  return slots;
-}
+/** R292: parse5's tree, as the table count reads it (table-grid). */
+const P5_TABLES: TableTree<P5['parentNode'] | P5['childNode']> = {
+  children: (node) => ('childNodes' in node ? node.childNodes : []),
+  htmlTag: (node) => (defaultTreeAdapter.isElementNode(node) && node.namespaceURI === html.NS.HTML ? node.tagName : null),
+  attr: (node, name) => (defaultTreeAdapter.isElementNode(node) ? node.attrs.find((a) => a.name === name)?.value : undefined),
+};
 
 /** What DOMPurify's FORCE_BODY writes before the HTML on the page (R117), so the parser starts the block in the body. */
 const BODY_MARKER = '<remove></remove>';
@@ -482,7 +420,7 @@ function clearOne(source: string, timeLeft: number, now: () => number): { ok: bo
         return levels + 1;
       }, marker);
       ok = depth <= HTML_MAX_DEPTH;
-      if (ok) slots = tableSlots(parser.document);
+      if (ok) slots = tableSlots(P5_TABLES, parser.document);
     }
   } catch {
     ok = false; // over a limit, or anything parse5 could not do: not previewed

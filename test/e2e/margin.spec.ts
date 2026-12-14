@@ -193,6 +193,42 @@ test('F-9: nothing in a comment paints or takes clicks outside its card, however
   expect(seen.console).toEqual([]);
 });
 
+// R294: a comment can hold the table that took a Firefox tab past 15 GB (R292, 624 cells spanning 1,000 columns and
+// 65,534 rows). The comments on the page share a table budget the size of a document's; a body whose tables pass what is
+// left is shown as its text, in every browser, and one spanning the whole budget is still drawn.
+test('R294: comment tables share the page\'s table budget; a body past what is left is shown as its text', async ({ page }) => {
+  await serveBuilt(page.context());
+  const seen = await watch(page);
+  const pr = fixturePrs().find((p) => p.owner === 'acme' && p.repo === 'docs' && p.number === 1)!;
+  const base = pr.threads.find((t) => t.id === 'PRRT_line')!;
+  const bodies = [
+    ['A hostile table.', '<table><tr>' + '<td colspan="1000" rowspan="65534">x</td>'.repeat(624) + '</tr></table>'],
+    ['The whole budget.', '<table><tr><td colspan="1000" rowspan="1200">The whole budget</td></tr></table>'],
+    ['A small table after it.', '<table><tr><td>a</td><td>b</td></tr></table>'],
+  ];
+  const thread = {
+    ...base, id: 'PRRT_tables',
+    comments: { totalCount: bodies.length, nodes: bodies.map(([body, bodyHTML], i) => ({ ...base.comments[0], id: `PRRC_tables_${i}`, body, bodyHTML })) },
+  };
+  await page.context().route(`${E2E_APP_ORIGIN}/api/gh/op`, async (route) => {
+    const request = route.request().postDataJSON() as { op: string } | null;
+    if (request?.op !== 'listThreads') { await route.fallback(); return; }
+    const reviewThreads = { nodes: [thread], pageInfo: { endCursor: null, hasNextPage: false } };
+    await route.fulfill({ json: { data: { repository: { pullRequest: { reviewThreads } } } }, headers: { 'X-RMD-Raw': '1' } });
+  });
+  await signIn(page);
+  await page.goto('/#/acme/docs/pull/1?file=docs%2Fguide.md');
+  const card = page.locator('[data-review-card="PRRT_tables"]');
+  await expect(card.locator('.rmd-comment-body[data-body]')).toHaveCount(bodies.length);
+  expect(await card.locator('.rmd-comment-body').evaluateAll((els) => els.map((el) => el.getAttribute('data-body')))).toEqual(['plain', 'html', 'plain']);
+  await expect(card.locator('td')).toHaveText(['The whole budget']);
+  await expect(card).toContainText('A hostile table.');
+  await expect(card).toContainText('A small table after it.');
+  await expect(page.locator('[data-role="doc-body"]')).toBeVisible();
+  expect(seen.enforced).toEqual([]);
+  expect(seen.console).toEqual([]);
+});
+
 test('R293: a thread longer than one read shows its first comment and its latest 100, and says how many replies are only on GitHub', async ({ page }) => {
   await serveBuilt(page.context());
   const seen = await watch(page);

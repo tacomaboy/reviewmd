@@ -828,3 +828,61 @@ test('permissions hide Reply independently from pending Edit and Delete', () => 
   showActions(pending);
   for (const label of ['Reply', 'Edit', 'Delete']) expect(actionButton(label)).toBeUndefined();
 });
+
+// R294: a comment's tables count against a budget the comments on the page share, the size of a document's (R292). A
+// body whose tables pass what is left is shown as its text; a body leaving the page, or drawn again, gives its share back.
+const spanning = (rows: number) => `<table><tr><td colspan="1000" rowspan="${rows}">Grid ${rows}</td></tr></table>`;
+const outcomes = (id: string) => [...host.querySelectorAll(`[data-review-card="${id}"] .rmd-comment-body`)].map((body) => body.getAttribute('data-body'));
+const drawNear = (...ids: string[]) => {
+  for (const id of ids) act(() => intersect(host.querySelector(`[data-review-card="${id}"]`)!, true));
+  flush();
+};
+
+test('R294: comment bodies share the page\'s table budget, and one whose tables pass what is left is shown as its text', () => {
+  const p = placement('tables', [
+    comment(0, { body: 'Hostile source', bodyHtml: '<table><tr>' + '<td colspan="1000" rowspan="65534">x</td>'.repeat(624) + '</tr></table>' }),
+    comment(1, { body: 'Seven hundred source', bodyHtml: spanning(700) }),
+    comment(2, { body: 'Six hundred source', bodyHtml: spanning(600) }),
+    comment(3, { body: 'Five hundred source', bodyHtml: spanning(500) }),
+  ]);
+  act(() => root.render(<Review placements={[p]}>Document</Review>));
+  drawNear('tables');
+  expect(outcomes('tables')).toEqual(['plain', 'html', 'plain', 'html']);
+  expect(host.textContent).toContain('Hostile source');
+  expect(host.textContent).toContain('Six hundred source');
+  expect([...host.querySelectorAll('[data-review-card="tables"] td')].map((td) => td.textContent)).toEqual(['Grid 700', 'Grid 500']);
+});
+
+test('R294: a body keeps its share until a new drawing replaces it or it leaves the page, and gives it back once', () => {
+  const whole = (id: string, i: number, more: Partial<ReviewComment> = {}) => placement(id, [comment(i, { bodyHtml: spanning(1_200), ...more })]);
+  const tiny = (id: string, i: number) => placement(id, [comment(i, { bodyHtml: '<table><tr><td>a</td></tr></table>' })]);
+  const small = tiny('small', 9);
+  act(() => root.render(<Review placements={[whole('a', 0), small]}>Document</Review>));
+  drawNear('a', 'small');
+  expect([outcomes('a'), outcomes('small')]).toEqual([['html'], ['plain']]);
+
+  // A newer copy of a comment far from view (a refresh) is drawn once its card comes near again. Until then its old
+  // drawing stays on the page and keeps its share, so a body drawn meanwhile finds nothing left.
+  act(() => intersect(host.querySelector('[data-review-card="a"]')!, false));
+  act(() => root.render(<Review placements={[whole('a', 0, { updatedAt: '2026-12-02T00:00:00Z' }), small, tiny('late', 8)]}>Document</Review>));
+  drawNear('late');
+  expect(outcomes('late')).toEqual(['plain']);
+  drawNear('a');
+  expect(outcomes('a')).toEqual(['html']);
+
+  // Shown as too long, the body leaves the page: its share is free for the next body drawn.
+  const b = whole('b', 1);
+  act(() => root.render(<Review placements={[whole('a', 0, { bodyOmitted: true }), b]}>Document</Review>));
+  drawNear('b');
+  expect(outcomes('b')).toEqual(['html']);
+
+  // Its card leaving the page afterwards gives nothing back a second time: b still holds the whole budget.
+  act(() => root.render(<Review placements={[b, whole('c', 2)]}>Document</Review>));
+  drawNear('c');
+  expect([outcomes('b'), outcomes('c')]).toEqual([['html'], ['plain']]);
+
+  // A card leaving the page gives its bodies' share back.
+  act(() => root.render(<Review placements={[whole('d', 3)]}>Document</Review>));
+  drawNear('d');
+  expect(outcomes('d')).toEqual(['html']);
+});
