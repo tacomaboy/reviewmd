@@ -42,7 +42,9 @@ test('the hidden iframe is mounted as specified', async ({ page }) => {
 
 test('openKeys opens the vault keys page with from=app', async ({ page }) => {
   await withGateway(page, 'return 1;');
-  const popup = page.waitForEvent('popup');
+  // openKeys opens the window with noopener, so it has no opener. Firefox's automation then cannot tie it to this page
+  // and never raises 'popup' for it (Chromium and WebKit do); every new page in the context still raises 'page'.
+  const popup = page.context().waitForEvent('page');
   await page.evaluate(() => {
     const b = document.createElement('button');
     b.id = 'k';
@@ -55,6 +57,8 @@ test('openKeys opens the vault keys page with from=app', async ({ page }) => {
   await p.waitForLoadState();
   // the asset server may redirect /keys.html to /keys; the hash survives
   expect([`${E2E_VAULT_ORIGIN}/keys.html#from=app&owner=acme`, `${E2E_VAULT_ORIGIN}/keys#from=app&owner=acme`]).toContain(p.url());
+  // noopener: the keys window holds no handle back to the app.
+  expect(await p.evaluate(() => window.opener === null)).toBe(true);
 });
 
 // A made-up page on another localhost port frames the vault. Chrome's local-network check would otherwise refuse

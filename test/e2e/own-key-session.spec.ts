@@ -54,7 +54,11 @@ test.describe('your own key', () => {
     await app.getByRole('button', { name: 'Sign out', exact: true }).click();
     const keys = await popup;
     const closed = keys.waitForEvent('close');
-    await keys.locator('[data-act="confirm-no"]').click();
+    // "No" closes the window inside its own click. Firefox's automation waits for the page to confirm the click, and the
+    // window can close first; the click then reports the page closed, which is the outcome this step expects.
+    await keys.locator('[data-act="confirm-no"]').click().catch((e: Error) => {
+      if (!/Target page, context or browser has been closed/.test(e.message)) throw e;
+    });
     await closed;
 
     const again = context.waitForEvent('page');

@@ -714,13 +714,16 @@ function flow(makeMode: () => Mode): void {
       await pickTheme('light');
       await expect(docBody().getByText('Reviewers sign off at the end.')).toBeVisible();
       // From the top: nothing focused, and the sequential focus starting point moved to the header by a click on its
-      // padding (a blur alone keeps the old starting point in Chromium).
+      // padding (a blur alone keeps the old starting point in Chromium). Firefox has no separate starting point: with
+      // nothing focused it starts from the selection, and the click leaves a caret inside the "Review-MD" link's text,
+      // so Tab would begin after that link. Clearing the selection makes Firefox start from the top of the document too.
       await page.evaluate(() => {
         if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
         window.scrollTo(0, 0);
         (window as unknown as { __rmdFocusIds: WeakMap<Element, number> }).__rmdFocusIds = new WeakMap();
       });
       await page.mouse.click(1, 1);
+      await page.evaluate(() => window.getSelection()?.removeAllRanges());
       await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
 
       const walk: Focused[] = [];

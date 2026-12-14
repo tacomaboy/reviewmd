@@ -56,6 +56,7 @@ export function reportingHeaders(): Record<string, string> {
  */
 export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes = false } = {}): Promise<Served> {
   const served: Served = { reports: [], requests: [] };
+  collectUnroutedReports(context, E2E_APP_ORIGIN, served);
   const headers = reportingHeaders();
   const sandboxHeaders = builtHeaders('/sandbox/mermaid');
   if (enforceTrustedTypes) {
@@ -84,14 +85,31 @@ export async function serveBuilt(context: BrowserContext, { enforceTrustedTypes 
 }
 
 async function collectReport(route: Route, served: Served): Promise<void> {
-  const body = route.request().postData() ?? '';
-  let text = body;
+  served.reports.push(reportText(route.request().postData() ?? ''));
+  await route.fulfill({ status: 204, body: '' });
+}
+
+/**
+ * Firefox posts CSP reports with LOAD_BYPASS_SERVICE_WORKER (nsCSPContext::SendReportsToURIs), and Playwright's Firefox
+ * intercepts requests only through the service-worker hook, which such a request skips: no route ever sees a Firefox
+ * report, and it goes on to the dev server. Its request event still carries the body, so in Firefox (only, so nothing is
+ * counted twice) the collector reads reports there.
+ */
+function collectUnroutedReports(context: BrowserContext, origin: string, served: Served): void {
+  if (context.browser()?.browserType().name() !== 'firefox') return;
+  context.on('request', (request) => {
+    const { origin: from, pathname } = new URL(request.url());
+    if (from === origin && pathname === REPORT_PATH) served.reports.push(reportText(request.postData() ?? ''));
+  });
+}
+
+function reportText(body: string): string {
   try {
     const r = (JSON.parse(body) as { 'csp-report'?: Record<string, unknown> })['csp-report'] ?? {};
-    text = `${String(r['disposition'])} ${String(r['violated-directive'] ?? r['effective-directive'])} ${String(r['blocked-uri'])} ${String(r['source-file'])}:${String(r['line-number'])}`;
-  } catch { /* keep the raw body */ }
-  served.reports.push(text);
-  await route.fulfill({ status: 204, body: '' });
+    return `${String(r['disposition'])} ${String(r['violated-directive'] ?? r['effective-directive'])} ${String(r['blocked-uri'])} ${String(r['source-file'])}:${String(r['line-number'])}`;
+  } catch {
+    return body; // keep the raw body
+  }
 }
 
 export const VAULT_DIST = join(process.cwd(), 'dist', 'vault');
@@ -103,6 +121,7 @@ export const VAULT_DIST = join(process.cwd(), 'dist', 'vault');
  */
 export async function serveBuiltVault(context: BrowserContext): Promise<Served> {
   const served: Served = { reports: [], requests: [] };
+  collectUnroutedReports(context, E2E_VAULT_ORIGIN, served);
   const hidden = new Set(['_headers', ...readFileSync(join(VAULT_DIST, '.assetsignore'), 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)]);
   await context.route((u) => u.origin === E2E_VAULT_ORIGIN, async (route) => {
     const { pathname } = new URL(route.request().url());
